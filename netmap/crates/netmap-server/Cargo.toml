@@ -1,0 +1,15 @@
+[package]
+name = "netmap-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "netmap_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "netmap"
+path = "src/main.rs"
+
+[dependencies]

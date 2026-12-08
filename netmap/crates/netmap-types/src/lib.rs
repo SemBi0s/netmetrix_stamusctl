@@ -1,0 +1,302 @@
+//! Shared API types for the netmap server and web UI.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Dir {
+    Out,
+    In,
+    Both,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum DatasetKind {
+    Live,
+    Replay,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct Dataset {
+    pub id: String,
+    pub kind: DatasetKind,
+    pub name: String,
+    pub first_event: Option<DateTime<Utc>>,
+    pub last_event: Option<DateTime<Utc>>,
+    pub imported_at: DateTime<Utc>,
+    pub flows: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct GraphNode {
+    pub id: String,
+    pub label: String,
+    pub bytes: u64,
+    pub rank: Option<u32>,
+    pub internal: bool,
+    pub alerted: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct GraphEdge {
+    pub src: String,
+    pub dst: String,
+    pub bytes: u64,
+    pub flows: u64,
+    pub services: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct GraphResponse {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct NetGroup {
+    pub id: String,
+    pub name: String,
+    pub cidr: Option<String>,
+    pub internal: bool,
+    pub host_count: u64,
+    pub bytes: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct GroupEdge {
+    pub src: String,
+    pub dst: String,
+    pub bytes: u64,
+    pub flows: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct NetworksResponse {
+    pub groups: Vec<NetGroup>,
+    pub edges: Vec<GroupEdge>,
+    pub hosts: Vec<GraphNode>,
+    pub host_edges: Vec<GraphEdge>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct FlowPath {
+    pub src: String,
+    pub service: String,
+    pub dst: String,
+    pub bytes: u64,
+    pub flows: u64,
+    pub first: DateTime<Utc>,
+    pub last: DateTime<Utc>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct PathsResponse {
+    pub paths: Vec<FlowPath>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct TopTalker {
+    pub ip: String,
+    pub label: String,
+    pub rank: u32,
+    pub bytes_out: u64,
+    pub bytes_in: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct SearchHit {
+    pub ip: String,
+    pub label: String,
+    pub matched: String,
+    pub kind: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct HostSummary {
+    pub ip: String,
+    pub label: String,
+    pub names: Vec<String>,
+    pub mac: Option<String>,
+    pub mac_vendor: Option<String>,
+    pub network: Option<String>,
+    pub internal: bool,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    pub rank: Option<u32>,
+    pub bytes_out: u64,
+    pub bytes_in: u64,
+    pub flows_out: u64,
+    pub flows_in: u64,
+    pub peers_internal: u64,
+    pub peers_external: u64,
+    pub delta_out_pct: Option<f64>,
+    pub delta_in_pct: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct TimelinePoint {
+    pub t: DateTime<Utc>,
+    pub bytes_out: u64,
+    pub bytes_in: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct TimelineResponse {
+    pub step_secs: u32,
+    pub points: Vec<TimelinePoint>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct Peer {
+    pub ip: String,
+    pub label: String,
+    pub dir: Dir,
+    pub services: Vec<String>,
+    pub bytes: u64,
+    pub flows: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct ServiceUse {
+    pub service: String,
+    pub bytes: u64,
+    pub flows: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct HostServices {
+    pub as_client: Vec<ServiceUse>,
+    pub as_server: Vec<ServiceUse>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct NameSeen {
+    pub name: String,
+    pub source: String,
+    pub count: u64,
+    pub last: DateTime<Utc>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct AlertSeen {
+    pub signature_id: u64,
+    pub signature: String,
+    pub severity: u8,
+    pub count: u64,
+    pub last: DateTime<Utc>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct FileSeen {
+    pub ts: DateTime<Utc>,
+    pub filename: String,
+    pub app_proto: String,
+    pub peer: String,
+    pub dir: Dir,
+    pub size: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct FlowRow {
+    pub ts_start: DateTime<Utc>,
+    pub ts_end: DateTime<Utc>,
+    pub src_ip: String,
+    pub src_port: Option<u16>,
+    pub dst_ip: String,
+    pub dst_port: Option<u16>,
+    pub proto: String,
+    pub app_proto: Option<String>,
+    pub pkts_ts: u64,
+    pub pkts_tc: u64,
+    pub bytes_ts: u64,
+    pub bytes_tc: u64,
+    pub state: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct FlowPage {
+    pub rows: Vec<FlowRow>,
+    pub next_cursor: Option<String>,
+    pub total: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct Health {
+    pub eve_present: bool,
+    pub ingest_lag_secs: Option<f64>,
+    pub events_per_sec: f64,
+    pub skipped_lines: u64,
+    pub db_bytes: u64,
+    pub parquet_bytes: u64,
+    pub rss_bytes: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct RawNotice {
+    pub retained_days: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn types_roundtrip_json() {
+        let t = Utc.with_ymd_and_hms(2026, 12, 9, 10, 0, 0).unwrap();
+        let h = HostSummary {
+            ip: "10.0.0.1".into(),
+            label: "srv".into(),
+            names: vec!["a.example".into()],
+            mac: None,
+            mac_vendor: None,
+            network: Some("LAN".into()),
+            internal: true,
+            first_seen: t,
+            last_seen: t,
+            rank: Some(1),
+            bytes_out: 10,
+            bytes_in: 20,
+            flows_out: 1,
+            flows_in: 2,
+            peers_internal: 3,
+            peers_external: 4,
+            delta_out_pct: Some(38.0),
+            delta_in_pct: None,
+        };
+        let s = serde_json::to_string(&h).unwrap();
+        let back: HostSummary = serde_json::from_str(&s).unwrap();
+        assert_eq!(h, back);
+    }
+
+    #[test]
+    fn dir_serialises_snake_case() {
+        assert_eq!(serde_json::to_string(&Dir::Both).unwrap(), "\"both\"");
+    }
+}
