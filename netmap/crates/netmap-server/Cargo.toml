@@ -13,3 +13,4 @@ name = "netmap"
 path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
