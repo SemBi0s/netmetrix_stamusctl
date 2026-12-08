@@ -17,6 +17,7 @@ The user's decisions, as stated:
 - Read the data **from Suricata** and store it in a more optimized, compressed form ("a db or any faster tool").
 - The app runs **in parallel with OpenSearch** and must **never query OpenSearch**: it is too slow and not suited to this use.
 - Storage approach **A**: embedded DuckDB inside one Rust service (see §4).
+- **Ports and protocols are first-class** (added 2026-12-09): every flow keeps source port, destination port, transport protocol and application protocol, and a **dedicated "Ports et protocoles" dashboard** shows what happened on the network by port and protocol (§5.6).
 - Three map layouts, **each its own dashboard**: Graph (A), Networks (B), Flow paths (C) — mockups in `~/nmxstamusctl/.superpowers/brainstorm/mockups/map-layout.html`.
 - The host page exactly as mocked up in `.../mockups/host-page.html`, **including** the extra details that need non-flow Suricata events (names, MAC, domains contacted, alerts, files).
 - The web app uses the **Netmetrix Design System** (claude.ai artifact `KocF6vRKhr2xoyKDsJy3Qf`), **rebuilt in Rust** where needed.
@@ -115,7 +116,7 @@ One process, one container, one data volume.
 | `http` (raw) | `http` | `ts, src_ip, dst_ip, dst_port, flow_id, hostname, method, url, status, length, user_agent` |
 | `files` (raw) | `fileinfo` | `ts, src_ip, dst_ip, flow_id, app_proto, filename, size, magic, sha256 if present, direction` |
 | `alerts` (raw) | `alert` | `ts, src_ip, dst_ip, src_port, dst_port, proto, flow_id, signature_id, signature, category, severity, action` |
-| `conv_1m` / `conv_1h` (rollups) | `flow` | `bucket, src_ip, dst_ip, proto, dst_port, app_proto, bytes_ts, bytes_tc, pkts, flows` |
+| `conv_1m` / `conv_1h` (rollups) | `flow` | `bucket, src_ip, dst_ip, proto, src_port, dst_port, app_proto, bytes_ts, bytes_tc, pkts, flows` — `src_port` kept only when ≤ 1023 (well-known), else NULL ("éphémère"), so ephemeral client ports don't explode rollup size |
 | `host_1m` / `host_1h` (rollups) | `flow` | `bucket, ip, bytes_out, bytes_in, flows_out, flows_in` |
 | `hosts` | all | `ip, first_seen, last_seen, mac, mac_vendor, internal, network_id` |
 | `host_names` | dns answers (A/AAAA → ip), tls sni (dst), http hostname (dst) | `ip, name, source, first_seen, last_seen, count` |
@@ -167,6 +168,10 @@ All endpoints take `from`, `to` (RFC 3339 or relative like `-24h`) and optional 
 | `GET /hosts/{ip}/neighbours` | ego-graph data for the small neighbour graph. |
 | `GET /hosts/{ip}/names`, `/alerts`, `/files` | lists for the extra-details cards. |
 | `GET /hosts/{ip}/flows?cursor=&dir=&peer=&port=&proto=` | paginated flows, newest first (keyset pagination, 200 per page); `format=csv` streams the whole filtered list. |
+| `GET /ports?by=dst\|src&limit=50` | top ports with proto, service label, flows, bytes, distinct clients, distinct servers, and `new` = not seen in the previous window of equal length (max 7 days back). `by=src` lists well-known source ports; ephemeral ones are grouped as one "éphémère" row. |
+| `GET /protocols` | breakdown by transport protocol (TCP, UDP, ICMP, IPv6-ICMP, …) and by application protocol (dns, tls, http, smb, …): flows, bytes, hosts. |
+| `GET /ports/{proto}/{port}/talkers?limit=20` | top client → server pairs for one port, with bytes, flows, first/last seen. |
+| `GET /ports/heatmap?limit=12` | flows per time bucket for the top N destination ports (same auto step as the host timeline). |
 | `GET /health` | ingest lag (now − last event ts), events/s, skipped lines, DB size, Parquet size, memory use. |
 
 Dashboards auto-refresh every 30 s when the time range is relative ("dernière heure"); fixed ranges never refresh.
@@ -194,8 +199,9 @@ Dashboards auto-refresh every 30 s when the time range is relative ("dernière h
 
 **Screens.** Exactly as the approved mockups, re-skinned with the design system:
 
-- Top bar: Netmetrix logo (mark), `Tabs` for **Graphe · Réseaux · Chemins de flux**, a search `Input`, the shared time range (15 min, 1 h, 24 h, 7 j, personnalisé up to 365 days), a light/dark `Switch`. Beyond the 30-day raw window the host page's lists show "Détail conservé 30 jours" instead of an empty table.
+- Top bar: Netmetrix logo (mark), `Tabs` for **Graphe · Réseaux · Chemins de flux · Ports et protocoles**, a search `Input`, the shared time range (15 min, 1 h, 24 h, 7 j, personnalisé up to 365 days), a light/dark `Switch`. Beyond the 30-day raw window the host page's lists show "Détail conservé 30 jours" instead of an empty table.
 - Each dashboard: the canvas plus a side panel (`Card`) with top talkers and, on hover/selection, the details of a link or path.
+- **Ports et protocoles** (`/netmap/ports`): KPIs (ports de destination vus, protocoles applicatifs, nouveaux ports, part du trafic chiffré TLS); "Protocoles" — horizontal bars by transport protocol and by application protocol; "Ports les plus utilisés" — table (port, protocole, service, flux, octets, clients, serveurs, `Badge` "Nouveau") with a toggle **Port de destination / Port source**; clicking a port opens its detail (top client → serveur pairs, each host clickable); "Activité par port" — heatmap time × top 12 ports; protocol filter chips shared with the other dashboards.
 - Host page (`/netmap/hosts/<ip>`): header (IP, names, MAC + vendor, network, first/last seen, rank `Badge`), 4 `MetricStat` KPIs, timeline, neighbour graph, top peers, services as client / as server, names contacted, alerts, files, and the full flow table with filters and CSV export.
 - State lives in the URL (route + time range + filters) so any view can be bookmarked or shared.
 

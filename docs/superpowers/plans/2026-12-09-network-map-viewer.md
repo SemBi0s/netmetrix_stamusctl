@@ -27,6 +27,7 @@
 - Image: `ghcr.io/sembi0s/netmetrix_stamusctl/netmap`. Config keys under `netmap.*` exactly as §5.7.
 - Rust tooling is in `~/.cargo/bin` (not on `PATH`): prefix commands with `export PATH=$HOME/.cargo/bin:$PATH`.
 - Spec refinement: layout algorithms (force, Sankey) live in the pure-Rust `netmap-layout` crate and are tested natively with `cargo test` instead of `wasm-bindgen-test` (no browser/Node runner needed); `nmx-ds` is tested by native SSR rendering.
+- Ports & protocols (user requirement 2026-12-09): every flow keeps `src_port`, `dst_port`, `proto`, `app_proto`; rollups keep `src_port` only when ≤ 1023 (else NULL); dedicated dashboard `/ports` (Task 21, executed after Task 16).
 - Branches: `feat/netmap` in both `netmetrix_stamusctl` and `netmetrix_stamusctl-templates`. Do not commit the pending `stamusctl-templates` rename files (`README.md`, `internal/app/app.go`, three `*_test.go`) as part of this work.
 
 ## Review Focus
@@ -201,7 +202,7 @@ netmetrix_stamusctl-templates/data/clearndr/
   - `rollup::Aggregator::new(networks: Arc<Networks>)`, `add(&mut self, ev: &Event)`, `drain(&mut self) -> RollupDelta`
   - `oui::vendor_for(mac: &str) -> Option<&'static str>` — from the IEEE public MA-L registry (`oui.csv`, public data), embedded zstd-compressed, loaded lazily into a sorted `Vec<(u32, &str)>`; fills `hosts.mac_vendor`.
   - `pub struct RollupDelta { conv_1m, conv_1h: Vec<ConvRow>, host_1m, host_1h: Vec<HostRow>, hosts: Vec<HostUpsert>, names: Vec<NameUpsert>, datasets: Vec<DatasetUpsert> }`
-- Schema (`schema.sql`; every table has `dataset VARCHAR NOT NULL` first): raw tables `flows`, `dns`, `tls`, `http`, `files`, `alerts` with the §5.2 columns (IPs `UHUGEINT`, ports `USMALLINT` nullable, counters `UBIGINT`, times `TIMESTAMPTZ`, plus `day DATE` = UTC date of `ts_end` for flows / `ts` otherwise); rollups `conv_1m`, `conv_1h` (`bucket TIMESTAMPTZ, day DATE, src_ip, dst_ip, proto, dst_port, app_proto, bytes_ts, bytes_tc, pkts, flows`), `host_1m`, `host_1h` (`bucket, day, ip, bytes_out, bytes_in, flows_out, flows_in`); `hosts (dataset, ip, first_seen, last_seen, mac, mac_vendor, PRIMARY KEY(dataset, ip))`; `host_names (dataset, ip, name, source, first_seen, last_seen, count, PRIMARY KEY(dataset, ip, name, source))`; `datasets (id PRIMARY KEY, kind, first_event, last_event, imported_at, flows, sealed_at)`; `ingest_state (path PRIMARY KEY, inode UBIGINT, offset UBIGINT, updated_at)`.
+- Schema (`schema.sql`; every table has `dataset VARCHAR NOT NULL` first): raw tables `flows`, `dns`, `tls`, `http`, `files`, `alerts` with the §5.2 columns (IPs `UHUGEINT`, ports `USMALLINT` nullable, counters `UBIGINT`, times `TIMESTAMPTZ`, plus `day DATE` = UTC date of `ts_end` for flows / `ts` otherwise); rollups `conv_1m`, `conv_1h` (`bucket TIMESTAMPTZ, day DATE, src_ip, dst_ip, proto, src_port (NULL unless ≤ 1023), dst_port, app_proto, bytes_ts, bytes_tc, pkts, flows`), `host_1m`, `host_1h` (`bucket, day, ip, bytes_out, bytes_in, flows_out, flows_in`); `hosts (dataset, ip, first_seen, last_seen, mac, mac_vendor, PRIMARY KEY(dataset, ip))`; `host_names (dataset, ip, name, source, first_seen, last_seen, count, PRIMARY KEY(dataset, ip, name, source))`; `datasets (id PRIMARY KEY, kind, first_event, last_event, imported_at, flows, sealed_at)`; `ingest_state (path PRIMARY KEY, inode UBIGINT, offset UBIGINT, updated_at)`.
 - Rollup rows are **deltas** appended each batch (no upsert); queries `SUM` them, archive compacts them (Task 6). Flows are attributed to the minute/hour of `ts_end`. `hosts`/`host_names`/`datasets` use `INSERT … ON CONFLICT DO UPDATE` (min first_seen, max last_seen, count +=). A `last_seen` more than 5 minutes in the future is clamped to the batch's wall-clock time.
 
 - [ ] **Step 1:** Write tests (each opens a `Store` in a `tempfile::TempDir`):
@@ -405,10 +406,10 @@ netmetrix_stamusctl-templates/data/clearndr/
 **Interfaces:**
 - Consumes: `netmap-types`, `nmx-ds`.
 - Produces:
-  - Routes (`leptos_router`, base `/netmap`): `/graphe` (default, `/` redirects), `/reseaux`, `/chemins`, `/hotes/:ip`, `/_ds` (only with cargo feature `dev-gallery`).
+  - Routes (`leptos_router`, base `/netmap`): `/graphe` (default, `/` redirects), `/reseaux`, `/chemins`, `/ports`, `/hotes/:ip`, `/_ds` (only with cargo feature `dev-gallery`).
   - `pub struct ViewState { dataset: String, range: RangeSel, proto: Option<String>, port: Option<u16>, selected: Option<String> }`, `pub enum RangeSel { Last(Dur), Custom { from: DateTime<Utc>, to: DateTime<Utc> } }`, `Dur { M15, H1, H24, D7 }`; `ViewState::from_query(&str) -> ViewState` and `to_query(&self) -> String` (query keys `ds`, `de`, `a`, `proto`, `port`, `sel`); defaults dataset `live`, range `H1`.
   - `api::get<T: DeserializeOwned>(path: &str, st: &ViewState) -> Result<T, ApiError>` using `gloo-net`, base `/netmap/api`; `ApiError` carries the French `error` text.
-  - Top bar: mark + "Netmetrix · Carte réseau", `Tabs` (`Graphe`, `Réseaux`, `Chemins de flux`), search `Input` with dropdown of `SearchHit`s (Enter on an IP opens its host page), time range chips `15 min · 1 h · 24 h · 7 j · Personnalisé…`, dataset picker (`Direct` + replays from `/datasets`, each replay with `Badge` "Rejeu" and a `Supprimer` action with confirmation), theme `Switch` ("Thème sombre", persisted in `localStorage`, sets `data-theme` on `<html>`).
+  - Top bar: mark + "Netmetrix · Carte réseau", `Tabs` (`Graphe`, `Réseaux`, `Chemins de flux`, `Ports et protocoles`), search `Input` with dropdown of `SearchHit`s (Enter on an IP opens its host page), time range chips `15 min · 1 h · 24 h · 7 j · Personnalisé…`, dataset picker (`Direct` + replays from `/datasets`, each replay with `Badge` "Rejeu" and a `Supprimer` action with confirmation), theme `Switch` ("Thème sombre", persisted in `localStorage`, sets `data-theme` on `<html>`).
   - Selecting a replay sets range to `Custom { first_event, last_event }` of that dataset; a `Badge tone=Info` "Rejeu : <fichier>" stays visible.
   - Auto-refresh every 30 s when `range` is `Last(_)`; never for `Custom`.
   - Shared components: `EmptyState(title, text)` ("Aucune donnée sur cette période", "Vérifiez la période ou le jeu de données sélectionné."), `LoadingBar`, `ErrorBanner`.
@@ -551,7 +552,7 @@ netmetrix_stamusctl-templates/data/clearndr/
 
 **Interfaces:**
 - `evegen --flows-per-day 1000000 --hosts 2000 --days 1 --out <file> [--rate <lines/s>]`: realistic mix (per flow: 0.8 DNS, 0.3 TLS, 0.05 HTTP, 0.01 fileinfo; 20 alerts/day), Zipf-distributed talkers, homenet `10.0.0.0/8`, a scanner host; `--rate` writes live at that rate for lag measurement.
-- Playwright (run with `docker run --rm --network host -v $PWD/e2e:/e2e mcr.microsoft.com/playwright:<current> …`): for each route (`/netmap/graphe`, `/reseaux`, `/chemins`, `/hotes/<top ip>`) page loads without console errors, the main canvas/SVG is non-empty, and the French title text is present; theme switch sets `data-theme="dark"`.
+- Playwright (run with `docker run --rm --network host -v $PWD/e2e:/e2e mcr.microsoft.com/playwright:<current> …`): for each route (`/netmap/graphe`, `/reseaux`, `/chemins`, `/ports`, `/hotes/<top ip>`) page loads without console errors, the main canvas/SVG is non-empty, and the French title text is present; theme switch sets `data-theme="dark"`.
 
 - [ ] **Step 1:** Implement `evegen`; generate one day; ingest with `NETMAP_BACKFILL=true`.
 - [ ] **Step 2:** Measure and record in `LOADTEST.md`: disk (DuckDB + Parquet) vs generator JSON size (target ≤ 10 %), API p95 for 24 h graph/networks/paths/top-talkers (≤ 300 ms, 50 requests each), host page endpoints (≤ 500 ms), 7-day graph (≤ 1 s with 7 generated days), ingest lag at 1 000 lines/s burst (≤ 5 s p95), CPU and RSS (`docker stats`). Run the `#[ignore]`d benches from Tasks 7 and 12. Any miss: fix before continuing (profile first).
@@ -567,3 +568,41 @@ netmetrix_stamusctl-templates/data/clearndr/
 - [ ] **Step 3:** Replay: `stamusctl compose readpcap ~/nmxstamusctl/netmetrix_stamusctl-templates/tests/fixtures/eternalblue.pcap` → a "eternalblue.pcap" dataset appears in the picker; selecting it jumps to the capture's dates and shows its hosts and the alert; "Direct" views unchanged; `Supprimer` removes it.
 - [ ] **Step 4:** Rotation: `docker exec <suricata container> logrotate -f /etc/logrotate.d/suricata` (or the file the template installs) → no gap and no duplicate in the minute rollups around the rotation (compare flow counts with Suricata's `flow` events in both files).
 - [ ] **Step 5:** Commit any fixes; open PRs for `feat/netmap` in both repos (only when the user asks).
+
+---
+
+## Added task (user requirement 2026-12-09) — execute after Task 16, before Task 17
+
+### Task 21: Ports and protocols dashboard (`/ports`)
+
+**Files:**
+- Modify: `crates/netmap-types/src/lib.rs` (new types), `crates/netmap-server/src/api.rs` (routes)
+- Create: `crates/netmap-server/src/query/ports.rs`, `crates/netmap-server/tests/query_ports.rs`, `crates/netmap-web/src/pages/ports.rs`, `crates/netmap-web/src/pages/ports/{protocols,top_ports,port_detail,heatmap}.rs`
+
+**Interfaces:**
+- Consumes: Task 7 `Params`, `service_label`, `label_for`, `grain_for`; Task 8 timeline step rule; rollups with `src_port` (Task 4); `SidePanel`, `nmx-ds`.
+- Produces (types, same derives as Task 1):
+  - `PortStat { port: Option<u16>, proto: String, service: String, flows: u64, bytes: u64, clients: u64, servers: u64, is_new: bool }` (`port: None` = the "éphémère" source-port row)
+  - `ProtoStat { name: String, layer: String, flows: u64, bytes: u64, hosts: u64 }` (`layer`: `transport|application`)
+  - `PortTalker { client: String, client_label: String, server: String, server_label: String, bytes: u64, flows: u64, first: DateTime<Utc>, last: DateTime<Utc> }`
+  - `PortHeatmap { step_secs: u32, ports: Vec<String> /*service labels*/, buckets: Vec<DateTime<Utc>>, flows: Vec<Vec<u64>> /*[port][bucket]*/ }`
+  - `PortsKpis { dst_ports: u64, app_protocols: u64, new_ports: u64, tls_share_pct: f64 }`
+  - Query fns in `query/ports.rs`: `ports(c, p, nets, by: PortSide, limit) -> Result<Vec<PortStat>>` with `PortSide { Dst, Src }`; `protocols(c, p) -> Result<Vec<ProtoStat>>`; `port_talkers(c, p, nets, proto: &str, port: u16, limit) -> Result<Vec<PortTalker>>`; `port_heatmap(c, p, limit) -> Result<PortHeatmap>`; `ports_kpis(c, p) -> Result<PortsKpis>`. All read rollups only. `is_new` = port/proto absent from rollups in `[from - min(to-from, 7 d), from)`.
+  - Routes: `/ports?by=dst|src&limit=50`, `/ports/kpis`, `/protocols`, `/ports/{proto}/{port}/talkers?limit=20`, `/ports/heatmap?limit=12`.
+- Page `/ports`: 4 `MetricStat` ("Ports de destination", "Protocoles applicatifs", "Nouveaux ports", "Trafic chiffré (TLS)"); "Protocoles" card with two horizontal bar lists (transport / applicatif, bars in `ink` ramp, mono values); "Ports les plus utilisés" table with `Tabs` toggle "Port de destination · Port source", `Badge tone=Info` "Nouveau", row click opens "Détail du port <service>" listing talkers (hosts link to their page); "Activité par port" heatmap (SVG cells, intensity on the `nmx-green` ramp 50→700 with a legend, tooltip with local time and flow count); shared proto filter chips; `EmptyState` when no flows.
+
+- [ ] **Step 1:** Tests in `tests/query_ports.rs` on the Task 7 fixture (extend the fixture with a DNS server answering from source port 53 and a first-time port `4444` seen only in the current window):
+  - `top_dst_ports_sorted_with_counts`: first row SMB/445 with `clients`/`servers` equal fixture distinct counts.
+  - `src_side_keeps_well_known_groups_ephemeral`: `by Src` contains `DNS/53` and exactly one row with `port == None`.
+  - `new_port_flagged`: `4444` has `is_new == true`, `445` false.
+  - `protocols_both_layers`: transport `TCP`, `UDP`, `ICMP` and application `smb`, `dns`, `tls` present; flows sum per layer == total flows.
+  - `port_talkers_for_445`: top pair `10.0.1.42 → 10.0.1.10`.
+  - `heatmap_shape`: `flows.len() == ports.len()`, each row `len == buckets.len()`; 1 h range → 60 buckets.
+  - `kpis_values`: `tls_share_pct` equals fixture TLS bytes / total bytes × 100 (±0.01).
+  - API test in `tests/api.rs`: `ports_routes_respond` (each route 200 on fixture, 200 + empty on fresh store).
+- [ ] **Step 2:** Run `cargo test -p netmap-server --test query_ports` → FAIL.
+- [ ] **Step 3:** Implement types, queries, routes.
+- [ ] **Step 4:** Run `cargo test --workspace` → PASS.
+- [ ] **Step 5:** Implement the page; manual check on the live sensor: top ports match `curl /netmap/api/ports`, toggle to source ports shows DNS/53 and "éphémère", port detail lists talkers and links to host pages, heatmap readable in light and dark.
+- [ ] **Step 6:** Commit `feat(netmap): ports and protocols dashboard`.
+
