@@ -158,7 +158,7 @@
   --z-toast: 1200; /* Notifications. */
   --font-display: 'Aptos Display', 'Aptos', 'Segoe UI', system-ui, sans-serif;
   --font-body: 'Aptos', 'Segoe UI', system-ui, sans-serif;
-  --font-mono: 'JetBrains Mono', 'SF Mono', ui-monospace, monospace;
+  --font-mono: 'Aptos Mono', 'JetBrains Mono', 'SF Mono', ui-monospace, monospace;
   --text-display-xl: 800 76px/1.08 var(--font-display); /* Héros de page d'accueil. */
   --text-display-lg: 800 60px/1.08 var(--font-display); /* Héros secondaires. */
   --text-display-md: 700 48px/1.08 var(--font-display); /* Ouvertures de section. */
