@@ -680,3 +680,122 @@ async fn over_long_line_counted_as_skipped() {
     assert_eq!(snap.skip_example.as_deref(), Some(LONG_LINE_EXAMPLE));
     assert_eq!(LONG_LINE_EXAMPLE, "ligne de plus de 16 Mio");
 }
+
+// ------------------------------------------------------ Fix round 2 tests
+
+/// Starts a tailer on `p` holding `before`, then rotates: `p` → `p.1`, new
+/// `p` holding `new`, and reads the new file's lines.
+fn rotated_tailer(p: &Path, before: &str, new: &str, grace: Duration) -> Tailer {
+    append(p, before);
+    let mut t = Tailer::open(p, StartAt::Beginning).unwrap();
+    t.set_rotation_grace(grace);
+    t.read_available(100, usize::MAX).unwrap();
+    fs::rename(p, rotated(p, 1)).unwrap();
+    append(p, new);
+    let c = t.read_available(100, usize::MAX).unwrap();
+    assert_eq!(strs(&c), [new.trim_end()]);
+    assert_eq!(c.oversized, 0);
+    t
+}
+
+#[test]
+fn grace_drain_hands_out_every_line_under_tight_limits() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path().join("eve.json");
+    let mut t = rotated_tailer(&p, "a\n", "n\n", Duration::from_secs(60));
+    // More than 16 MiB of short lines land in the rotated file late.
+    let n = 90_000;
+    let late: String = (0..n).map(|i| format!("{i:0>199}\n")).collect();
+    assert!(late.len() > 16 * 1024 * 1024);
+    append(&rotated(&p, 1), &late);
+
+    let mut got = Vec::with_capacity(n);
+    let mut oversized = 0;
+    for _ in 0..(n / 10 + 10) {
+        let c = t.read_available(10, usize::MAX).unwrap();
+        assert!(c.lines.len() <= 10);
+        oversized += c.oversized;
+        got.extend(strs(&c));
+        if got.len() >= n {
+            break;
+        }
+    }
+    let want: Vec<String> = (0..n).map(|i| format!("{i:0>199}")).collect();
+    assert_eq!(got.len(), n, "every line exactly once");
+    assert!(got == want, "in order, none lost or repeated");
+    assert_eq!(oversized, 0);
+}
+
+#[test]
+fn over_long_line_across_rotation_counted_once() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path().join("eve.json");
+    // The old file ends inside an over-long line when it is rotated.
+    let mut t = rotated_tailer(
+        &p,
+        &format!("a\n{}", huge_line()),
+        "n\n",
+        Duration::from_millis(200),
+    );
+    // The writer completes it late, then writes one more line.
+    append(&rotated(&p, 1), "tail\nlate\n");
+    let c = t.read_available(100, usize::MAX).unwrap();
+    assert_eq!(strs(&c), ["late"]);
+    assert_eq!(c.oversized, 1);
+    std::thread::sleep(Duration::from_millis(250));
+    let c = t.read_available(100, usize::MAX).unwrap();
+    assert!(c.lines.is_empty());
+    assert_eq!(c.oversized, 0, "not counted again when the grace ends");
+}
+
+#[test]
+fn over_long_line_never_completed_counted_at_grace_end() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path().join("eve.json");
+    let mut t = rotated_tailer(
+        &p,
+        &format!("a\n{}", huge_line()),
+        "n\n",
+        Duration::from_millis(100),
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    let c = t.read_available(100, usize::MAX).unwrap();
+    assert!(c.lines.is_empty());
+    assert_eq!(c.oversized, 1);
+    let c = t.read_available(100, usize::MAX).unwrap();
+    assert_eq!(c.oversized, 0);
+}
+
+#[test]
+fn checkpoint_inode_rotated_out_starts_at_oldest_generation() {
+    // Stopped for days: the checkpointed file went past `.3` and was
+    // deleted; every surviving generation is newer and unread.
+    let dir = TempDir::new().unwrap();
+    let p = dir.path().join("eve.json");
+    append(&rotated(&p, 3), "o3\n");
+    append(&rotated(&p, 2), "o2\n");
+    append(&rotated(&p, 1), "o1\n");
+    append(&p, "cur\n");
+    let cp = netmap_server::store::Checkpoint {
+        path: p.to_str().unwrap().into(),
+        inode: ino(&p) + 1_000_000,
+        offset: 2,
+    };
+    let mut t = Tailer::open(&p, StartAt::Checkpoint(cp)).unwrap();
+    let (lines, last) = read_n(&mut t, 4);
+    assert_eq!(lines, ["o3", "o2", "o1", "cur"]);
+    assert_eq!(last.checkpoint.inode, ino(&p));
+}
+
+#[test]
+fn future_dated_line_does_not_hide_a_stall() {
+    let dir = TempDir::new().unwrap();
+    let h = HealthCounters::new(dir.path());
+    // Clock skew: a live line one hour ahead.
+    h.record_commit(0, Some(chrono::Utc::now() + chrono::Duration::hours(1)));
+    let first = h.snapshot().ingest_lag_secs.unwrap();
+    assert!(first < 1.0, "{first}");
+    std::thread::sleep(Duration::from_millis(300));
+    let later = h.snapshot().ingest_lag_secs.unwrap();
+    assert!(later >= first + 0.25, "{first} -> {later}");
+}

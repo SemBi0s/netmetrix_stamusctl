@@ -74,7 +74,8 @@ pub enum StartAt {
     Beginning,
     /// Where a previous run stopped. If the checkpointed inode is no longer
     /// `eve.json`, it is looked up among `eve.json.1` … `.3`, finished, and
-    /// the newer files follow.
+    /// the newer files follow. If it is gone altogether, reading starts at
+    /// the oldest surviving generation.
     Checkpoint(Checkpoint),
 }
 
@@ -115,10 +116,56 @@ impl Out {
 /// A rotated-away descriptor still drained in case the writer flushes late.
 struct Grace {
     file: File,
-    /// Bytes read from it not yet ending in `\n`.
+    /// Bytes read from it not yet handed out.
     buf: Vec<u8>,
+    /// Leading bytes of `buf` known to contain no `\n`.
+    scanned: usize,
+    /// Inside an over-long line (carried over from the tail at rotation).
+    long_line: bool,
     last_data: Instant,
     warned: bool,
+}
+
+impl Grace {
+    /// Moves complete lines from `buf` to `out`; returns whether `out`'s
+    /// limits stopped it. An unterminated tail longer than [`MAX_LINE`]
+    /// becomes an over-long line, dropped until its `\n`.
+    fn take_lines(&mut self, out: &mut Out) -> bool {
+        let mut start = 0;
+        let mut scan = self.scanned;
+        let mut limited = false;
+        loop {
+            let Some(i) = self.buf[scan..].iter().position(|&b| b == b'\n') else {
+                scan = self.buf.len();
+                break;
+            };
+            let end = scan + i;
+            if self.long_line {
+                self.long_line = false;
+                out.oversized += 1;
+            } else if out.fits(end - start) {
+                out.push(self.buf[start..end].to_vec());
+            } else {
+                limited = true;
+                scan = start;
+                break;
+            }
+            start = end + 1;
+            scan = start;
+        }
+        if out.lines.len() >= out.max_lines {
+            limited = true;
+        }
+        self.buf.drain(..start);
+        self.scanned = scan - start;
+        // Only an unterminated tail is left when not limited.
+        if !limited && (self.long_line || self.buf.len() > MAX_LINE) {
+            self.long_line = true;
+            self.buf.clear();
+            self.scanned = 0;
+        }
+        limited
+    }
 }
 
 pub struct Tailer {
@@ -157,15 +204,15 @@ impl Tailer {
                 Tailer::with_file(path, file, end, VecDeque::new())
             }
             StartAt::Checkpoint(cp) => {
-                let current = match File::open(path) {
+                match File::open(path) {
                     Ok(f) if f.metadata()?.ino() == cp.inode => {
                         let offset = resume_offset(path, &f, cp.offset)?;
                         return Tailer::with_file(path, f, offset, VecDeque::new());
                     }
-                    Ok(f) => Some(f),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     Err(e) => return Err(e),
-                };
+                }
                 for k in 1..=ROTATED {
                     let p = rotated(path, k);
                     if let Ok(f) = File::open(&p)
@@ -177,11 +224,14 @@ impl Tailer {
                         return Tailer::with_file(path, f, offset, chain_after(path, k));
                     }
                 }
-                let f = current.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+                // Rotated past `.3` while stopped (or deleted): its unread
+                // lines are lost, but every surviving generation is newer
+                // than it, so read them all, oldest first.
                 warn!(path = %path.display(), inode = cp.inode,
-                      "checkpointed file is gone (rotated out?); lines after the checkpoint \
-                       in it are lost, reading eve.json from offset 0");
-                Tailer::with_file(path, f, 0, VecDeque::new())
+                      "checkpointed eve.json is gone (rotated past .{ROTATED} while stopped?); \
+                       its unread lines are lost; resuming from the oldest remaining \
+                       generation");
+                Tailer::open_backfill(path)
             }
         }
     }
@@ -397,13 +447,14 @@ impl Tailer {
         info!(file = %next.display(), inode, "eve.json rotated; following the new file");
         // A previous grace (two rotations within the grace period) ends now.
         self.end_grace(out, true);
-        if self.long_line {
-            out.oversized += 1;
-        }
+        // The old file's unread tail (and whether it is an over-long line)
+        // moves to the grace: it may still be completed there.
         let old = std::mem::replace(&mut self.file, file);
         self.grace = Some(Grace {
             file: old,
             buf: std::mem::take(&mut self.buf),
+            scanned: 0,
+            long_line: self.long_line,
             last_data: Instant::now(),
             warned: false,
         });
@@ -414,20 +465,29 @@ impl Tailer {
 
     /// Drains the rotated-away descriptor, ending the grace once it has been
     /// idle for the grace period. Returns whether `out`'s limits stopped it.
+    ///
+    /// Like the main loop, complete lines are handed out before anything
+    /// more is read, so the buffer only ever holds handed-out-able lines
+    /// from one read plus an unterminated tail of at most [`MAX_LINE`].
     fn drain_grace(&mut self, out: &mut Out) -> bool {
         let Some(g) = self.grace.as_mut() else {
             return false;
         };
         let mut got = 0;
-        let cap = out.max_bytes.max(READ_SIZE);
-        while got < cap {
+        let mut limited = false;
+        let mut failed = false;
+        loop {
+            if g.take_lines(out) {
+                limited = true;
+                break;
+            }
             match read_into(&mut g.file, &mut g.buf) {
                 Ok(0) => break,
                 Ok(n) => got += n,
                 Err(e) => {
-                    warn!("reading the rotated eve.json failed: {e}; leaving it");
-                    self.grace = None;
-                    return false;
+                    warn!("reading the rotated eve.json failed: {e}; closing it");
+                    failed = true;
+                    break;
                 }
             }
         }
@@ -438,36 +498,26 @@ impl Tailer {
                 g.warned = true;
             }
         }
-        let mut start = 0;
-        let mut limited = false;
-        while let Some(i) = g.buf[start..].iter().position(|&b| b == b'\n') {
-            let end = start + i;
-            if !out.fits(end - start) {
-                limited = true;
-                break;
-            }
-            out.push(g.buf[start..end].to_vec());
-            start = end + 1;
-        }
-        g.buf.drain(..start);
-        if g.buf.len() > MAX_LINE {
-            out.oversized += 1;
-            g.buf.clear();
-        }
-        let idle = g.last_data.elapsed() >= self.grace_period;
-        if got == 0 && idle && !limited {
+        let idle = got == 0 && g.last_data.elapsed() >= self.grace_period;
+        if failed {
+            // Complete lines are already in `out`; hand out the tail too.
+            self.end_grace(out, true);
+        } else if idle && !limited {
             self.end_grace(out, false);
         }
         limited
     }
 
     /// Closes the rotated-away descriptor, handing out its unfinished last
-    /// line (it will never be completed). Unless `force`, waits for room.
+    /// line (it will never be completed), or counting it if over-long.
+    /// Unless `force`, waits for room in `out`.
     fn end_grace(&mut self, out: &mut Out, force: bool) {
         let Some(g) = self.grace.as_mut() else {
             return;
         };
-        if !g.buf.is_empty() {
+        if g.long_line {
+            out.oversized += 1;
+        } else if !g.buf.is_empty() {
             if !force && !out.fits(g.buf.len()) {
                 return;
             }

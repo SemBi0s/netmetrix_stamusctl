@@ -81,9 +81,13 @@ impl HealthCounters {
     pub fn record_commit(&self, events: u64, newest_live: Option<DateTime<Utc>>) {
         self.events_total.fetch_add(events, Ordering::Relaxed);
         if let Some(ts) = newest_live {
+            // A future-dated line (clock skew) would pin the lag at 0 and
+            // hide a later stall: count it as read now.
+            let now = Utc::now();
+            let ts = ts.min(now);
             self.last_event_ts
                 .fetch_max(ts.timestamp_micros(), Ordering::Relaxed);
-            let lag = (Utc::now() - ts).num_milliseconds().max(0) as u64;
+            let lag = (now - ts).num_milliseconds().max(0) as u64;
             self.last_commit_lag_ms.store(lag, Ordering::Relaxed);
         }
         if events > 0 {
