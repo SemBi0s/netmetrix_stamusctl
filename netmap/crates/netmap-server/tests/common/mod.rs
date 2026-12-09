@@ -38,11 +38,22 @@
 //! Yesterday 2026-12-08 20:00 UTC (archived to Parquet by `roll_over`):
 //! `10.0.2.1..=10` → `10.0.1.10` TCP →445 smb, 200 000 + 800 000 each.
 //!
+//! **Pager host** [`PAGER`] `172.16.5.5`, 2026-12-07 06:00–06:37:20 UTC
+//! (archived, outside every `-24h` window): [`PAGER_FLOWS`] = 450 flows,
+//! flow number `k` (0..450) ends at 06:00 + `(k / 2) × 10 s` (two flows per
+//! `ts_end`, told apart by `flow_id` = 1000 + k): `k % 3 == 0` → 150 inbound
+//! `172.16.5.7` → `172.16.5.5` TCP →22 (60 + 40 bytes); otherwise 300
+//! outbound `172.16.5.5` → `172.16.5.6` TCP →443 tls (100 + 900 bytes).
+//! Use [`pager_params`].
+//!
 //! Other events: a fileinfo `rapport.pdf` (120 000 bytes, smb) from
 //! `10.0.1.10` to `10.0.2.3` at 10:05; an alert `10.0.1.42` → `10.0.1.10` (sid 2_100_001,
 //! severity 2) at 10:00; DNS answers `fileserver.corp.lan` → `10.0.1.10` (3×)
 //! and `www.example.com` → `198.51.100.7`; ARP `10.0.1.10` =
-//! `00:50:56:aa:bb:cc`, `10.0.1.42` = `3c:22:fb:12:34:56`.
+//! `00:50:56:aa:bb:cc`, `10.0.1.42` = `3c:22:fb:12:34:56`. DNS answer
+//! `poste42.corp.lan` → `10.0.1.42` at 09:06; DNS queries by `10.0.1.42` to
+//! `10.0.1.53`: `fileserver.corp.lan` (2×, 09:10 and 09:11) and
+//! `FileServer.corp.lan.` (09:12, same name once normalised).
 //!
 //! Resulting ranking over `-24h` (bytes in + out): #1 `10.0.1.10`
 //! (91 000 000), #2 `10.0.1.42` (42 000 000), #3 `198.51.100.7` (5 030 000).
@@ -55,6 +66,8 @@
 //! replay.
 
 #![allow(dead_code)]
+
+pub mod bench;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -72,6 +85,8 @@ pub const NAMES: &str = "10.0.1.0/24=Serveurs,10.0.2.0/24=Postes";
 pub const REPLAY: &str = "capture.pcap";
 pub const SCANNER: &str = "10.0.2.99";
 pub const SCANNED: usize = 5_000;
+pub const PAGER: &str = "172.16.5.5";
+pub const PAGER_FLOWS: usize = 450;
 
 pub fn t(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s).unwrap().into()
@@ -122,7 +137,13 @@ pub fn params_in(dataset: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> Param
         port: None,
         now: now(),
         minute_days: 7,
+        raw_days: 30,
     }
+}
+
+/// Live params over the pager host's day, 2026-12-07.
+pub fn pager_params() -> Params {
+    params_in("live", t("2026-12-07T00:00:00Z"), t("2026-12-08T00:00:00Z"))
 }
 
 /// Replay params over the capture's hour.
@@ -184,6 +205,21 @@ fn dns_answer(ts: DateTime<Utc>, name: &str, addr: &str) -> Event {
         rrtype: Some("A".into()),
         rcode: Some("NOERROR".into()),
         answers: vec![addr.into()],
+    })
+}
+
+fn dns_query(ts: DateTime<Utc>, src: &str, name: &str) -> Event {
+    Event::Dns(DnsEv {
+        dataset: "live".into(),
+        ts,
+        src_ip: ip(src),
+        dst_ip: ip("10.0.1.53"),
+        flow_id: Some(7),
+        dns_type: Some("query".into()),
+        rrname: name.into(),
+        rrtype: Some("A".into()),
+        rcode: None,
+        answers: Vec::new(),
     })
 }
 
@@ -510,6 +546,10 @@ fn live_today() -> Vec<Event> {
         ev.push(dns_answer(at(9, k), "fileserver.corp.lan", "10.0.1.10"));
     }
     ev.push(dns_answer(at(9, 5), "www.example.com", "198.51.100.7"));
+    ev.push(dns_answer(at(9, 6), "poste42.corp.lan", "10.0.1.42"));
+    ev.push(dns_query(at(9, 10), "10.0.1.42", "fileserver.corp.lan"));
+    ev.push(dns_query(at(9, 11), "10.0.1.42", "fileserver.corp.lan"));
+    ev.push(dns_query(at(9, 12), "10.0.1.42", "FileServer.corp.lan."));
     // QUIC (UDP/443) next to the TLS traffic to the same server.
     ev.push(flow(
         "live",
@@ -543,6 +583,47 @@ fn live_today() -> Vec<Event> {
     ev.push(arp(at(8, 0), "10.0.1.42", "3c:22:fb:12:34:56"));
     ev.push(alert(at(10, 0), "10.0.1.42", "10.0.1.10"));
     ev
+}
+
+/// The pager host's 450 flows, see the module docs.
+fn pager_flows() -> Vec<Event> {
+    let base = t("2026-12-07T06:00:00Z");
+    (0..PAGER_FLOWS)
+        .map(|k| {
+            let end = base + Duration::seconds(10 * (k as i64 / 2));
+            let mut e = if k % 3 == 0 {
+                flow(
+                    "live",
+                    end,
+                    "172.16.5.7",
+                    Some(40000),
+                    PAGER,
+                    Some(22),
+                    "TCP",
+                    None,
+                    60,
+                    40,
+                )
+            } else {
+                flow(
+                    "live",
+                    end,
+                    PAGER,
+                    Some(50000),
+                    "172.16.5.6",
+                    Some(443),
+                    "TCP",
+                    Some("tls"),
+                    100,
+                    900,
+                )
+            };
+            if let Event::Flow(f) = &mut e {
+                f.flow_id = Some(1000 + k as u64);
+            }
+            e
+        })
+        .collect()
 }
 
 fn live_yesterday() -> Vec<Event> {
@@ -620,6 +701,7 @@ fn build(dir: &Path) {
     let mut store = Store::open(&config(dir)).unwrap();
     let nets = fixture_networks();
     write(&mut store, &nets, live_yesterday(), 1);
+    write(&mut store, &nets, pager_flows(), 4);
     write(&mut store, &nets, replay(), 2);
     // Archive 2026-12-08 (live) and seal the replay: both now read from Parquet.
     store.roll_over(now()).unwrap();

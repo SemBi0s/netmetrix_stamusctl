@@ -22,6 +22,7 @@ use crate::net::{Networks, ip_text};
 use crate::store::scan_sql;
 
 pub mod dashboards;
+pub mod host;
 
 /// Id of the node that folds the internal hosts beyond the limit.
 pub const FOLDED_INTERNAL: &str = "autres:internal";
@@ -57,7 +58,7 @@ impl From<duckdb::Error> for QueryError {
 
 pub type QResult<T> = Result<T, QueryError>;
 
-fn invalid<T>(msg: impl Into<String>) -> QResult<T> {
+pub(crate) fn invalid<T>(msg: impl Into<String>) -> QResult<T> {
     Err(QueryError::Invalid(msg.into()))
 }
 
@@ -78,6 +79,10 @@ pub struct Params {
     pub now: DateTime<Utc>,
     /// Live minute-rollup retention (`NETMAP_RETENTION_MINUTE_DAYS`, 7).
     pub minute_days: u32,
+    /// Live raw-table retention (`NETMAP_RETENTION_RAW_DAYS`, 30): the host
+    /// page's raw lists answer a [`RawNotice`](netmap_types::RawNotice)
+    /// when `from` is older.
+    pub raw_days: u32,
 }
 
 impl Params {
@@ -92,6 +97,7 @@ impl Params {
             port: None,
             now: Utc::now(),
             minute_days: 7,
+            raw_days: 30,
         }
     }
 
@@ -387,13 +393,7 @@ pub(crate) fn internal_pred(col: &str, nets: &Networks) -> Sql {
 pub(crate) fn check_params(c: &Connection, p: &Params) -> QResult<()> {
     check_range(p.from, p.to)?;
     if let Some(proto) = &p.proto {
-        let ok = (1..=16).contains(&proto.len())
-            && proto
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-');
-        if !ok {
-            return invalid(format!("protocole invalide : « {} »", truncate(proto)));
-        }
+        check_proto(proto)?;
     }
     if p.dataset == "live" {
         return Ok(());
@@ -438,6 +438,19 @@ pub(crate) fn rollup_rows(
     family: Family,
     extra: Option<&Sql>,
 ) -> QResult<Sql> {
+    rollup_rows_in(c, data_dir, p, family, p.reads(), extra)
+}
+
+/// [`rollup_rows`] over explicit `reads` (grain, disjoint bucket ranges)
+/// instead of [`Params::reads`].
+pub(crate) fn rollup_rows_in(
+    c: &Connection,
+    data_dir: &Path,
+    p: &Params,
+    family: Family,
+    reads: Vec<(Grain, Vec<Span>)>,
+    extra: Option<&Sql>,
+) -> QResult<Sql> {
     let (prefix, cols) = match family {
         Family::Conv => (
             "conv",
@@ -450,7 +463,7 @@ pub(crate) fn rollup_rows(
         ),
     };
     let mut out = Sql::default();
-    for (i, (grain, ranges)) in p.reads().into_iter().enumerate() {
+    for (i, (grain, ranges)) in reads.into_iter().enumerate() {
         let table = match grain {
             Grain::Minute => format!("{prefix}_1m"),
             Grain::Hour => format!("{prefix}_1h"),
@@ -476,12 +489,7 @@ pub(crate) fn rollup_rows(
         out.push(")");
         if family == Family::Conv {
             if let Some(proto) = &p.proto {
-                let proto = proto.to_ascii_uppercase();
-                if proto == "ICMP" {
-                    out.push(" AND upper(proto) IN ('ICMP', 'IPV6-ICMP')");
-                } else {
-                    out.push(" AND upper(proto) = ").bind(Value::Text(proto));
-                }
+                out.push(" AND ").append(&proto_pred(proto));
             }
             if let Some(port) = p.port {
                 out.push(" AND (dst_port = ").bind(Value::USmallInt(port));
@@ -494,6 +502,30 @@ pub(crate) fn rollup_rows(
         }
     }
     Ok(out)
+}
+
+/// `upper(proto) = ?`, case-insensitive; `ICMP` also matches IPv6-ICMP.
+pub(crate) fn proto_pred(proto: &str) -> Sql {
+    let proto = proto.to_ascii_uppercase();
+    if proto == "ICMP" {
+        Sql::new("upper(proto) IN ('ICMP', 'IPV6-ICMP')")
+    } else {
+        let mut s = Sql::new("upper(proto) = ");
+        s.bind(Value::Text(proto));
+        s
+    }
+}
+
+/// Checks a protocol filter: 1 to 16 ASCII letters, digits or `-`.
+pub(crate) fn check_proto(proto: &str) -> QResult<()> {
+    let ok = (1..=16).contains(&proto.len())
+        && proto
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-');
+    if !ok {
+        return invalid(format!("protocole invalide : « {} »", truncate(proto)));
+    }
+    Ok(())
 }
 
 /// [`rollup_rows`] of the conversation rollups.
