@@ -79,6 +79,79 @@ pub fn DsGallery() -> impl IntoView {
                 <h2>"Tabs"</h2>
                 <Tabs items=tabs value=tab />
             </Card>
+            <TestGraph />
         </section>
+    }
+}
+
+/// "Graphe de test": 2 000 random hosts, ~4 000 links, seeded, to check
+/// GraphView by hand (pan/zoom fps, layout in the worker, hover, drag).
+#[cfg(feature = "dev-gallery")]
+#[component]
+fn TestGraph() -> impl IntoView {
+    use crate::canvas::model::demo_graph;
+    use crate::canvas::{GraphView, HoverInfo, HoverKind};
+    use crate::i18n::fmt_count;
+    use nmx_ds::*;
+
+    const NODES: usize = 2000;
+    const EDGES: usize = 4000;
+    let seed = RwSignal::new(1u64);
+    let data = Memo::new(move |_| demo_graph(NODES, EDGES, seed.get()));
+    let key = Signal::derive(move || format!("ds-test-{}", seed.get()));
+    let hover = RwSignal::new(None::<HoverInfo>);
+    let selected = RwSignal::new(None::<String>);
+    let on_hover = Callback::new(move |h| hover.set(h));
+    let on_select = Callback::new(move |id| selected.set(Some(id)));
+    let regenerate = Callback::new(move |_| seed.update(|s| *s += 1));
+    let forget = Callback::new(move |_| {
+        if let Some(st) = window().local_storage().ok().flatten() {
+            let _ = st.remove_item(&crate::canvas::store::storage_key(&key.get_untracked()));
+        }
+    });
+
+    view! {
+        <Card>
+            <h2>"Graphe de test"</h2>
+            <p>
+                <span class="mono">{fmt_count(NODES as u64)}</span>
+                " hôtes · "
+                <span class="mono">{move || fmt_count(data.with(|g| g.edges.len() as u64))}</span>
+                " liens · graine "
+                <span class="mono">{move || seed.get()}</span>
+            </p>
+            <div class="gallery__row">
+                <Button variant=ButtonVariant::Secondary size=Size::Sm on_click=regenerate>
+                    "Régénérer"
+                </Button>
+                <Button variant=ButtonVariant::Ghost size=Size::Sm on_click=forget>
+                    "Oublier les positions"
+                </Button>
+            </div>
+            <GraphView
+                data=data
+                cache_key=key
+                on_select=on_select
+                on_hover=on_hover
+                selected=selected
+            />
+            <p class="gallery__readout">
+                "Survol : "
+                <span class="mono">
+                    {move || match hover.get() {
+                        None => "aucun".to_string(),
+                        Some(h) => {
+                            let kind = match h.kind {
+                                HoverKind::Node => "hôte",
+                                HoverKind::Edge => "lien",
+                            };
+                            format!("{kind} {} ({:.0}, {:.0})", h.id, h.x, h.y)
+                        }
+                    }}
+                </span>
+                " · Sélection : "
+                <span class="mono">{move || selected.get().unwrap_or_else(|| "aucune".into())}</span>
+            </p>
+        </Card>
     }
 }
