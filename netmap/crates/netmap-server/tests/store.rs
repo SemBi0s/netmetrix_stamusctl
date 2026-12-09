@@ -328,6 +328,42 @@ fn rollup_src_port_well_known_only() {
 }
 
 #[test]
+fn ipv6_and_high_bit_ips_round_trip() {
+    let dir = TempDir::new().unwrap();
+    let mut s = Store::open(&cfg(&dir)).unwrap();
+    // fe80::1 has the top bit of the u128 set.
+    let f = flow(
+        "fe80::1",
+        546,
+        "2001:db8::1",
+        547,
+        "2026-12-08T10:00:00Z",
+        "2026-12-08T10:00:01Z",
+        10,
+    );
+    s.write_batch(&batch(vec![f], 1)).unwrap();
+    let c = s.reader().unwrap();
+    for sql in [
+        "SELECT src_ip, dst_ip FROM flows",
+        "SELECT src_ip, dst_ip FROM conv_1m",
+        "SELECT src_ip, dst_ip FROM conv_1h",
+    ] {
+        let (a, b): (u128, u128) = c
+            .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!((a, b), (ip("fe80::1"), ip("2001:db8::1")), "{sql}");
+    }
+    let mut st = c.prepare("SELECT ip FROM hosts ORDER BY ip").unwrap();
+    let hosts: Vec<u128> = st
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(hosts, vec![ip("2001:db8::1"), ip("fe80::1")]);
+    assert!(ip("fe80::1") > 1u128 << 127);
+}
+
+#[test]
 fn flow_crossing_midnight_lands_in_end_day() {
     let dir = TempDir::new().unwrap();
     let mut s = Store::open(&cfg(&dir)).unwrap();

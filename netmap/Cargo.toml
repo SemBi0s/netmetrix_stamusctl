@@ -15,7 +15,9 @@ thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
-duckdb = { version = "1", features = ["bundled", "parquet"] }
+# No default features: drops download-lib (ureq/rustls). Extensions netmap
+# needs are linked statically; nothing is fetched at build or run time.
+duckdb = { version = "1", default-features = false, features = ["bundled", "parquet", "bundled-icu"] }
 rust-embed = "8"
 zstd = "0.13"
 tempfile = "3"

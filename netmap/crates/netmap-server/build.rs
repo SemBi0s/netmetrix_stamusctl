@@ -10,8 +10,14 @@ use std::path::Path;
 fn main() {
     let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join("oui.csv.zst");
     let src = Path::new("data/oui.csv");
-    println!("cargo:rerun-if-changed=data/oui.csv");
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/oui/ieee.rs");
+    if src.exists() {
+        println!("cargo:rerun-if-changed=data/oui.csv");
+    } else {
+        // Picks up the CSV once it is dropped in, without rerunning each build.
+        println!("cargo:rerun-if-changed=data");
+    }
     let bytes = match std::fs::read(src) {
         Ok(raw) => {
             let text = String::from_utf8_lossy(&raw);

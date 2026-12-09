@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use duckdb::types::{TimeUnit, Value};
-use duckdb::{Appender, Connection, OptionalExt, appender_params_from_iter, params};
+use duckdb::{Appender, Config, Connection, OptionalExt, appender_params_from_iter, params};
 
 use crate::eve::Event;
 pub use crate::rollup::{ConvRow, DatasetUpsert, HostRow, HostUpsert, NameUpsert, RollupDelta};
@@ -49,17 +49,19 @@ impl Store {
         std::fs::create_dir_all(&cfg.data_dir)
             .with_context(|| format!("creating {}", cfg.data_dir.display()))?;
         let path = cfg.data_dir.join("netmap.duckdb");
-        let conn =
-            Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
-        conn.execute_batch(&format!(
-            "SET memory_limit = '{}'; SET threads = {};",
-            cfg.memory_limit.replace('\'', ""),
-            cfg.threads.max(1)
-        ))
-        .context("applying DuckDB resource settings")?;
-        // Timestamps are bound as UTC instants; never reinterpret them in a
-        // local zone. Fails harmlessly if ICU (time zones) is not built in.
-        let _ = conn.execute_batch("SET GLOBAL TimeZone = 'UTC';");
+        // No network, ever: extensions (parquet, icu) are linked statically,
+        // so DuckDB must never install or load one from extensions.duckdb.org.
+        let config = Config::default()
+            .with("autoinstall_known_extensions", "false")?
+            .enable_autoload_extension(false)?
+            .max_memory(&cfg.memory_limit)?
+            .threads(i64::from(cfg.threads.max(1)))?;
+        let conn = Connection::open_with_flags(&path, config)
+            .with_context(|| format!("opening {}", path.display()))?;
+        // Timestamps are bound as UTC instants; the session zone must never
+        // reinterpret them (ICU is linked in, so this cannot fetch anything).
+        conn.execute_batch("SET GLOBAL TimeZone = 'UTC';")
+            .context("setting TimeZone")?;
         conn.execute_batch(SCHEMA).context("applying schema")?;
         Ok(Store { conn })
     }
