@@ -269,6 +269,12 @@ pub fn layout_hosts(
         return nodes.iter().map(|(id, _)| pinned[id]).collect();
     }
     let mut l = Layout::new(nodes, edges, seed, pinned);
+    // Saved hosts stay where they were; only the new ones find their place.
+    for (i, (id, _)) in nodes.iter().enumerate() {
+        if let Some(p) = pinned.get(id).filter(|p| ok(p)) {
+            l.set_fixed(i, Some(*p));
+        }
+    }
     let iters = (ITER_BUDGET / nodes.len().max(1) as u32).clamp(ITER_MIN, ITER_MAX);
     l.step(iters);
     l.positions().to_vec()
@@ -527,6 +533,12 @@ mod tests {
         more.push(("10.0.0.99".into(), 5.0));
         let out = layout_hosts(&more, &edges, 1, &pinned);
         assert_eq!(out.len(), 6);
+        for (i, p) in out.iter().take(5).enumerate() {
+            let saved = (i as f32 * 10.0, 1.0);
+            let d = ((p.0 - saved.0).powi(2) + (p.1 - saved.1).powi(2)).sqrt();
+            assert!(d <= 0.01, "host {i} moved {d} from its saved position");
+        }
+        assert!(out[5].0.is_finite() && out[5].1.is_finite());
     }
 
     #[test]

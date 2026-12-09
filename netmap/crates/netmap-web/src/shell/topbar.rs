@@ -14,6 +14,13 @@ pub const TABS: [(&str, &str); 4] = [
     ("ports", "Ports et protocoles"),
 ];
 
+/// Clicking the tab of the page you are already on resets it: on "Réseaux" it
+/// leaves the drilled group. `prev` is the tab value before this run; a tab
+/// that changed because the URL changed (Back, links) is not a click.
+pub fn tab_click_resets_group(prev: Option<&str>, tab: &str, path_tab: &str) -> bool {
+    tab == "reseaux" && prev == Some(tab) && path_tab == tab
+}
+
 /// Tab id for a route path, `""` when the path is not a tab (host page, 404).
 pub fn tab_for_path(path: &str) -> String {
     let seg = path.trim_start_matches('/').split('/').next().unwrap_or("");
@@ -40,10 +47,19 @@ pub fn TopBar() -> impl IntoView {
         }
     });
     // tab click -> path (keeps the query)
-    Effect::new(move |_| {
+    Effect::new(move |prev: Option<String>| {
         let t = tab.get();
-        if t.is_empty() || t == tab_for_path(&relative_path(&location.pathname.get_untracked())) {
-            return;
+        let here = tab_for_path(&relative_path(&location.pathname.get_untracked()));
+        if tab_click_resets_group(prev.as_deref(), &t, &here)
+            && app.state.with_untracked(|s| s.group.is_some())
+        {
+            app.state.update(|s| {
+                s.group = None;
+                s.selected = None;
+            });
+        }
+        if t.is_empty() || t == here {
+            return t;
         }
         let q = app.state.get_untracked().for_page(&t).to_query();
         navigate(
@@ -54,6 +70,7 @@ pub fn TopBar() -> impl IntoView {
             },
             Default::default(),
         );
+        t
     });
 
     let items: Vec<TabItem> = TABS
@@ -114,5 +131,23 @@ mod tests {
         assert_eq!(tab_for_path("/ports"), "ports");
         assert_eq!(tab_for_path("/hotes/10.0.0.1"), "");
         assert_eq!(tab_for_path("/"), "");
+    }
+
+    #[test]
+    fn clicking_the_current_networks_tab_resets_it() {
+        assert!(tab_click_resets_group(
+            Some("reseaux"),
+            "reseaux",
+            "reseaux"
+        ));
+        assert!(
+            !tab_click_resets_group(None, "reseaux", "reseaux"),
+            "first run"
+        );
+        assert!(
+            !tab_click_resets_group(Some("graphe"), "reseaux", "reseaux"),
+            "Back or a link changed the tab"
+        );
+        assert!(!tab_click_resets_group(Some("graphe"), "graphe", "graphe"));
     }
 }

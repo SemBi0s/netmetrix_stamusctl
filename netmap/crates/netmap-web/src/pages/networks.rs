@@ -34,8 +34,7 @@ fn empty_networks() -> NetworksResponse {
 /// Raw force positions of a group's hosts: saved ones are reused as is (a
 /// reload never moves anything), missing ones are computed and saved per
 /// (dataset, group).
-fn host_positions(dataset: &str, group: &str, d: &NetworksResponse) -> Vec<(f32, f32)> {
-    let key = vm::cache_key(dataset, group);
+fn host_positions(key: String, d: &NetworksResponse) -> Vec<(f32, f32)> {
     let saved = store::load(&key).unwrap_or_default();
     let pinned: HashMap<String, (f32, f32)> = saved
         .pos
@@ -192,12 +191,15 @@ pub fn NetworksDashboard(
     let app = use_app();
     let navigate = use_navigate();
     let group = Memo::new(move |_| app.state.with(|s| vm::drilled(s).map(str::to_string)));
-    let dataset = Memo::new(move |_| app.state.with(|s| s.dataset.clone()));
+    // Dataset, range and filters, not the selection nor the group; host
+    // links built from it follow the view.
+    let view_state = Memo::new(move |_| vm::fetch_state(&app.state.get()));
 
     // Raw force positions, computed once per (dataset, group, hosts).
     let raw = Memo::new(move |_| {
         let g = group.get()?;
-        drill.with(|d| d.as_ref().map(|d| host_positions(&dataset.get(), &g, d)))
+        let key = vm::state_cache_key(&view_state.get(), &g);
+        drill.with(|d| d.as_ref().map(|d| host_positions(key, d)))
     });
     let scene = Memo::new(move |_| match group.get() {
         None => data.with(Scene::overview),
@@ -262,8 +264,17 @@ pub fn NetworksDashboard(
             }
         }
     });
+    // Escape: clear the selection first, then go up one level.
+    let on_escape = Callback::new(move |_: ()| {
+        let has_sel = app.state.with_untracked(|s| s.selected.is_some());
+        match vm::escape_action(has_sel, group.get_untracked().is_some()) {
+            vm::EscapeAction::ClearSelection => app.state.update(|s| s.selected = None),
+            vm::EscapeAction::UpLevel => open_group.run(None),
+            vm::EscapeAction::Nothing => {}
+        }
+    });
     let on_hover = Callback::new(move |h: Option<NetPick>| hover.set(h));
-    let href = Callback::new(move |ip: String| gvm::host_path(&ip, &app.state.get_untracked()));
+    let href = Callback::new(move |ip: String| gvm::host_path(&ip, &view_state.get()));
     let eyebrow = Signal::derive(move || app.state.with(|s| gvm::eyebrow(&s.range)));
     let on_focus = Callback::new(move |id: Option<String>| row_focus.set(id));
     let on_row_hover = Callback::new(move |id: Option<String>| row_hover.set(id));
@@ -315,10 +326,7 @@ pub fn NetworksDashboard(
             return match d {
                 None => view! { <p class="detail__hint mono">{id}</p> }.into_any(),
                 Some(d) => {
-                    let link = format!(
-                        "{BASE_PATH}{}",
-                        gvm::host_path(&id, &app.state.get_untracked())
-                    );
+                    let link = format!("{BASE_PATH}{}", gvm::host_path(&id, &view_state.get()));
                     detail_body(d, link, open_host)
                 }
             };
@@ -477,7 +485,7 @@ pub fn NetworksDashboard(
                     let id = r.id.clone();
                     let (i_open, i_focus, i_hover, i_sel) = (id.clone(), id.clone(), id.clone(), id.clone());
                     let is_sel = move || selected.get().as_deref() == Some(i_sel.as_str());
-                    let link = format!("{BASE_PATH}{}", gvm::host_path(&id, &app.state.get_untracked()));
+                    let link = format!("{BASE_PATH}{}", gvm::host_path(&id, &view_state.get()));
                     view! {
                         <li>
                             <a
@@ -521,7 +529,8 @@ pub fn NetworksDashboard(
     let drill_empty = move || {
         group.get().is_some() && drill.with(|d| d.as_ref().is_some_and(|d| d.hosts.is_empty()))
     };
-    let drill_loading = move || group.get().is_some() && drill.with(|d| d.is_none());
+    let drill_loading =
+        move || group.get().is_some() && drill.with(|d| d.is_none()) && error.with(Option::is_none);
 
     view! {
         <section class="page networks">
@@ -549,6 +558,7 @@ pub fn NetworksDashboard(
                                 scene_key=scene_key
                                 label=label
                                 on_pick=on_pick
+                                on_escape=on_escape
                                 on_hover=on_hover
                                 selected=selected
                             />

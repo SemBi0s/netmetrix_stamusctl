@@ -37,6 +37,31 @@ pub fn cache_key(dataset: &str, group: &str) -> String {
     format!("reseaux|{dataset}|{group}")
 }
 
+/// [`cache_key`] of the current view: the range, filters and selection are
+/// deliberately not part of it.
+pub fn state_cache_key(st: &ViewState, group: &str) -> String {
+    cache_key(&st.dataset, group)
+}
+
+/// What Escape does on the canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EscapeAction {
+    ClearSelection,
+    /// Back to the overview.
+    UpLevel,
+    Nothing,
+}
+
+pub fn escape_action(has_selection: bool, in_group: bool) -> EscapeAction {
+    if has_selection {
+        EscapeAction::ClearSelection
+    } else if in_group {
+        EscapeAction::UpLevel
+    } else {
+        EscapeAction::Nothing
+    }
+}
+
 /// Short name of a group: its name, else its CIDR, else its id.
 pub fn short_name(g: &NetGroup) -> String {
     let name = g.name.trim();
@@ -412,8 +437,31 @@ mod tests {
             cache_key("rejeu", "Serveurs")
         );
         assert!(cache_key("live", "10.0.1.0/24").starts_with("reseaux|"));
-        // Not a function of the range or filters: same key whatever they are.
-        let _ = (Dur::H1, RangeSel::Last(Dur::D7));
+        let a = ViewState::default();
+        let b = ViewState {
+            range: RangeSel::Last(Dur::D7),
+            proto: Some("TCP".into()),
+            port: Some(443),
+            selected: Some("a→b".into()),
+            group: Some("Serveurs".into()),
+            ..a.clone()
+        };
+        assert_eq!(
+            state_cache_key(&a, "Serveurs"),
+            state_cache_key(&b, "Serveurs")
+        );
+        let other_ds = ViewState {
+            dataset: "rejeu".into(),
+            ..a.clone()
+        };
+        assert_ne!(
+            state_cache_key(&a, "Serveurs"),
+            state_cache_key(&other_ds, "Serveurs")
+        );
+        assert_ne!(
+            state_cache_key(&a, "Serveurs"),
+            state_cache_key(&a, "Postes")
+        );
     }
 
     #[test]
@@ -501,6 +549,14 @@ mod tests {
     }
 
     #[test]
+    fn escape_goes_up_one_level() {
+        assert_eq!(escape_action(true, true), EscapeAction::ClearSelection);
+        assert_eq!(escape_action(true, false), EscapeAction::ClearSelection);
+        assert_eq!(escape_action(false, true), EscapeAction::UpLevel);
+        assert_eq!(escape_action(false, false), EscapeAction::Nothing);
+    }
+
+    #[test]
     fn group_and_link_details() {
         let r = fixture().overview;
         let d = group_detail("Serveurs", &r.groups).unwrap();
@@ -538,7 +594,6 @@ mod tests {
 
     #[test]
     fn host_rows_sorted_and_capped() {
-        let f = fixture();
         let d = fixture_drill("Serveurs");
         let (rows, hidden) = host_rows(&d.hosts, 5);
         assert_eq!(rows.len(), 5);
@@ -546,7 +601,6 @@ mod tests {
         assert!(rows.windows(2).all(|w| w[0].bytes >= w[1].bytes));
         let (all, none) = host_rows(&d.hosts, 1000);
         assert_eq!((all.len(), none), (d.hosts.len(), 0));
-        let _ = f;
     }
 
     #[test]

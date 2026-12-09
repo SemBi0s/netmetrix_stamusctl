@@ -82,6 +82,7 @@ struct Ctx {
     raf: Cell<Option<i32>>,
     raf_cb: RefCell<Option<Closure<dyn FnMut()>>>,
     on_pick: Callback<Option<NetPick>>,
+    on_escape: Callback<()>,
     on_hover: Callback<Option<NetPick>>,
 }
 
@@ -333,7 +334,7 @@ impl Ctx {
             "Escape" => {
                 drop(e);
                 ev.prevent_default();
-                self.on_pick.run(None);
+                self.on_escape.run(());
                 return;
             }
             _ => return,
@@ -587,6 +588,7 @@ impl Mounted {
         wrap: HtmlElement,
         canvas: HtmlCanvasElement,
         on_pick: Callback<Option<NetPick>>,
+        on_escape: Callback<()>,
         on_hover: Callback<Option<NetPick>>,
     ) -> Result<Mounted, JsValue> {
         let g: CanvasRenderingContext2d = canvas
@@ -614,6 +616,7 @@ impl Mounted {
             raf: Cell::new(None),
             raf_cb: RefCell::new(None),
             on_pick,
+            on_escape,
             on_hover,
         });
         let mut m = Mounted {
@@ -719,7 +722,8 @@ impl Drop for Mounted {
 /// - `scene_key`: identifies the view (`overview` or the group id); a new
 ///   key reframes, the same key keeps the user's pan and zoom.
 /// - `label`: accessible description of the canvas.
-/// - `on_pick`: click result; `None` for the background or Escape.
+/// - `on_pick`: click result; `None` for the background.
+/// - `on_escape`: Escape pressed on the canvas.
 /// - `on_hover`: what the pointer is over.
 /// - `selected`: id (group, link or host) to highlight.
 #[component]
@@ -728,6 +732,7 @@ pub fn NetworksView(
     #[prop(into)] scene_key: Signal<String>,
     #[prop(into)] label: Signal<String>,
     #[prop(into)] on_pick: Callback<Option<NetPick>>,
+    #[prop(into)] on_escape: Callback<()>,
     #[prop(into)] on_hover: Callback<Option<NetPick>>,
     #[prop(optional, into)] selected: Option<Signal<Option<String>>>,
 ) -> impl IntoView {
@@ -742,7 +747,7 @@ pub fn NetworksView(
             return;
         };
         if mounted.with_value(|m| m.is_none()) {
-            match Mounted::new(wrap_el.into(), canvas_el, on_pick, on_hover) {
+            match Mounted::new(wrap_el.into(), canvas_el, on_pick, on_escape, on_hover) {
                 Ok(m) => {
                     if let Some(sel) = selected {
                         m.ctx.set_selected(sel.get_untracked());
