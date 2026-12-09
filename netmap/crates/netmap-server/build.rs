@@ -7,7 +7,20 @@ mod ieee;
 
 use std::path::Path;
 
+/// Placeholder page until the web build (Docker `web` stage) fills
+/// `netmap-web/dist`; keeps `rust_embed` compiling on a clean checkout.
+const PLACEHOLDER: &str = "<!DOCTYPE html>\n<html lang=\"fr\">\n<head><meta charset=\"utf-8\" />\
+<title>Netmetrix · Carte réseau</title></head>\n<body><p>L'interface web n'est pas incluse \
+dans cette compilation.</p></body>\n</html>\n";
+
 fn main() {
+    let dist = Path::new("../netmap-web/dist");
+    if !dist.join("index.html").exists() {
+        std::fs::create_dir_all(dist).unwrap();
+        std::fs::write(dist.join("index.html"), PLACEHOLDER).unwrap();
+    }
+    // Re-embeds the assets whenever the web build changes them.
+    println!("cargo:rerun-if-changed=../netmap-web/dist");
     let out = Path::new(&std::env::var("OUT_DIR").unwrap()).join("oui.csv.zst");
     let src = Path::new("data/oui.csv");
     println!("cargo:rerun-if-changed=build.rs");
