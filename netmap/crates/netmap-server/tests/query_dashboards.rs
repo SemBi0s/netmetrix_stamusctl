@@ -6,7 +6,7 @@ mod common;
 use std::collections::HashSet;
 use std::time::Instant;
 
-use chrono::{Duration, TimeZone, Utc};
+use chrono::{Duration, DurationRound, TimeZone, Utc};
 use common::*;
 use netmap_server::query::dashboards::{graph, networks, paths, search, top_talkers};
 use netmap_server::query::{
@@ -318,7 +318,9 @@ fn paths_merge_same_service_label() {
     assert_eq!(dns.service, "DNS/53");
     assert_eq!(dns.bytes, 200 + 55_000);
     assert_eq!(dns.flows, 2);
-    assert!(dns.first < dns.last);
+    // Both in the 09:00 hour bucket (whole hours read hour rollups).
+    assert_eq!(dns.first, t("2026-12-09T09:00:00Z"));
+    assert!(dns.first <= dns.last);
     assert!(r.paths.windows(2).all(|w| w[0].bytes >= w[1].bytes));
     assert_eq!(r.paths[0].src, "10.0.2.1");
     // Merging happens before the limit.
@@ -495,6 +497,93 @@ fn hour_grain_matches_minute_totals() {
     assert_eq!(n.rank, Some(1));
 }
 
+/// Hour rollups for whole hours plus minute rollups for the edges add up to
+/// exactly what the minute rollups alone say, on unaligned ranges.
+#[test]
+fn mixed_grain_totals_equal_minute_reads() {
+    let f = fixture_store();
+    let c = f.conn();
+    let minute_total = |p: &netmap_server::query::Params| -> u64 {
+        let from = p.from.duration_trunc(Duration::minutes(1)).unwrap();
+        c.query_row(
+            "SELECT COALESCE(SUM(bytes_in + bytes_out), 0)::UBIGINT FROM v_host_1m \
+             WHERE dataset = 'live' AND bucket >= ? AND bucket < ?",
+            duckdb::params![us(from), us(p.to)],
+            |r| r.get::<_, u64>(0),
+        )
+        .unwrap()
+    };
+    let minute_conv = |p: &netmap_server::query::Params, src: &str, dst: &str| -> u64 {
+        let from = p.from.duration_trunc(Duration::minutes(1)).unwrap();
+        c.query_row(
+            "SELECT COALESCE(SUM(bytes_ts + bytes_tc), 0)::UBIGINT FROM v_conv_1m \
+             WHERE dataset = 'live' AND bucket >= ? AND bucket < ? AND src_ip = ? AND dst_ip = ?",
+            duckdb::params![
+                us(from),
+                us(p.to),
+                duckdb::types::Value::UHugeInt(ip(src)),
+                duckdb::types::Value::UHugeInt(ip(dst))
+            ],
+            |r| r.get::<_, u64>(0),
+        )
+        .unwrap()
+    };
+    for (from, to) in [
+        ("2026-12-09T08:17:30Z", "2026-12-09T11:42:10Z"), // edges + 3 whole hours
+        ("2026-12-09T08:00:00Z", "2026-12-09T10:20:00Z"), // aligned start
+        ("2026-12-09T09:05:00Z", "2026-12-09T09:40:00Z"), // inside one hour
+        ("2026-12-08T19:30:00Z", "2026-12-09T09:10:00Z"), // across the archived day
+    ] {
+        let p = params_in("live", t(from), t(to));
+        let g = graph(&c, f.dir.path(), &p, &f.nets, 1000).unwrap();
+        let total = minute_total(&p);
+        assert!(total > 0, "{from}");
+        assert_eq!(
+            g.nodes.iter().map(|n| n.bytes).sum::<u64>(),
+            total,
+            "{from}"
+        );
+        let n = networks(&c, f.dir.path(), &p, &f.nets, None).unwrap();
+        assert_eq!(
+            n.groups.iter().map(|g| g.bytes).sum::<u64>(),
+            total,
+            "{from}"
+        );
+        let tt = top_talkers(&c, f.dir.path(), &p, 100).unwrap();
+        let fs = tt.iter().find(|t| t.ip == "10.0.1.10").unwrap();
+        let want = minute_conv(&p, "10.0.1.42", "10.0.1.10")
+            + (1..=40)
+                .map(|i| minute_conv(&p, &format!("10.0.2.{i}"), "10.0.1.10"))
+                .sum::<u64>();
+        assert_eq!(fs.bytes_in + fs.bytes_out, want, "{from}");
+        let r = paths(&c, f.dir.path(), &p, 100).unwrap();
+        if let Some(smb) = r
+            .paths
+            .iter()
+            .find(|x| x.src == "10.0.1.42" && x.dst == "10.0.1.10")
+        {
+            assert_eq!(
+                smb.bytes,
+                minute_conv(&p, "10.0.1.42", "10.0.1.10"),
+                "{from}"
+            );
+        }
+        // Same with a filter (conversation rollups only).
+        let mut pf = p.clone();
+        pf.port = Some(445);
+        let g = graph(&c, f.dir.path(), &pf, &f.nets, 1000).unwrap();
+        let e = g
+            .edges
+            .iter()
+            .find(|e| e.src == "10.0.1.42" && e.dst == "10.0.1.10");
+        assert_eq!(
+            e.map_or(0, |e| e.bytes),
+            minute_conv(&p, "10.0.1.42", "10.0.1.10"),
+            "{from}"
+        );
+    }
+}
+
 #[test]
 fn parse_range_relative_and_limits() {
     let now = now();
@@ -591,7 +680,7 @@ fn bench_flow(profile: Profile, r: u64) -> (u128, u128, &'static str, u16, Optio
     match profile {
         Profile::WorstCase => {
             let src = parse(&format!("10.0.{}.{}", 2 + (r % 8), (r >> 8) % 250 + 1));
-            let dst = if (r >> 16) % 3 == 0 {
+            let dst = if (r >> 16).is_multiple_of(3) {
                 parse(&format!("10.0.1.{}", (r >> 20) % 200 + 1))
             } else {
                 ext((r >> 20) % 20_000)
@@ -600,7 +689,7 @@ fn bench_flow(profile: Profile, r: u64) -> (u128, u128, &'static str, u16, Optio
             (src, dst, proto, port, app)
         }
         Profile::Realistic => {
-            let client = if r % 5 != 0 {
+            let client = if !r.is_multiple_of(5) {
                 (r >> 3) % 400
             } else {
                 (r >> 3) % 2_000
@@ -770,7 +859,7 @@ fn run_bench(profile: Profile) {
         println!("{profile:?} graph limit=300: min {min:?} median {med:?} p95 {p95:?}");
         p95
     };
-    let mut report = |name: &str, f: &mut dyn FnMut()| {
+    let report = |name: &str, f: &mut dyn FnMut()| {
         let (min, med, p95) = p95(n, f);
         let over = if p95 >= std::time::Duration::from_millis(300) {
             "  OVER"

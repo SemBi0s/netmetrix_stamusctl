@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use chrono::{DateTime, DurationRound, NaiveDate, TimeDelta, Utc};
+use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use duckdb::types::{TimeUnit, Value};
 use duckdb::{Connection, OptionalExt, Row, params_from_iter};
 
@@ -110,20 +110,48 @@ impl Params {
         }
     }
 
-    /// First bucket of the range: `from` truncated to the grain.
-    fn bucket_from(&self) -> DateTime<Utc> {
-        let step = match self.grain() {
-            Grain::Minute => TimeDelta::minutes(1),
-            Grain::Hour => TimeDelta::hours(1),
-        };
-        self.from.duration_trunc(step).unwrap_or(self.from)
+    /// The rollup reads covering the range, as (grain, `[start, end)` bucket
+    /// ranges); the ranges are disjoint, so their rows add up exactly.
+    ///
+    /// - [`Grain::Hour`]: hour rollups from `from` truncated to the hour, so
+    ///   the first hour bucket may start up to 59 min before `from` (its
+    ///   flows are counted whole).
+    /// - [`Grain::Minute`]: hour rollups for the whole hours inside the range
+    ///   (far fewer rows), minute rollups for the partial hours at both ends.
+    ///   An hour bucket holds exactly the flows of its 60 minute buckets.
+    pub(crate) fn reads(&self) -> Vec<(Grain, Vec<Span>)> {
+        let trunc = |t: DateTime<Utc>, step| t.duration_trunc(step).unwrap_or(t);
+        let hour = TimeDelta::hours(1);
+        match self.grain() {
+            Grain::Hour => vec![(Grain::Hour, vec![(trunc(self.from, hour), self.to)])],
+            Grain::Minute => {
+                let from = trunc(self.from, TimeDelta::minutes(1));
+                let first_hour = trunc(from + hour - TimeDelta::microseconds(1), hour);
+                let last_hour = trunc(self.to, hour);
+                if first_hour >= last_hour {
+                    return vec![(Grain::Minute, vec![(from, self.to)])];
+                }
+                let edges: Vec<_> = [(from, first_hour), (last_hour, self.to)]
+                    .into_iter()
+                    .filter(|(a, b)| a < b)
+                    .collect();
+                let mut out = vec![(Grain::Hour, vec![(first_hour, last_hour)])];
+                if !edges.is_empty() {
+                    out.push((Grain::Minute, edges));
+                }
+                out
+            }
+        }
     }
 
-    /// Inclusive UTC day range for partition pruning.
-    fn days(&self) -> (NaiveDate, NaiveDate) {
-        (self.bucket_from().date_naive(), self.to.date_naive())
+    /// Whether a proto or port filter applies (host rollups cannot apply one).
+    pub(crate) fn filtered(&self) -> bool {
+        self.proto.is_some() || self.port.is_some()
     }
 }
+
+/// A `[start, end)` bucket range.
+pub(crate) type Span = (DateTime<Utc>, DateTime<Utc>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grain {
@@ -385,41 +413,90 @@ fn truncate(s: &str) -> String {
     s.chars().take(64).collect()
 }
 
-/// The conversation rollup rows of the params' dataset, grain, range and
-/// filters, as a `SELECT` usable as a CTE (columns `src_ip, dst_ip, proto,
-/// src_port, dst_port, app_proto, bytes_ts, bytes_tc, flows, bucket`).
-/// Calls [`scan_sql`]: run it inside the query's transaction.
-pub(crate) fn conv_rows(c: &Connection, data_dir: &Path, p: &Params) -> QResult<Sql> {
-    let table = match p.grain() {
-        Grain::Minute => "conv_1m",
-        Grain::Hour => "conv_1h",
-    };
-    let (day_from, day_to) = p.days();
-    let (scan, params) = scan_sql(c, data_dir, table, &p.dataset, day_from, day_to)?;
-    let mut s = Sql {
-        text: format!(
-            "SELECT src_ip, dst_ip, proto, src_port, dst_port, app_proto, bytes_ts, bytes_tc, \
-             flows, bucket FROM ({scan}) AS sc WHERE bucket >= "
+/// Rollup family read by [`rollup_rows`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Family {
+    /// `conv_1m` / `conv_1h`: `src_ip, dst_ip, proto, src_port, dst_port,
+    /// app_proto, bytes_ts, bytes_tc, flows, bucket`, with the proto / port
+    /// filters applied.
+    Conv,
+    /// `host_1m` / `host_1h`: `ip, bytes_out, bytes_in, flows_out, flows_in,
+    /// bucket` (no filter can apply).
+    Host,
+}
+
+/// The rollup rows of the params' dataset and range ([`Params::reads`]:
+/// hour rollups for whole hours, minute rollups for the edges), as a
+/// `SELECT` usable as a CTE. `extra` is an optional predicate on the rows.
+/// Calls [`scan_sql`] once per grain: run it inside the query's transaction.
+pub(crate) fn rollup_rows(
+    c: &Connection,
+    data_dir: &Path,
+    p: &Params,
+    family: Family,
+    extra: Option<&Sql>,
+) -> QResult<Sql> {
+    let (prefix, cols) = match family {
+        Family::Conv => (
+            "conv",
+            "src_ip, dst_ip, proto, src_port, dst_port, app_proto, bytes_ts, bytes_tc, flows, \
+             bucket",
         ),
-        params,
+        Family::Host => (
+            "host",
+            "ip, bytes_out, bytes_in, flows_out, flows_in, bucket",
+        ),
     };
-    s.bind(ts(p.bucket_from()))
-        .push(" AND bucket < ")
-        .bind(ts(p.to));
-    if let Some(proto) = &p.proto {
-        let proto = proto.to_ascii_uppercase();
-        if proto == "ICMP" {
-            s.push(" AND upper(proto) IN ('ICMP', 'IPV6-ICMP')");
-        } else {
-            s.push(" AND upper(proto) = ").bind(Value::Text(proto));
+    let mut out = Sql::default();
+    for (i, (grain, ranges)) in p.reads().into_iter().enumerate() {
+        let table = match grain {
+            Grain::Minute => format!("{prefix}_1m"),
+            Grain::Hour => format!("{prefix}_1h"),
+        };
+        let day_from = ranges[0].0.date_naive();
+        let last_end = ranges[ranges.len() - 1].1;
+        let day_to = (last_end - TimeDelta::microseconds(1)).date_naive();
+        let (scan, params) = scan_sql(c, data_dir, &table, &p.dataset, day_from, day_to)?;
+        if i > 0 {
+            out.push(" UNION ALL ");
+        }
+        out.append(&Sql {
+            text: format!("SELECT {cols} FROM ({scan}) AS sc WHERE ("),
+            params,
+        });
+        for (j, (a, b)) in ranges.iter().enumerate() {
+            if j > 0 {
+                out.push(" OR ");
+            }
+            out.push("(bucket >= ").bind(ts(*a));
+            out.push(" AND bucket < ").bind(ts(*b)).push(")");
+        }
+        out.push(")");
+        if family == Family::Conv {
+            if let Some(proto) = &p.proto {
+                let proto = proto.to_ascii_uppercase();
+                if proto == "ICMP" {
+                    out.push(" AND upper(proto) IN ('ICMP', 'IPV6-ICMP')");
+                } else {
+                    out.push(" AND upper(proto) = ").bind(Value::Text(proto));
+                }
+            }
+            if let Some(port) = p.port {
+                out.push(" AND (dst_port = ").bind(Value::USmallInt(port));
+                out.push(" OR src_port = ").bind(Value::USmallInt(port));
+                out.push(")");
+            }
+        }
+        if let Some(extra) = extra {
+            out.push(" AND ").append(extra);
         }
     }
-    if let Some(port) = p.port {
-        s.push(" AND (dst_port = ").bind(Value::USmallInt(port));
-        s.push(" OR src_port = ").bind(Value::USmallInt(port));
-        s.push(")");
-    }
-    Ok(s)
+    Ok(out)
+}
+
+/// [`rollup_rows`] of the conversation rollups.
+pub(crate) fn conv_rows(c: &Connection, data_dir: &Path, p: &Params) -> QResult<Sql> {
+    rollup_rows(c, data_dir, p, Family::Conv, None)
 }
 
 /// Raw `alerts` rows (`src_ip, dst_ip`) of the params' dataset and range.
@@ -493,4 +570,62 @@ pub(crate) fn alerted(
     );
     s.append(&ip_list(ips)).push(")");
     Ok(s.rows(c, |r| r.get::<_, u128>(0))?.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(s: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(s).unwrap().into()
+    }
+
+    fn p(from: &str, to: &str) -> Params {
+        Params {
+            now: t("2026-12-09T12:00:00Z"),
+            ..Params::new("live", t(from), t(to))
+        }
+    }
+
+    #[test]
+    fn reads_split_whole_hours_and_minute_edges() {
+        assert_eq!(
+            p("2026-12-09T08:17:30Z", "2026-12-09T11:42:10Z").reads(),
+            vec![
+                (
+                    Grain::Hour,
+                    vec![(t("2026-12-09T09:00:00Z"), t("2026-12-09T11:00:00Z"))]
+                ),
+                (
+                    Grain::Minute,
+                    vec![
+                        (t("2026-12-09T08:17:00Z"), t("2026-12-09T09:00:00Z")),
+                        (t("2026-12-09T11:00:00Z"), t("2026-12-09T11:42:10Z")),
+                    ]
+                ),
+            ]
+        );
+        assert_eq!(
+            p("2026-12-08T12:00:00Z", "2026-12-09T12:00:00Z").reads(),
+            vec![(
+                Grain::Hour,
+                vec![(t("2026-12-08T12:00:00Z"), t("2026-12-09T12:00:00Z"))]
+            )]
+        );
+        assert_eq!(
+            p("2026-12-09T09:05:00Z", "2026-12-09T09:40:00Z").reads(),
+            vec![(
+                Grain::Minute,
+                vec![(t("2026-12-09T09:05:00Z"), t("2026-12-09T09:40:00Z"))]
+            )]
+        );
+        // Hour grain: `from` truncated to the hour.
+        assert_eq!(
+            p("2026-12-06T08:30:00Z", "2026-12-09T12:00:00Z").reads(),
+            vec![(
+                Grain::Hour,
+                vec![(t("2026-12-06T08:00:00Z"), t("2026-12-09T12:00:00Z"))]
+            )]
+        );
+    }
 }

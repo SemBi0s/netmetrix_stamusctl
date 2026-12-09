@@ -20,10 +20,10 @@ use netmap_types::{
 };
 
 use super::{
-    FOLDED_EXTERNAL, FOLDED_EXTERNAL_LABEL, FOLDED_INTERNAL, FOLDED_INTERNAL_LABEL,
+    FOLDED_EXTERNAL, FOLDED_EXTERNAL_LABEL, FOLDED_INTERNAL, FOLDED_INTERNAL_LABEL, Family,
     MAX_QUERY_CHARS, MAX_SEARCH_HITS, Params, QResult, QueryError, Sql, alerted, best_names,
     check_params, conv_rows, from_micros, internal_pred, ip_val, label_for, ranges_pred,
-    service_label, ts,
+    rollup_rows, service_label, ts,
 };
 use crate::net::{Cidr, GroupKey, Networks, ip_text, parse_ip};
 
@@ -32,7 +32,7 @@ const RANKED: u64 = 10;
 /// Hosts shown in a network drill-down.
 const GROUP_HOSTS: usize = 300;
 /// Services listed per edge.
-const EDGE_SERVICES: u32 = 3;
+const EDGE_SERVICES: usize = 3;
 
 /// Top `limit` hosts by bytes (clamped to 10..=1000), the edges among them,
 /// and every other host folded into [`FOLDED_INTERNAL`] / [`FOLDED_EXTERNAL`]
@@ -169,28 +169,77 @@ fn parse_group(nets: &Networks, id: &str) -> QResult<GroupSel> {
     Err(unknown())
 }
 
-/// [`conv_rows`] with `b` = bytes both ways, for the `s` CTE of
-/// [`hosts_cte`].
-fn conv_bytes(c: &Connection, data_dir: &Path, p: &Params) -> QResult<Sql> {
+/// Address ranges that contain every host of group `g` (a superset: named
+/// networks ignore more specific names inside them), or `None` for
+/// Internet. Pushed into the drill-down scans; `member_pred` stays exact.
+fn group_ranges(nets: &Networks, g: GroupSel) -> Option<Vec<(u128, u128)>> {
+    match g.kind {
+        0 => named_groups(nets)
+            .get(g.key as usize)
+            .map(|(_, cidrs)| cidrs.iter().map(|c| (c.start, c.end)).collect()),
+        1 => {
+            let bits = if g.key >> 32 == 0xffff { 8 } else { 64 };
+            Some(vec![(g.key, g.key | ((1u128 << bits) - 1))])
+        }
+        _ => None,
+    }
+}
+
+/// `s`: the conversation rollups of the range pre-aggregated over buckets,
+/// keyed by `(src_ip, dst_ip, proto, dst_port, app_proto)`, with
+/// `b` = bytes both ways and `flows`. With `group` (drill-down), only rows
+/// with an end inside the group's ranges.
+fn conv_bytes(
+    c: &Connection,
+    data_dir: &Path,
+    p: &Params,
+    nets: &Networks,
+    group: Option<GroupSel>,
+) -> QResult<Sql> {
+    let extra = group.and_then(|g| group_ranges(nets, g)).map(|r| {
+        let mut e = Sql::new("(");
+        e.append(&ranges_pred("src_ip", &r)).push(" OR ");
+        e.append(&ranges_pred("dst_ip", &r)).push(")");
+        e
+    });
     let mut s = Sql::new(
-        "SELECT src_ip, dst_ip, proto, dst_port, app_proto, bytes_ts + bytes_tc AS b, flows \
-         FROM (",
+        "SELECT src_ip, dst_ip, proto, dst_port, app_proto, bytes_ts + bytes_tc AS b, \
+         flows FROM (",
     );
-    s.append(&conv_rows(c, data_dir, p)?).push(")");
+    s.append(&rollup_rows(c, data_dir, p, Family::Conv, extra.as_ref())?);
+    s.push(")");
     Ok(s)
 }
 
-/// `h`: bytes per host over the CTE `s`, optionally only hosts of `group`.
-fn hosts_cte(nets: &Networks, group: Option<GroupSel>) -> Sql {
-    let mut s = Sql::new(
-        "h AS (SELECT ip, SUM(b) AS bytes FROM (\
-         SELECT src_ip AS ip, b FROM s UNION ALL SELECT dst_ip, b FROM s) GROUP BY ip",
-    );
+/// `h`: bytes (in + out) per host, optionally only hosts of `group`. Read
+/// from the host rollups (fewer rows) unless a proto / port filter applies,
+/// then summed over both ends of the CTE `s`.
+fn hosts_cte(
+    c: &Connection,
+    data_dir: &Path,
+    p: &Params,
+    nets: &Networks,
+    group: Option<GroupSel>,
+) -> QResult<Sql> {
+    let mut s = if p.filtered() {
+        Sql::new(
+            "h AS (SELECT ip, SUM(b) AS bytes FROM (\
+             SELECT src_ip AS ip, b FROM s UNION ALL SELECT dst_ip, b FROM s) GROUP BY ip",
+        )
+    } else {
+        let extra = group
+            .and_then(|g| group_ranges(nets, g))
+            .map(|r| ranges_pred("ip", &r));
+        let mut s = Sql::new("h AS (SELECT ip, SUM(bytes_out + bytes_in) AS bytes FROM (");
+        s.append(&rollup_rows(c, data_dir, p, Family::Host, extra.as_ref())?);
+        s.push(") GROUP BY ip");
+        s
+    };
     if let Some(g) = group {
         s.push(" HAVING ").append(&member_pred("ip", nets, g));
     }
     s.push(")");
-    s
+    Ok(s)
 }
 
 /// Endpoint id of an edge row: the host, or its side's fold.
@@ -212,16 +261,22 @@ fn host_graph(
     limit: usize,
     group: Option<GroupSel>,
 ) -> QResult<GraphResponse> {
-    // One statement, one scan: `s` (the filtered rollup rows) and `r` (bytes,
-    // rank and side per host) are materialised once; nodes come out tagged 0
-    // and edges tagged 1. Each host gets a small integer key `k` (its rank
+    // One statement: nodes come out tagged 0 and per-edge services tagged 1.
+    // `r` (bytes, rank and side per host) is materialised once; `s` (the
+    // conversation rows) only when `h` also reads it (with a proto / port
+    // filter), otherwise it streams straight into the joins. Each host gets a small integer key `k` (its rank
     // within the limit, -1 / -2 for the internal / external fold), so edges
     // are grouped on integers rather than 128-bit IPs. Edges inner-join `r`
     // on both ends: in a drill-down (where `h` only has the group's hosts)
     // only the edges inside the group remain.
-    let mut q = Sql::new("WITH s AS MATERIALIZED (");
-    q.append(&conv_bytes(c, data_dir, p)?).push("), ");
-    q.append(&hosts_cte(nets, group));
+    let mut q = Sql::new(if p.filtered() {
+        "WITH s AS MATERIALIZED ("
+    } else {
+        "WITH s AS NOT MATERIALIZED ("
+    });
+    q.append(&conv_bytes(c, data_dir, p, nets, group)?)
+        .push("), ");
+    q.append(&hosts_cte(c, data_dir, p, nets, group)?);
     q.push(", r AS MATERIALIZED (SELECT *, CASE WHEN rk <= ");
     q.bind(Value::BigInt(limit as i64));
     q.push(
@@ -236,22 +291,17 @@ fn host_graph(
          e AS (SELECT r1.k AS sk, r2.k AS dk, s.proto, s.dst_port, s.app_proto, s.b, s.flows \
          FROM s JOIN r r1 ON s.src_ip = r1.ip JOIN r r2 ON s.dst_ip = r2.ip",
     );
-    q.push(&format!(
+    q.push(
         "), v0 AS (SELECT sk, dk, proto, dst_port, app_proto, SUM(b) AS b, SUM(flows) AS flows \
          FROM e GROUP BY sk, dk, proto, dst_port, app_proto), \
          v AS (SELECT sk, dk, proto, dst_port, arg_max(app_proto, b) AS app, \
-         SUM(b) AS bytes, SUM(flows) AS flows FROM v0 GROUP BY sk, dk, proto, dst_port), \
-         edges AS (SELECT sk, dk, proto, dst_port, app, bytes, \
-         SUM(bytes) OVER w AS eb, SUM(flows) OVER w AS ef FROM v \
-         WINDOW w AS (PARTITION BY sk, dk) \
-         QUALIFY row_number() OVER (PARTITION BY sk, dk \
-         ORDER BY bytes DESC, proto, dst_port) <= {EDGE_SERVICES}) \
+         SUM(b) AS bytes, SUM(flows) AS flows FROM v0 GROUP BY sk, dk, proto, dst_port) \
          SELECT 0 AS tag, k, ip, inside, NULL::BIGINT, NULL::VARCHAR, NULL::USMALLINT, \
-         NULL::VARCHAR, bytes::UBIGINT, rk::UBIGINT, NULL::UBIGINT FROM nodes \
+         NULL::VARCHAR, bytes::UBIGINT, rk::UBIGINT FROM nodes \
          UNION ALL \
-         SELECT 1, sk, NULL, NULL, dk, proto, dst_port, app, bytes::UBIGINT, eb::UBIGINT, \
-         ef::UBIGINT FROM edges"
-    ));
+         SELECT 1, sk, NULL, NULL, dk, proto, dst_port, app, bytes::UBIGINT, \
+         flows::UBIGINT FROM v",
+    );
     type Out = (
         i32,
         i64,
@@ -263,7 +313,6 @@ fn host_graph(
         Option<String>,
         u64,
         u64,
-        Option<u64>,
     );
     let out: Vec<Out> = q.rows(c, |r| {
         Ok((
@@ -277,7 +326,6 @@ fn host_graph(
             r.get(7)?,
             r.get(8)?,
             r.get(9)?,
-            r.get(10)?,
         ))
     })?;
     let (node_rows, edge_rows): (Vec<Out>, Vec<Out>) = out.into_iter().partition(|r| r.0 == 0);
@@ -322,31 +370,32 @@ fn host_graph(
         })
         .collect();
 
-    // An edge and its (bytes, label) services.
+    // An edge (bytes and flows summed over its services) and its
+    // (bytes, label) services; the top 3 labels are kept below.
     type EdgeAcc = (GraphEdge, Vec<(u64, String)>);
     let mut edges: HashMap<(String, String), EdgeAcc> = HashMap::new();
-    for (_, sk, _, _, dk, proto, port, app, svc_bytes, bytes, flows) in edge_rows {
+    for (_, sk, _, _, dk, proto, port, app, svc_bytes, svc_flows) in edge_rows {
         let (Some(src), Some(dst)) = (ids.get(&sk), dk.and_then(|dk| ids.get(&dk))) else {
             continue;
         };
         if src == dst {
             continue;
         }
-        let (src, dst) = (src.clone(), dst.clone());
-        let proto = proto.unwrap_or_default();
-        let flows = flows.unwrap_or(0);
         let e = edges.entry((src.clone(), dst.clone())).or_insert_with(|| {
             (
                 GraphEdge {
-                    src,
-                    dst,
-                    bytes,
-                    flows,
+                    src: src.clone(),
+                    dst: dst.clone(),
+                    bytes: 0,
+                    flows: 0,
                     services: Vec::new(),
                 },
                 Vec::new(),
             )
         });
+        e.0.bytes += svc_bytes;
+        e.0.flows += svc_flows;
+        let proto = proto.unwrap_or_default();
         e.1.push((svc_bytes, service_label(&proto, port, app.as_deref())));
     }
     let mut edges: Vec<GraphEdge> = edges
@@ -354,6 +403,9 @@ fn host_graph(
         .map(|(mut e, mut svc)| {
             svc.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             for (_, label) in svc {
+                if e.services.len() == EDGE_SERVICES {
+                    break;
+                }
                 if !e.services.contains(&label) {
                     e.services.push(label);
                 }
@@ -386,10 +438,15 @@ pub fn networks(
     let (kind, key) = group_exprs("ip", nets);
 
     // One pass: group totals (tag 0) and inter-group edges (tag 1).
-    let mut q = Sql::new("WITH s AS MATERIALIZED (");
-    q.append(&conv_bytes(&tx, data_dir, p)?)
+    // `s` streams into the edge join unless `h` also reads it (filtered).
+    let mut q = Sql::new(if p.filtered() {
+        "WITH s AS MATERIALIZED ("
+    } else {
+        "WITH s AS NOT MATERIALIZED ("
+    });
+    q.append(&conv_bytes(&tx, data_dir, p, nets, None)?)
         .push("), ")
-        .append(&hosts_cte(nets, None));
+        .append(&hosts_cte(&tx, data_dir, p, nets, None)?);
     q.push(", g AS MATERIALIZED (SELECT ip, bytes, ")
         .append(&kind);
     q.push(" AS gk, ").append(&key).push(
@@ -463,12 +520,14 @@ pub fn networks(
 
 /// Top `limit` (clamped to 1..=100) source → service → destination paths by
 /// bytes. Rows with the same service label (e.g. DNS over TCP and UDP) are
-/// merged. `first` / `last` are the first and last rollup buckets seen.
+/// merged. `first` / `last` are the first and last rollup buckets seen:
+/// minute precision at the edges of the range, hour precision in its whole
+/// hours (see [`Params::reads`](super::Params)).
 pub fn paths(c: &Connection, data_dir: &Path, p: &Params, limit: usize) -> QResult<PathsResponse> {
     let tx = c.unchecked_transaction()?;
     check_params(&tx, p)?;
     // Rank on sums only, then find the dominant `app_proto` of the top paths
-    // alone (a second, cheap scan joined to at most 100 rows): `arg_max` on
+    // alone (a second, cheap scan joined to at most 300 rows): `arg_max` on
     // strings over every row costs more than the scan.
     let mut q = Sql::new("WITH s AS NOT MATERIALIZED (");
     q.append(&conv_rows(&tx, data_dir, p)?);
@@ -547,12 +606,24 @@ pub fn top_talkers(
 ) -> QResult<Vec<TopTalker>> {
     let tx = c.unchecked_transaction()?;
     check_params(&tx, p)?;
-    let mut q = Sql::new("WITH s AS (");
-    q.append(&conv_rows(&tx, data_dir, p)?);
+    // Host rollups when no filter applies (fewer rows); otherwise both ends
+    // of the filtered conversations.
+    let mut q = if p.filtered() {
+        let mut q = Sql::new("WITH s AS (");
+        q.append(&conv_rows(&tx, data_dir, p)?);
+        q.push(
+            "), x AS (SELECT src_ip AS ip, bytes_ts AS o, bytes_tc AS i FROM s UNION ALL \
+             SELECT dst_ip, bytes_tc, bytes_ts FROM s)",
+        );
+        q
+    } else {
+        let mut q = Sql::new("WITH x AS (SELECT ip, bytes_out AS o, bytes_in AS i FROM (");
+        q.append(&rollup_rows(&tx, data_dir, p, Family::Host, None)?);
+        q.push("))");
+        q
+    };
     q.push(
-        ") SELECT ip, SUM(o)::UBIGINT, SUM(i)::UBIGINT FROM (\
-         SELECT src_ip AS ip, bytes_ts AS o, bytes_tc AS i FROM s UNION ALL \
-         SELECT dst_ip, bytes_tc, bytes_ts FROM s) \
+        " SELECT ip, SUM(o)::UBIGINT, SUM(i)::UBIGINT FROM x \
          GROUP BY ip ORDER BY SUM(o) + SUM(i) DESC, ip LIMIT ",
     );
     q.bind(Value::UBigInt(limit.clamp(1, 100) as u64));
