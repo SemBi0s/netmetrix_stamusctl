@@ -41,9 +41,10 @@
 //! **Pager host** [`PAGER`] `172.16.5.5`, 2026-12-07 06:00–06:37:20 UTC
 //! (archived, outside every `-24h` window): [`PAGER_FLOWS`] = 450 flows,
 //! flow number `k` (0..450) ends at 06:00 + `(k / 2) × 10 s` (two flows per
-//! `ts_end`, told apart by `flow_id` = 1000 + k): `k % 3 == 0` → 150 inbound
-//! `172.16.5.7` → `172.16.5.5` TCP →22 (60 + 40 bytes); otherwise 300
-//! outbound `172.16.5.5` → `172.16.5.6` TCP →443 tls (100 + 900 bytes).
+//! `ts_end`, told apart by `flow_id` = 1000 + k and by their source
+//! port): `k % 3 == 0` → 150 inbound `172.16.5.7:(40000 + k)` →
+//! `172.16.5.5` TCP →22 (60 + 40 bytes); otherwise 300 outbound
+//! `172.16.5.5:(50000 + k)` → `172.16.5.6` TCP →443 tls (100 + 900 bytes).
 //! Use [`pager_params`].
 //!
 //! Other events: a fileinfo `rapport.pdf` (120 000 bytes, smb) from
@@ -596,7 +597,7 @@ fn pager_flows() -> Vec<Event> {
                     "live",
                     end,
                     "172.16.5.7",
-                    Some(40000),
+                    Some(40000 + k as u16),
                     PAGER,
                     Some(22),
                     "TCP",
@@ -609,7 +610,7 @@ fn pager_flows() -> Vec<Event> {
                     "live",
                     end,
                     PAGER,
-                    Some(50000),
+                    Some(50000 + k as u16),
                     "172.16.5.6",
                     Some(443),
                     "TCP",

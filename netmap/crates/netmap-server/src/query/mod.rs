@@ -217,6 +217,13 @@ fn parse_instant(s: &str, now: DateTime<Utc>) -> QResult<DateTime<Utc>> {
 }
 
 fn check_range(from: DateTime<Utc>, to: DateTime<Utc>) -> QResult<()> {
+    // Bounds every later computation on the range (previous window, bucket
+    // edges, day partitions) far from chrono's limits.
+    let earliest = DateTime::<Utc>::UNIX_EPOCH;
+    let latest = DateTime::from_timestamp_micros(253_402_300_799_999_999).unwrap_or(earliest);
+    if from < earliest || to > latest {
+        return invalid("date hors limites : de 1970 à 9999");
+    }
     if from >= to {
         return invalid("la fin de la période doit être postérieure à son début");
     }

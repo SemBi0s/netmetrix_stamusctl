@@ -391,6 +391,15 @@ fn names_alerts_files() {
 }
 
 fn page(f: &Fixture, filter: &FlowFilter, cursor: Option<&str>) -> Result<FlowPage, QueryError> {
+    page_n(f, filter, cursor, 200)
+}
+
+fn page_n(
+    f: &Fixture,
+    filter: &FlowFilter,
+    cursor: Option<&str>,
+    n: usize,
+) -> Result<FlowPage, QueryError> {
     host_flows(
         &f.conn(),
         f.dir.path(),
@@ -398,7 +407,7 @@ fn page(f: &Fixture, filter: &FlowFilter, cursor: Option<&str>) -> Result<FlowPa
         ip(PAGER),
         filter,
         cursor,
-        200,
+        n,
     )
     .map(RawOr::unwrap_data)
 }
@@ -488,7 +497,7 @@ fn flows_pagination_is_stable() {
     );
     assert_eq!(
         by(FlowFilter {
-            port: Some(40000),
+            port: Some(22),
             ..Default::default()
         }),
         150
@@ -580,7 +589,7 @@ fn csv_has_french_header_and_all_rows() {
     assert_eq!(lines.len(), 1 + PAGER_FLOWS);
     assert_eq!(
         lines[1],
-        "2026-12-07T06:37:18Z;2026-12-07T06:37:20Z;172.16.5.5;50000;172.16.5.6;443;TCP;tls;1;0;100;900;closed"
+        "2026-12-07T06:37:18Z;2026-12-07T06:37:20Z;172.16.5.5;50449;172.16.5.6;443;TCP;tls;1;0;100;900;closed"
     );
     assert!(lines[1..].iter().all(|l| l.split(';').count() == 13));
     // Filters apply; the cap ends with a French comment line.
@@ -748,4 +757,141 @@ fn host_page_24h_under_500ms() {
             "{profile:?} worst p95 {worst:?}"
         );
     }
+}
+
+/// Page boundaries inside a `ts_end` tie group (two flows per `ts_end`):
+/// odd page sizes put the cut between the two flows of a group.
+#[test]
+fn flows_pagination_ties_across_page_boundary() {
+    let f = fixture_store();
+    for size in [199usize, 201] {
+        let mut rows = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut sizes = Vec::new();
+        loop {
+            let pg = page_n(&f, &FlowFilter::default(), cursor.as_deref(), size).unwrap();
+            assert_eq!(pg.total, PAGER_FLOWS as u64);
+            sizes.push(pg.rows.len());
+            rows.extend(pg.rows);
+            match pg.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+            assert!(sizes.len() < 10);
+        }
+        assert_eq!(rows.len(), PAGER_FLOWS, "size {size}: {sizes:?}");
+        // The cut falls inside a tie group: same ts_end on both sides.
+        assert_eq!(rows[size - 1].ts_end, rows[size].ts_end, "size {size}");
+        let keys: HashSet<_> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.ts_end,
+                    r.src_ip.clone(),
+                    r.src_port,
+                    r.dst_ip.clone(),
+                    r.dst_port,
+                    r.bytes_ts,
+                )
+            })
+            .collect();
+        assert_eq!(keys.len(), PAGER_FLOWS, "size {size}");
+    }
+}
+
+/// A crafted cursor at the edge of chrono's range must be rejected, never
+/// panic (`ts_end + 1 µs` used to overflow).
+#[test]
+fn flows_crafted_out_of_range_cursor_is_invalid() {
+    fn b64url(b: &[u8]) -> String {
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in b.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, x)| n | (u32::from(*x) << (16 - 8 * i)));
+            for i in 0..=chunk.len() {
+                out.push(A[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            }
+        }
+        out
+    }
+    let cursor = |ts_end: i64| {
+        let mut b = vec![1u8];
+        b.extend_from_slice(&ts_end.to_be_bytes());
+        b.extend_from_slice(&1u64.to_be_bytes());
+        b.extend_from_slice(&ip(PAGER).to_be_bytes());
+        b.extend_from_slice(&ip("172.16.5.6").to_be_bytes());
+        b.extend_from_slice(&50000i32.to_be_bytes());
+        b.extend_from_slice(&443i32.to_be_bytes());
+        b64url(&b)
+    };
+    let f = fixture_store();
+    let max = chrono::DateTime::<chrono::Utc>::MAX_UTC.timestamp_micros();
+    let min = chrono::DateTime::<chrono::Utc>::MIN_UTC.timestamp_micros();
+    for ts in [max, min, -1, i64::MIN, i64::MAX, 253_402_300_800_000_000] {
+        let r = page(&f, &FlowFilter::default(), Some(&cursor(ts)));
+        assert!(matches!(r, Err(QueryError::Invalid(_))), "{ts}: {r:?}");
+    }
+    // A valid position still works.
+    let ok = page(
+        &f,
+        &FlowFilter::default(),
+        Some(&cursor(t("2026-12-07T06:10:00Z").timestamp_micros())),
+    );
+    assert!(!ok.unwrap().rows.is_empty());
+}
+
+/// Dates outside 1970..=9999 are refused before any arithmetic on them.
+#[test]
+fn range_outside_supported_years_is_invalid() {
+    let f = fixture_store();
+    let c = f.conn();
+    let d = f.dir.path();
+    let p = params_in("live", t("0001-01-01T00:00:00Z"), t("0001-01-02T00:00:00Z"));
+    assert!(matches!(
+        host_summary(&c, d, &p, &f.nets, ip("10.0.1.42")),
+        Err(QueryError::Invalid(_))
+    ));
+    assert!(matches!(
+        host_timeline(&c, d, &p, ip("10.0.1.42")),
+        Err(QueryError::Invalid(_))
+    ));
+    assert!(matches!(
+        netmap_server::query::parse_range(
+            "1969-12-31T00:00:00Z",
+            Some("1970-01-02T00:00:00Z"),
+            now()
+        ),
+        Err(QueryError::Invalid(_))
+    ));
+}
+
+/// A live range exactly as long as the raw retention (`-30d`, with `now`
+/// read a little later) still gets its raw data: one day of grace.
+#[test]
+fn raw_retention_has_one_day_of_grace() {
+    let f = fixture_store();
+    let c = f.conn();
+    let d = f.dir.path();
+    let h = ip("10.0.1.42");
+    let edge = params_in(
+        "live",
+        now() - Duration::days(30) - Duration::seconds(1),
+        now(),
+    );
+    assert!(matches!(
+        host_alerts(&c, d, &edge, h, None).unwrap(),
+        RawOr::Data(_)
+    ));
+    let late = params_in(
+        "live",
+        now() - Duration::days(31) - Duration::seconds(1),
+        now(),
+    );
+    assert!(matches!(
+        host_alerts(&c, d, &late, h, None).unwrap(),
+        RawOr::Notice(_)
+    ));
 }

@@ -714,13 +714,14 @@ pub fn host_services(
 // ---------------------------------------------------------------------------
 // Raw-backed lists.
 
-/// The notice when the range starts beyond the live raw retention.
+/// The notice when the range starts beyond the live raw retention, with one
+/// day of grace: a range exactly as long as the retention (`-30d`, `now`
+/// read a moment later) keeps its data; the oldest rows are simply gone.
 fn raw_notice(p: &Params) -> Option<RawNotice> {
-    (p.dataset == "live" && p.from < p.now - TimeDelta::days(i64::from(p.raw_days))).then_some(
-        RawNotice {
-            retained_days: p.raw_days,
-        },
-    )
+    let limit = TimeDelta::days(i64::from(p.raw_days) + 1);
+    (p.dataset == "live" && p.from < p.now - limit).then_some(RawNotice {
+        retained_days: p.raw_days,
+    })
 }
 
 /// `SELECT <cols> FROM <raw table scan> WHERE <ts_col> in [from, to) AND
@@ -952,6 +953,15 @@ pub fn host_files(
 /// `src_port`, `dst_port` (NULL as -1), all descending. `(ts_end, flow_id)`
 /// alone may repeat (no flow id, or the same one in two flows), the rest
 /// makes ties practically impossible.
+///
+/// `proto` is left out on purpose: two flows with the same end instant (to
+/// the microsecond), flow id and 4-tuple but different protocols would tie,
+/// and a page cut between them could skip one. That needs a TCP and a UDP
+/// flow with equal ports and `flow_id` (Suricata's flow hash includes the
+/// protocol), so a shorter cursor is worth it.
+///
+/// `ts_end` must lie in [`MIN_CURSOR_US`]..=[`MAX_CURSOR_US`]
+/// (1970-01-01 to 9999-12-31), so arithmetic on it cannot overflow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FlowKey {
     ts_end: i64,
@@ -963,6 +973,9 @@ struct FlowKey {
 }
 
 const CURSOR_VERSION: u8 = 1;
+/// Accepted cursor `ts_end`: 1970-01-01T00:00:00Z ..= 9999-12-31T23:59:59.999999Z.
+const MIN_CURSOR_US: i64 = 0;
+const MAX_CURSOR_US: i64 = 253_402_300_799_999_999;
 const CURSOR_LEN: usize = 1 + 8 + 8 + 16 + 16 + 4 + 4;
 
 impl FlowKey {
@@ -1004,11 +1017,19 @@ impl FlowKey {
         let port_ok = |p: i32| (-1..=65_535).contains(&p);
         if !port_ok(k.sport)
             || !port_ok(k.dport)
-            || DateTime::from_timestamp_micros(k.ts_end).is_none()
+            || !(MIN_CURSOR_US..=MAX_CURSOR_US).contains(&k.ts_end)
         {
             return Err(bad());
         }
         Ok(k)
+    }
+
+    /// The exclusive upper bound of the rows after this key (`ts_end` +
+    /// 1 µs); checked, an overflow is [`QueryError::Invalid`].
+    fn end_bound(&self) -> QResult<DateTime<Utc>> {
+        DateTime::from_timestamp_micros(self.ts_end)
+            .and_then(|t| t.checked_add_signed(TimeDelta::microseconds(1)))
+            .ok_or_else(|| QueryError::Invalid("curseur de pagination invalide".into()))
     }
 
     /// `(key) < (self)` in the flow order, expanded lexicographically.
@@ -1155,7 +1176,7 @@ pub fn host_flows(
         Some(k) => {
             let mut s = pred.clone();
             s.push(" AND ").append(&k.before_pred());
-            let to = (from_micros(k.ts_end) + TimeDelta::microseconds(1)).min(p.to);
+            let to = k.end_bound()?.min(p.to);
             (to, s)
         }
         None => (p.to, pred),
@@ -1218,8 +1239,10 @@ pub fn host_flows_csv_capped(
     )?;
     q.push(FLOW_ORDER).push(" LIMIT ");
     q.bind(Value::UBigInt(max_rows as u64 + 1));
-    writeln!(out, "{CSV_HEADER}").map_err(io)?;
+    // Prepared before anything is written: a failing query leaves `out`
+    // empty (the API can still answer a JSON error).
     let mut st = tx.prepare(&q.text)?;
+    writeln!(out, "{CSV_HEADER}").map_err(io)?;
     let mut rows = st.query(params_from_iter(q.params.iter()))?;
     let mut n = 0usize;
     let time = |t: DateTime<Utc>| t.to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -1340,6 +1363,35 @@ mod tests {
         assert!(b64url_decode("a").is_none());
         assert!(b64url_decode("ab=c").is_none());
         assert!(b64url_decode("a+bc").is_none());
+    }
+
+    #[test]
+    fn cursor_ts_end_out_of_range_is_invalid() {
+        let key = |ts_end| FlowKey {
+            ts_end,
+            flow_id: 1,
+            src: 1,
+            dst: 2,
+            sport: 1,
+            dport: 2,
+        };
+        let max = DateTime::<Utc>::MAX_UTC.timestamp_micros();
+        let min = DateTime::<Utc>::MIN_UTC.timestamp_micros();
+        for ts in [max, min, -1, i64::MIN, 253_402_300_800_000_000] {
+            assert!(
+                matches!(
+                    FlowKey::decode(&key(ts).encode()),
+                    Err(QueryError::Invalid(_))
+                ),
+                "{ts}"
+            );
+        }
+        // The edges of the accepted range decode, and their next instant is
+        // computed without overflow.
+        for ts in [0, 253_402_300_799_999_999] {
+            let k = FlowKey::decode(&key(ts).encode()).unwrap();
+            assert!(k.end_bound().is_ok());
+        }
     }
 
     #[test]
