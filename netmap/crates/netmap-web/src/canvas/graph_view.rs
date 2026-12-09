@@ -11,10 +11,12 @@ mod draw;
 use super::hit::{SpatialGrid, hit_edge, hit_node};
 use super::model::{Fill, GraphModel};
 use super::palette::{self, Palette};
+use super::pins::Pins;
 use super::protocol::seed_for;
 use super::store;
 use super::view::{Bounds, View, size_scale, wheel_factor};
 use super::worker_bridge::{LayoutEvent, LayoutHandle};
+use gloo_timers::callback::Timeout;
 use leptos::html::{Canvas, Div};
 use leptos::prelude::*;
 use netmap_types::GraphResponse;
@@ -26,8 +28,8 @@ use std::rc::{Rc, Weak};
 use wasm_bindgen::prelude::*;
 use web_sys::{
     AddEventListenerOptions, CanvasRenderingContext2d, Event, HtmlCanvasElement, HtmlElement,
-    KeyboardEvent, MutationObserver, MutationObserverInit, PointerEvent, ResizeObserver,
-    WheelEvent,
+    KeyboardEvent, MouseEvent, MutationObserver, MutationObserverInit, PointerEvent,
+    ResizeObserver, WheelEvent,
 };
 
 /// Hit tolerance around nodes and edges, in CSS pixels.
@@ -87,8 +89,9 @@ struct Engine {
     xy: Vec<f32>,
     /// Screen positions (scratch buffer reused by `draw`).
     screen: Vec<(f64, f64)>,
-    /// Nodes held in place by the user.
-    fixed: Vec<Option<(f32, f32)>>,
+    /// Nodes held in place by the user (dragged; released by double-click
+    /// or "Libérer toutes les positions").
+    pins: Pins,
     view: View,
     /// Keep the graph framed until the user pans or zooms.
     auto_fit: bool,
@@ -179,11 +182,9 @@ impl Engine {
     }
 
     fn fixed_ids(&self) -> Vec<String> {
-        self.fixed
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.is_some())
-            .map(|(i, _)| self.model.nodes[i].id.clone())
+        self.pins
+            .indices()
+            .map(|i| self.model.nodes[i].id.clone())
             .collect()
     }
 }
@@ -198,10 +199,16 @@ struct Ctx {
     g: CanvasRenderingContext2d,
     raf: Cell<Option<i32>>,
     raf_cb: RefCell<Option<Closure<dyn FnMut()>>>,
-    on_select: Callback<String>,
+    on_select: Callback<Option<String>>,
     on_hover: Callback<Option<HoverInfo>>,
     running: RwSignal<bool>,
     failed: RwSignal<bool>,
+    /// Number of pinned nodes (shows "Libérer toutes les positions").
+    pinned: RwSignal<usize>,
+}
+
+fn finite(p: (f32, f32)) -> bool {
+    p.0.is_finite() && p.1.is_finite()
 }
 
 fn offset(ev: &PointerEvent) -> (f64, f64) {
@@ -271,6 +278,7 @@ impl Ctx {
                 .iter()
                 .enumerate()
                 .map(|(i, nd)| (nd.id.clone(), (e.xy[2 * i], e.xy[2 * i + 1])))
+                .filter(|(_, p)| finite(*p))
                 .collect()
         } else {
             HashMap::new()
@@ -281,6 +289,7 @@ impl Ctx {
             .pos
             .into_iter()
             .map(|(id, [x, y])| (id, (x, y)))
+            .filter(|(_, p)| finite(*p))
             .collect();
         // Same view refreshed: what is on screen wins; another view: its
         // saved layout wins.
@@ -294,7 +303,7 @@ impl Ctx {
             .iter()
             .filter_map(|nd| {
                 let p = first.get(&nd.id).or_else(|| second.get(&nd.id))?;
-                Some((nd.id.clone(), *p))
+                finite(*p).then(|| (nd.id.clone(), *p))
             })
             .collect();
         let fixed: HashSet<String> = fixed
@@ -302,11 +311,9 @@ impl Ctx {
             .filter(|id| pinned.contains_key(id))
             .collect();
 
-        e.fixed = model
-            .nodes
-            .iter()
-            .map(|nd| fixed.contains(&nd.id).then(|| pinned[&nd.id]))
-            .collect();
+        let ids: Vec<&str> = model.nodes.iter().map(|nd| nd.id.as_str()).collect();
+        e.pins = Pins::restore(&ids, &pinned, &fixed);
+        let pin_count = e.pins.count();
         e.xy = if !pinned.is_empty() && pinned.len() == n {
             model
                 .nodes
@@ -350,6 +357,7 @@ impl Ctx {
         let nodes = e.model.layout_nodes();
         let edges = e.model.layout_edges();
         drop(e);
+        self.pinned.set(pin_count);
 
         if n == 0 {
             if let Some(l) = self.layout.borrow().as_ref() {
@@ -359,7 +367,15 @@ impl Ctx {
             self.schedule();
             return;
         }
-        if self.layout.borrow().is_none() {
+        // No worker yet, or the previous one failed: (re)create it, so a
+        // refresh retries instead of waiting on a dead worker.
+        let needs_worker = self
+            .layout
+            .borrow()
+            .as_ref()
+            .is_none_or(LayoutHandle::failed);
+        if needs_worker {
+            self.layout.borrow_mut().take();
             let weak: Weak<Ctx> = Rc::downgrade(self);
             match LayoutHandle::new(move |ev| {
                 if let Some(c) = weak.upgrade() {
@@ -374,6 +390,9 @@ impl Ctx {
                 }
             }
         }
+        // Set before `start`: a failure it reports must win.
+        self.failed.set(false);
+        self.running.set(true);
         if let Some(l) = self.layout.borrow().as_ref() {
             l.start(
                 nodes,
@@ -383,8 +402,6 @@ impl Ctx {
                 fixed.into_iter().collect(),
             );
         }
-        self.failed.set(false);
-        self.running.set(true);
         self.schedule();
     }
 
@@ -395,15 +412,11 @@ impl Ctx {
                 if xy.len() != 2 * e.model.nodes.len() {
                     return;
                 }
-                e.xy = xy;
+                let eng = &mut *e;
+                eng.xy = xy;
                 // The page is the source of truth for pinned nodes (a frame
                 // may predate the latest drag).
-                for i in 0..e.fixed.len() {
-                    if let Some((x, y)) = e.fixed[i] {
-                        e.xy[2 * i] = x;
-                        e.xy[2 * i + 1] = y;
-                    }
-                }
+                eng.pins.apply(&mut eng.xy);
                 e.grid_dirty = true;
                 if e.auto_fit {
                     e.fit();
@@ -419,6 +432,19 @@ impl Ctx {
                 leptos::logging::error!("netmap: disposition : {msg}");
                 self.running.set(false);
                 self.failed.set(true);
+                // Drop the dead handle once this callback has returned (it
+                // runs inside one of the handle's own closures); the next
+                // `set_data` creates a fresh worker.
+                let weak = Rc::downgrade(self);
+                Timeout::new(0, move || {
+                    if let Some(c) = weak.upgrade() {
+                        let dead = c.layout.borrow().as_ref().is_some_and(LayoutHandle::failed);
+                        if dead {
+                            c.layout.borrow_mut().take();
+                        }
+                    }
+                })
+                .forget();
             }
         }
     }
@@ -435,12 +461,7 @@ impl Ctx {
             .iter()
             .enumerate()
             .map(|(i, nd)| (nd.id.as_str(), e.xy[2 * i], e.xy[2 * i + 1]));
-        let fixed = e
-            .fixed
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.is_some())
-            .map(|(i, _)| e.model.nodes[i].id.as_str());
+        let fixed = e.pins.indices().map(|i| e.model.nodes[i].id.as_str());
         store::save(key, &store::encode(pos, fixed));
     }
 
@@ -461,15 +482,57 @@ impl Ctx {
         self.schedule();
     }
 
+    /// Selects `t` (`None` = deselect) and tells the parent. Deselecting
+    /// when nothing is selected stays silent.
     fn select(self: &Rc<Self>, t: Option<Target>) {
         let mut e = self.engine.borrow_mut();
         e.selected = t;
         let id = t.map(|t| e.target_id(t));
-        e.selected_id = id.clone();
+        let was = std::mem::replace(&mut e.selected_id, id.clone());
         drop(e);
         self.schedule();
-        if let Some(id) = id {
+        if id.is_some() || was.is_some() {
             self.on_select.run(id);
+        }
+    }
+
+    /// Releases node `i` if it is pinned.
+    fn unpin(self: &Rc<Self>, i: usize) {
+        let mut e = self.engine.borrow_mut();
+        if !e.pins.unpin(i) {
+            return;
+        }
+        let count = e.pins.count();
+        drop(e);
+        if let Some(l) = self.layout.borrow().as_ref() {
+            l.fix(i, None);
+        }
+        self.pinned.set(count);
+        self.save();
+        self.schedule();
+    }
+
+    /// "Libérer toutes les positions".
+    fn release_all(self: &Rc<Self>) {
+        let released = self.engine.borrow_mut().pins.clear();
+        if released.is_empty() {
+            return;
+        }
+        if let Some(l) = self.layout.borrow().as_ref() {
+            for i in released {
+                l.fix(i, None);
+            }
+        }
+        self.pinned.set(0);
+        self.save();
+        self.schedule();
+    }
+
+    fn double_click(self: &Rc<Self>, ev: &MouseEvent) {
+        let p = (f64::from(ev.offset_x()), f64::from(ev.offset_y()));
+        let hit = self.engine.borrow_mut().hit(p);
+        if let Some(Target::Node(i)) = hit {
+            self.unpin(i);
         }
     }
 
@@ -526,6 +589,7 @@ impl Ctx {
             q.2 = p.1;
         }
         let mut fix: Option<(usize, (f32, f32))> = None;
+        let mut newly_pinned = None;
         let mut hover_out: Option<Option<HoverInfo>> = None;
         match e.gesture {
             Gesture::Pinch if e.pointers.len() >= 2 && before.len() >= 2 => {
@@ -564,12 +628,18 @@ impl Ctx {
                 if dragging || dist(p, start) >= DRAG_THRESHOLD_PX {
                     let (wx, wy) = e.view.to_world(p.0, p.1);
                     let at = ((wx + grab.0) as f32, (wy + grab.1) as f32);
-                    if e.positioned() {
+                    // The user takes over the view from here.
+                    e.auto_fit = false;
+                    if e.positioned() && finite(at) {
+                        let was_pinned = e.pins.get(idx).is_some();
                         e.xy[2 * idx] = at.0;
                         e.xy[2 * idx + 1] = at.1;
-                        e.fixed[idx] = Some(at);
+                        e.pins.pin(idx, at);
                         e.grid_dirty = true;
                         fix = Some((idx, at));
+                        if !was_pinned {
+                            newly_pinned = Some(e.pins.count());
+                        }
                     }
                     e.gesture = Gesture::Node {
                         idx,
@@ -605,6 +675,9 @@ impl Ctx {
         {
             l.fix(idx, Some(at));
         }
+        if let Some(count) = newly_pinned {
+            self.pinned.set(count);
+        }
         self.schedule();
         if let Some(h) = hover_out {
             self.on_hover.run(h);
@@ -612,6 +685,15 @@ impl Ctx {
     }
 
     fn pointer_up(self: &Rc<Self>, ev: &PointerEvent) {
+        self.pointer_end(ev, false);
+    }
+
+    /// `pointercancel`: end the gesture without treating it as a click.
+    fn pointer_cancel(self: &Rc<Self>, ev: &PointerEvent) {
+        self.pointer_end(ev, true);
+    }
+
+    fn pointer_end(self: &Rc<Self>, ev: &PointerEvent, cancelled: bool) {
         let p = offset(ev);
         let id = ev.pointer_id();
         let _ = self.canvas.release_pointer_capture(id);
@@ -625,15 +707,30 @@ impl Ctx {
                 idx,
                 dragging: false,
                 ..
-            } => click = Some(Some(Target::Node(idx))),
+            } if !cancelled => click = Some(Some(Target::Node(idx))),
             Gesture::Node { dragging: true, .. } => dragged = true,
-            Gesture::Pan { moved: false, .. } => click = Some(e.hit(p)),
-            Gesture::Pinch if !e.pointers.is_empty() => e.gesture = Gesture::Pinch,
+            Gesture::Pan { moved: false, .. } if !cancelled => click = Some(e.hit(p)),
+            Gesture::Pinch => match e.pointers.as_slice() {
+                // One finger left: carry on panning with it (never a click).
+                [(_, x, y)] => {
+                    let at = (*x, *y);
+                    e.gesture = Gesture::Pan {
+                        last: at,
+                        start: at,
+                        moved: true,
+                    };
+                }
+                [] => {}
+                _ => e.gesture = Gesture::Pinch,
+            },
             _ => {}
         }
         let running = self.running.get_untracked();
+        let still_down = e.gesture != Gesture::None;
         drop(e);
-        self.set_cursor("grab");
+        if !still_down {
+            self.set_cursor("grab");
+        }
         if let Some(t) = click {
             self.select(t);
         }
@@ -682,8 +779,11 @@ impl Ctx {
                 return;
             }
             "Escape" => {
-                e.selected = None;
-                e.selected_id = None;
+                // Deselect and tell the parent; the view is untouched.
+                drop(e);
+                ev.prevent_default();
+                self.select(None);
+                return;
             }
             _ => return,
         }
@@ -713,6 +813,16 @@ impl Ctx {
     }
 }
 
+/// Callbacks and signals linking the canvas glue to the component.
+#[derive(Clone, Copy)]
+struct Links {
+    on_select: Callback<Option<String>>,
+    on_hover: Callback<Option<HoverInfo>>,
+    running: RwSignal<bool>,
+    failed: RwSignal<bool>,
+    pinned: RwSignal<usize>,
+}
+
 type Listener = (&'static str, Closure<dyn FnMut(Event)>);
 
 /// Listener closures, observers and the shared context of one mounted view.
@@ -729,11 +839,15 @@ impl Mounted {
         wrap: HtmlElement,
         canvas: HtmlCanvasElement,
         compact: bool,
-        on_select: Callback<String>,
-        on_hover: Callback<Option<HoverInfo>>,
-        running: RwSignal<bool>,
-        failed: RwSignal<bool>,
+        links: Links,
     ) -> Result<Mounted, JsValue> {
+        let Links {
+            on_select,
+            on_hover,
+            running,
+            failed,
+            pinned,
+        } = links;
         let g: CanvasRenderingContext2d = canvas
             .get_context("2d")?
             .ok_or_else(|| JsValue::from_str("pas de contexte 2D"))?
@@ -744,7 +858,7 @@ impl Mounted {
                 fills: Vec::new(),
                 xy: Vec::new(),
                 screen: Vec::new(),
-                fixed: Vec::new(),
+                pins: Pins::default(),
                 view: View::default(),
                 auto_fit: true,
                 grid: SpatialGrid::default(),
@@ -771,6 +885,7 @@ impl Mounted {
             on_hover,
             running,
             failed,
+            pinned,
         });
         let mut m = Mounted {
             ctx: ctx.clone(),
@@ -789,7 +904,12 @@ impl Mounted {
             .push(("pointermove", pointer(Ctx::pointer_move)));
         m.listeners.push(("pointerup", pointer(Ctx::pointer_up)));
         m.listeners
-            .push(("pointercancel", pointer(Ctx::pointer_up)));
+            .push(("pointercancel", pointer(Ctx::pointer_cancel)));
+        let c = ctx.clone();
+        m.listeners.push((
+            "dblclick",
+            Closure::new(move |ev: Event| c.double_click(ev.unchecked_ref())),
+        ));
         let c = ctx.clone();
         m.listeners.push((
             "pointerleave",
@@ -873,7 +993,8 @@ impl Drop for Mounted {
 /// - `cache_key`: identifies the view (dataset + range + filters); positions
 ///   are saved under `localStorage["netmap:pos:<cache_key>"]` once the
 ///   layout settles and reused as start positions next time.
-/// - `on_select`: node id, or `src→dst` edge id, on click.
+/// - `on_select`: `Some(node id)` or `Some(src→dst edge id)` on click;
+///   `None` when the selection is cleared (background click, Escape).
 /// - `on_hover`: what the pointer is over (`None` when nothing).
 /// - `compact`: smaller variant (host page), fewer labels.
 /// - `selected`: optional external selection (node or edge id) to highlight.
@@ -881,7 +1002,7 @@ impl Drop for Mounted {
 pub fn GraphView(
     #[prop(into)] data: Signal<GraphResponse>,
     #[prop(into)] cache_key: Signal<String>,
-    #[prop(into)] on_select: Callback<String>,
+    #[prop(into)] on_select: Callback<Option<String>>,
     #[prop(into)] on_hover: Callback<Option<HoverInfo>>,
     #[prop(optional)] compact: bool,
     #[prop(optional, into)] selected: Option<Signal<Option<String>>>,
@@ -890,6 +1011,7 @@ pub fn GraphView(
     let canvas = NodeRef::<Canvas>::new();
     let running = RwSignal::new(false);
     let failed = RwSignal::new(false);
+    let pinned = RwSignal::new(0usize);
     let mounted: StoredValue<Option<SendWrapper<Mounted>>> = StoredValue::new(None);
 
     Effect::new(move |_| {
@@ -898,15 +1020,14 @@ pub fn GraphView(
             return;
         };
         if mounted.with_value(|m| m.is_none()) {
-            match Mounted::new(
-                wrap_el.into(),
-                canvas_el,
-                compact,
+            let links = Links {
                 on_select,
                 on_hover,
                 running,
                 failed,
-            ) {
+                pinned,
+            };
+            match Mounted::new(wrap_el.into(), canvas_el, compact, links) {
                 Ok(m) => {
                     if let Some(sel) = selected {
                         m.ctx.select_id(sel.get_untracked());
@@ -950,6 +1071,14 @@ pub fn GraphView(
         });
     });
 
+    let release_all = Callback::new(move |_| {
+        mounted.with_value(|m| {
+            if let Some(m) = m {
+                m.ctx.release_all();
+            }
+        });
+    });
+
     let class = if compact {
         "graph-view graph-view--compact"
     } else {
@@ -961,11 +1090,17 @@ pub fn GraphView(
                 class="graph-view__canvas"
                 node_ref=canvas
                 tabindex="0"
-                aria-label="Graphe des échanges entre hôtes. Glisser pour déplacer la vue ou un nœud, molette ou touches plus et moins pour zoomer, touche 0 pour recentrer."
+                role="img"
+                aria-label="Graphe des échanges entre hôtes. Glisser pour déplacer la vue ou un nœud (il reste alors épinglé, double-clic pour le libérer), molette ou touches plus et moins pour zoomer, touche 0 pour recentrer, Échap pour désélectionner."
             ></canvas>
             <div class="graph-view__tools">
-                <Show when=move || running.get()>
-                    <span class="graph-view__status">"Calcul de la disposition…"</span>
+                <span class="graph-view__status" aria-live="polite">
+                    {move || running.get().then_some("Calcul de la disposition…")}
+                </span>
+                <Show when=move || { pinned.get() > 0 }>
+                    <Button variant=ButtonVariant::Ghost size=Size::Sm on_click=release_all>
+                        "Libérer toutes les positions"
+                    </Button>
                 </Show>
                 <Button variant=ButtonVariant::Outline size=Size::Sm on_click=recentre>
                     "Recentrer"

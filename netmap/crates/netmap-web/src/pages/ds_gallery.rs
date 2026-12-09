@@ -102,7 +102,7 @@ fn TestGraph() -> impl IntoView {
     let hover = RwSignal::new(None::<HoverInfo>);
     let selected = RwSignal::new(None::<String>);
     let on_hover = Callback::new(move |h| hover.set(h));
-    let on_select = Callback::new(move |id| selected.set(Some(id)));
+    let on_select = Callback::new(move |id: Option<String>| selected.set(id));
     let regenerate = Callback::new(move |_| seed.update(|s| *s += 1));
     let forget = Callback::new(move |_| {
         if let Some(st) = window().local_storage().ok().flatten() {

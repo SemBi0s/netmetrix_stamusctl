@@ -2,11 +2,13 @@
 //! colours, saved positions, worker protocol) with native tests, plus the
 //! thin web glue (`graph_view`, `worker_bridge`).
 
+pub mod bridge_state;
 pub mod graph_view;
 pub mod hit;
 pub mod labels;
 pub mod model;
 pub mod palette;
+pub mod pins;
 pub mod protocol;
 pub mod store;
 pub mod view;

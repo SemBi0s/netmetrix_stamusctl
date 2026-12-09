@@ -55,3 +55,4 @@
 .graph-view__error { position: absolute; left: 8px; bottom: 8px; right: 8px; margin: 0; padding: 8px 12px; border-radius: 8px; background: var(--nmx-danger-100); color: var(--nmx-danger-600); border: 1px solid var(--nmx-danger-500); font-size: 13px; }
 [data-theme="dark"] .graph-view__error { background: var(--surface-card); color: var(--nmx-danger-500); }
 .gallery__readout { margin: 8px 0 0; font-size: 13px; color: var(--text-muted); }
+.graph-view__status:empty { padding: 0; background: none; }

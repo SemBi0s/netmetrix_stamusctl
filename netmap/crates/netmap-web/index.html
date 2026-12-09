@@ -16,8 +16,10 @@
     <link data-trunk rel="css" href="style.css" />
     <link data-trunk rel="copy-file" href="../nmx-ds/assets/netmetrix-mark.png" data-target-path="assets" />
     <link data-trunk rel="rust" data-bin="netmap-web" data-cargo-profile="wasm-release" data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --enable-mutable-globals" />
-    <!-- Force-layout Web Worker: emits layout_worker{.js,_bg.wasm,_loader.js} (unhashed names). -->
-    <link data-trunk rel="rust" data-type="worker" data-bin="layout_worker" data-loader-shim data-cargo-profile="wasm-release" data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --enable-mutable-globals" />
+    <!-- Force-layout Web Worker: emits layout_worker{.js,_bg.wasm} (unhashed names), started by
+         worker/layout_worker_boot.js, which reports load failures to the page. -->
+    <link data-trunk rel="copy-file" href="worker/layout_worker_boot.js" />
+    <link data-trunk rel="rust" data-type="worker" data-bin="layout_worker" data-cargo-profile="wasm-release" data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --enable-mutable-globals" />
   </head>
   <body></body>
 </html>

@@ -9,6 +9,9 @@ use std::f64::consts::TAU;
 use wasm_bindgen::JsValue;
 use web_sys::CanvasRenderingContext2d;
 
+/// Radius of the pinned-node marker, CSS px.
+const PIN_MARK_R: f64 = 3.0;
+
 pub(super) fn scene(e: &mut Engine, g: &CanvasRenderingContext2d) {
     let n = e.model.nodes.len();
     let view = e.view;
@@ -50,24 +53,29 @@ pub(super) fn scene(e: &mut Engine, g: &CanvasRenderingContext2d) {
     }
     g.set_global_alpha(1.0);
 
-    // Edges of the hovered (strong) and selected (accent) item on top.
-    let focus_edges = |t: Option<Target>| -> Vec<usize> {
-        match t {
-            Some(Target::Node(i)) => model.incident[i].clone(),
-            Some(Target::Edge(k)) => vec![k],
-            None => Vec::new(),
-        }
-    };
+    // Edges of the hovered (strong) and selected (accent) item on top: one
+    // path per width batch that has any of them, no allocation.
     for (t, colour) in [(e.hover, &pal.strong), (e.selected, &pal.accent)] {
-        for k in focus_edges(t) {
-            let ed = &model.edges[k];
-            let (a, b) = (screen[ed.a], screen[ed.b]);
-            g.set_stroke_style_str(colour);
-            g.set_line_width((f64::from(ed.width) * ss).max(1.5));
+        let Some(t) = t else { continue };
+        let focused = |k: usize| match t {
+            Target::Node(i) => model.edges[k].a == i || model.edges[k].b == i,
+            Target::Edge(j) => k == j,
+        };
+        g.set_stroke_style_str(colour);
+        for batch in &model.batches {
+            let mut any = false;
             g.begin_path();
-            g.move_to(a.0, a.1);
-            g.line_to(b.0, b.1);
-            g.stroke();
+            for &k in batch.edges.iter().filter(|&&k| focused(k)) {
+                let ed = &model.edges[k];
+                let (a, b) = (screen[ed.a], screen[ed.b]);
+                g.move_to(a.0, a.1);
+                g.line_to(b.0, b.1);
+                any = true;
+            }
+            if any {
+                g.set_line_width((f64::from(batch.width) * ss).max(1.5));
+                g.stroke();
+            }
         }
     }
 
@@ -118,6 +126,24 @@ pub(super) fn scene(e: &mut Engine, g: &CanvasRenderingContext2d) {
             g.stroke();
         }
     }
+
+    // Pinned nodes: a small marker at the top-left (rank labels go
+    // top-right), so users know a double-click releases them.
+    g.set_fill_style_str(&pal.strong);
+    g.set_stroke_style_str(&pal.halo);
+    g.set_line_width(1.5);
+    g.begin_path();
+    for i in e.pins.indices() {
+        let (p, r) = (screen[i], radius(i));
+        if visible(p, r) {
+            let k = r * std::f64::consts::FRAC_1_SQRT_2;
+            let (x, y) = (p.0 - k - 1.0, p.1 - k - 1.0);
+            g.move_to(x + PIN_MARK_R, y);
+            let _ = g.arc(x, y, PIN_MARK_R, 0.0, TAU);
+        }
+    }
+    g.stroke();
+    g.fill();
 
     // Labels.
     let min_r = labels::min_label_radius(zoom);

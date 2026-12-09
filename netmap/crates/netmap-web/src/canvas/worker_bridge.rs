@@ -1,47 +1,47 @@
-//! Main-thread side of the layout worker: owns the `Worker`, numbers each
-//! layout with an epoch, queues messages until the worker says `Ready`, and
-//! turns worker messages into [`LayoutEvent`]s for the current epoch only.
+//! Main-thread side of the layout worker: owns the `Worker` and runs the
+//! pure [`Bridge`] state machine (queue until `Ready`, epochs, failure),
+//! performing its actions (`postMessage`, terminate, events to the page).
 
-use super::protocol::{FromWorker, ToWorker, next_epoch};
+pub use super::bridge_state::LayoutEvent;
+use super::bridge_state::{Action, Bridge, READY_TIMEOUT_MS};
+use super::protocol::FromWorker;
+use gloo_timers::callback::Timeout;
 use js_sys::Float32Array;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use wasm_bindgen::prelude::*;
-use web_sys::{ErrorEvent, MessageEvent, Worker};
+use web_sys::{ErrorEvent, Event, MessageEvent, Worker};
 
-/// Worker script emitted by Trunk (`data-loader-shim`, unhashed name).
+/// Boot script copied by Trunk next to the (unhashed) worker files.
 pub fn worker_url() -> String {
-    format!("{}/layout_worker_loader.js", crate::shell::BASE_PATH)
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum LayoutEvent {
-    /// Interleaved world positions, in node order.
-    Positions { xy: Vec<f32>, energy: f32 },
-    /// The layout settled; no more positions until the next `start`.
-    Done,
-    /// The worker failed (script missing, panic, bad message).
-    Failed(String),
+    format!("{}/layout_worker_boot.js", crate::shell::BASE_PATH)
 }
 
 struct Shared {
     worker: Worker,
-    epoch: Cell<u32>,
-    running: Cell<bool>,
-    ready: Cell<bool>,
-    /// JSON messages posted before `Ready`.
-    queue: RefCell<Vec<String>>,
+    bridge: RefCell<Bridge>,
+    on_event: Box<dyn Fn(LayoutEvent)>,
 }
 
 impl Shared {
-    fn send(&self, msg: &ToWorker) {
-        let json = msg.to_json();
-        if self.ready.get() {
-            let _ = self.worker.post_message(&JsValue::from_str(&json));
-        } else {
-            self.queue.borrow_mut().push(json);
+    /// Performs `actions`; the bridge is not borrowed while the page's
+    /// callback runs.
+    fn apply(&self, actions: Vec<Action>) {
+        for a in actions {
+            match a {
+                Action::Post(json) => {
+                    let _ = self.worker.post_message(&JsValue::from_str(&json));
+                }
+                Action::Terminate => self.worker.terminate(),
+                Action::Emit(ev) => (self.on_event)(ev),
+            }
         }
+    }
+
+    fn step(&self, f: impl FnOnce(&mut Bridge) -> Vec<Action>) {
+        let actions = f(&mut self.bridge.borrow_mut());
+        self.apply(actions);
     }
 }
 
@@ -49,25 +49,23 @@ impl Shared {
 pub struct LayoutHandle {
     shared: Rc<Shared>,
     _on_message: Closure<dyn FnMut(MessageEvent)>,
-    _on_error: Closure<dyn FnMut(ErrorEvent)>,
+    _on_error: Closure<dyn FnMut(Event)>,
+    _ready_timeout: Timeout,
 }
 
 impl LayoutHandle {
-    /// Spawns the worker. `on_event` is called asynchronously (from worker
-    /// messages), never from inside `start` / `fix` / `stop`.
+    /// Spawns the worker. `on_event` is called from worker messages, the
+    /// worker's `error` event or the `Ready` timeout; `start` on a failed
+    /// handle reports `Failed` again synchronously.
     pub fn new(on_event: impl Fn(LayoutEvent) + 'static) -> Result<LayoutHandle, String> {
         let worker = Worker::new(&worker_url()).map_err(|e| format!("{e:?}"))?;
         let shared = Rc::new(Shared {
             worker,
-            epoch: Cell::new(0),
-            running: Cell::new(false),
-            ready: Cell::new(false),
-            queue: RefCell::new(Vec::new()),
+            bridge: RefCell::new(Bridge::default()),
+            on_event: Box::new(on_event),
         });
-        let on_event = Rc::new(on_event);
 
         let s = shared.clone();
-        let ev_cb = on_event.clone();
         let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |ev: MessageEvent| {
             let data = ev.data();
             let msg = if let Some(arr) = data.dyn_ref::<Float32Array>() {
@@ -77,48 +75,33 @@ impl LayoutHandle {
             } else {
                 None
             };
-            match msg {
-                Some(FromWorker::Ready) => {
-                    s.ready.set(true);
-                    for json in s.queue.borrow_mut().drain(..) {
-                        let _ = s.worker.post_message(&JsValue::from_str(&json));
-                    }
-                }
-                Some(FromWorker::Positions { epoch, energy, xy }) => {
-                    if s.running.get() && epoch == s.epoch.get() {
-                        ev_cb(LayoutEvent::Positions { xy, energy });
-                    }
-                }
-                Some(FromWorker::Done { epoch }) => {
-                    if s.running.get() && epoch == s.epoch.get() {
-                        s.running.set(false);
-                        ev_cb(LayoutEvent::Done);
-                    }
-                }
-                Some(FromWorker::Error { message }) => {
-                    s.running.set(false);
-                    ev_cb(LayoutEvent::Failed(message));
-                }
-                None => {}
-            }
+            s.step(|b| b.on_message(msg));
         });
         shared
             .worker
             .set_onmessage(Some(on_message.as_ref().unchecked_ref()));
 
+        // A missing script fires a plain `Event` (no message); a runtime
+        // error fires an `ErrorEvent`.
         let s = shared.clone();
-        let on_error = Closure::<dyn FnMut(ErrorEvent)>::new(move |ev: ErrorEvent| {
-            s.running.set(false);
-            on_event(LayoutEvent::Failed(ev.message()));
+        let on_error = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
+            let message = ev.dyn_ref::<ErrorEvent>().map(ErrorEvent::message);
+            s.step(|b| b.on_error(message));
         });
         shared
             .worker
             .set_onerror(Some(on_error.as_ref().unchecked_ref()));
 
+        let s = shared.clone();
+        let ready_timeout = Timeout::new(READY_TIMEOUT_MS, move || {
+            s.step(Bridge::on_ready_timeout);
+        });
+
         Ok(LayoutHandle {
             shared,
             _on_message: on_message,
             _on_error: on_error,
+            _ready_timeout: ready_timeout,
         })
     }
 
@@ -131,51 +114,34 @@ impl LayoutHandle {
         pinned: HashMap<String, (f32, f32)>,
         fixed: Vec<String>,
     ) {
-        let epoch = next_epoch(self.shared.epoch.get());
-        self.shared.epoch.set(epoch);
-        self.shared.running.set(true);
-        // Drop queued messages of older layouts (only `Start` matters).
-        if !self.shared.ready.get() {
-            self.shared.queue.borrow_mut().clear();
-        }
-        self.shared.send(&ToWorker::Start {
-            epoch,
-            nodes,
-            edges,
-            seed,
-            pinned,
-            fixed,
-            groups: Vec::new(),
-        });
+        self.shared
+            .step(|b| b.start(nodes, edges, seed, pinned, fixed));
     }
 
     /// Holds (`Some`) or releases (`None`) a node in the running layout.
     pub fn fix(&self, idx: usize, xy: Option<(f32, f32)>) {
-        if self.shared.running.get() {
-            self.shared.send(&ToWorker::Fix {
-                epoch: self.shared.epoch.get(),
-                idx,
-                xy,
-            });
-        }
+        self.shared.step(|b| b.fix(idx, xy));
     }
 
     /// Stops the running layout; late frames are ignored.
     pub fn stop(&self) {
-        if self.shared.running.replace(false) {
-            self.shared.epoch.set(next_epoch(self.shared.epoch.get()));
-            self.shared.send(&ToWorker::Stop);
-        }
+        self.shared.step(Bridge::stop);
     }
 
     pub fn running(&self) -> bool {
-        self.shared.running.get()
+        self.shared.bridge.borrow().running()
+    }
+
+    /// The worker failed: this handle is dead, create a new one.
+    pub fn failed(&self) -> bool {
+        self.shared.bridge.borrow().failed()
     }
 }
 
 impl Drop for LayoutHandle {
     fn drop(&mut self) {
-        // Detach before the closures are freed, then kill the worker.
+        // Detach before the closures are freed, then kill the worker. The
+        // `Ready` timeout is cancelled when its `Timeout` is dropped.
         self.shared.worker.set_onmessage(None);
         self.shared.worker.set_onerror(None);
         self.shared.worker.terminate();
