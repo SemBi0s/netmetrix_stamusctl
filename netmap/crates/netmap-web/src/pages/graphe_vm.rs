@@ -7,6 +7,33 @@ use netmap_types::{GraphEdge, GraphNode, GraphResponse, TopTalker};
 use std::collections::HashSet;
 use std::net::IpAddr;
 
+pub const GRAPH_LIMIT: u32 = 300;
+pub const TOP_LIMIT: u32 = 10;
+
+/// State that drives the network fetches: everything but the selection, so
+/// selecting never refetches. Feed it through a `Memo`.
+pub fn fetch_state(st: &ViewState) -> ViewState {
+    ViewState {
+        selected: None,
+        ..st.clone()
+    }
+}
+
+/// Percent-encodes a path segment (everything but unreserved characters, so
+/// `fe80::1` becomes `fe80%3A%3A1`). The host route must decode it.
+pub fn encode_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
 /// Transport filter chips: `(value sent as `proto`, label)`.
 pub const PROTOS: [(&str, &str); 3] = [("TCP", "TCP"), ("UDP", "UDP"), ("ICMP", "ICMP")];
 
@@ -57,11 +84,8 @@ pub fn eyebrow(r: &RangeSel) -> String {
 /// Router path of a host page, keeping dataset, range and filters (not the
 /// selection).
 pub fn host_path(ip: &str, st: &ViewState) -> String {
-    let q = ViewState {
-        selected: None,
-        ..st.clone()
-    }
-    .to_query();
+    let q = fetch_state(st).to_query();
+    let ip = encode_segment(ip);
     if q.is_empty() {
         format!("/hotes/{ip}")
     } else {
@@ -71,7 +95,7 @@ pub fn host_path(ip: &str, st: &ViewState) -> String {
 
 /// Chip click: selecting the active protocol clears the filter.
 pub fn toggle_proto(current: Option<&str>, clicked: &str) -> Option<String> {
-    (current != Some(clicked)).then(|| clicked.to_string())
+    (!current.is_some_and(|c| c.eq_ignore_ascii_case(clicked))).then(|| clicked.to_string())
 }
 
 /// What a click in the canvas means.
@@ -117,6 +141,8 @@ pub struct NodeDetail {
     pub step: Option<u8>,
     pub alerted: bool,
     pub internal: bool,
+    /// False for folded "Autres" nodes: no host page.
+    pub is_host: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -150,6 +176,7 @@ fn node_detail(n: &GraphNode) -> NodeDetail {
         step: rank_step(n.rank),
         alerted: n.alerted,
         internal: n.internal,
+        is_host: matches!(classify_pick(&n.id), Pick::Host(_)),
     }
 }
 
@@ -306,7 +333,7 @@ mod tests {
         };
         let p = host_path("fe80::1", &st);
         let (path, q) = p.split_once('?').unwrap();
-        assert_eq!(path, "/hotes/fe80::1");
+        assert_eq!(path, "/hotes/fe80%3A%3A1");
         let back = ViewState::from_query(q);
         assert_eq!(back.dataset, "rejeu-1");
         assert_eq!(back.range, st.range);
@@ -320,7 +347,54 @@ mod tests {
     }
 
     #[test]
+    fn selection_does_not_change_the_fetch_state() {
+        let a = ViewState::default();
+        let mut b = a.clone();
+        b.selected = Some("10.0.0.1→10.0.0.2".into());
+        assert_eq!(fetch_state(&a), fetch_state(&b));
+        b.proto = Some("TCP".into());
+        assert_ne!(fetch_state(&a), fetch_state(&b));
+        assert_eq!(encode_segment("10.0.0.1"), "10.0.0.1");
+        assert_eq!(encode_segment("a/b"), "a%2Fb");
+    }
+
+    #[test]
+    fn folded_nodes_are_not_hosts() {
+        let mk = |id: &str, label: &str| GraphNode {
+            id: id.into(),
+            label: label.into(),
+            bytes: 5,
+            rank: None,
+            internal: id.ends_with("internal"),
+            alerted: false,
+        };
+        let g = GraphResponse {
+            nodes: vec![
+                mk("autres:internal", "Autres (internes)"),
+                mk("autres:external", "Autres (externes)"),
+                node("10.0.0.1", None, false),
+            ],
+            edges: vec![],
+        };
+        for id in ["autres:internal", "autres:external"] {
+            let Some(Detail::Node(n)) = detail_for(id, &g) else {
+                panic!()
+            };
+            assert!(!n.is_host, "{id}");
+        }
+        let Some(Detail::Node(n)) = detail_for("autres:external", &g) else {
+            panic!()
+        };
+        assert_eq!(n.label, "Autres (externes)");
+        let Some(Detail::Node(h)) = detail_for("10.0.0.1", &g) else {
+            panic!()
+        };
+        assert!(h.is_host);
+    }
+
+    #[test]
     fn proto_chip_toggles() {
+        assert_eq!(toggle_proto(Some("tcp"), "TCP"), None, "case-insensitive");
         assert_eq!(toggle_proto(None, "TCP"), Some("TCP".into()));
         assert_eq!(toggle_proto(Some("TCP"), "UDP"), Some("UDP".into()));
         assert_eq!(toggle_proto(Some("UDP"), "UDP"), None);

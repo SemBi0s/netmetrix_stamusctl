@@ -24,7 +24,8 @@ pub fn ramp_var(step: u8) -> &'static str {
 /// - `detail`: content of the "Détail" area (render a hint when empty).
 /// - `alerted`: hosts to flag with the word "Alerte".
 /// - `selected`: id highlighted in the list.
-/// - `on_focus`: `Some(ip)` when a row is hovered or focused, `None` on leave.
+/// - `on_focus`: `Some(ip)` when a row gets keyboard focus, `None` on blur.
+/// - `on_hover`: same for the pointer.
 #[component]
 pub fn SidePanel(
     #[prop(into)] top: Signal<Vec<TopTalker>>,
@@ -35,9 +36,15 @@ pub fn SidePanel(
     #[prop(optional, into)] alerted: Option<Signal<HashSet<String>>>,
     #[prop(optional, into)] selected: Option<Signal<Option<String>>>,
     #[prop(optional, into)] on_focus: Option<Callback<Option<String>>>,
+    #[prop(optional, into)] on_hover: Option<Callback<Option<String>>>,
 ) -> impl IntoView {
     let focus = move |ip: Option<String>| {
         if let Some(cb) = on_focus {
+            cb.run(ip);
+        }
+    };
+    let hover = move |ip: Option<String>| {
+        if let Some(cb) = on_hover {
             cb.run(ip);
         }
     };
@@ -81,8 +88,8 @@ pub fn SidePanel(
                                                     on_open.run(ip_click.clone());
                                                 }
                                             }
-                                            on:mouseenter=move |_| focus(Some(ip_in.clone()))
-                                            on:mouseleave=move |_| focus(None)
+                                            on:mouseenter=move |_| hover(Some(ip_in.clone()))
+                                            on:mouseleave=move |_| hover(None)
                                             on:focus=move |_| focus(Some(ip_out.clone()))
                                             on:blur=move |_| focus(None)
                                         >

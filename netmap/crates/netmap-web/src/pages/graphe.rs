@@ -17,6 +17,8 @@ use nmx_ds::{Badge, Tone};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
     Loading,
+    /// First load failed: only the banner is shown.
+    Error,
     Empty,
     Ready,
 }
@@ -24,15 +26,19 @@ pub enum Phase {
 #[component]
 pub fn GraphPage() -> impl IntoView {
     let app = use_app();
+    // The selection is not part of the fetch: only dataset, range, filters.
+    let fetch = Memo::new(move |_| vm::fetch_state(&app.state.get()));
     let graph = LocalResource::new(move || {
         app.tick.track();
-        let st = app.state.get();
-        async move { api::get::<GraphResponse>("/graph?limit=300", &st).await }
+        let st = fetch.get();
+        async move { api::get::<GraphResponse>(&format!("/graph?limit={}", vm::GRAPH_LIMIT), &st).await }
     });
     let top = LocalResource::new(move || {
         app.tick.track();
-        let st = app.state.get();
-        async move { api::get::<Vec<TopTalker>>("/top-talkers?limit=10", &st).await }
+        let st = fetch.get();
+        async move {
+            api::get::<Vec<TopTalker>>(&format!("/top-talkers?limit={}", vm::TOP_LIMIT), &st).await
+        }
     });
 
     // Last good data: a refresh never unmounts the canvas, so node positions
@@ -43,13 +49,15 @@ pub fn GraphPage() -> impl IntoView {
     });
     let top_rows = RwSignal::new(Vec::<TopTalker>::new());
     let phase = RwSignal::new(Phase::Loading);
-    let error = RwSignal::new(None::<String>);
+    let graph_err = RwSignal::new(None::<String>);
+    let top_err = RwSignal::new(None::<String>);
+    let error = Signal::derive(move || graph_err.get().or_else(|| top_err.get()));
 
     Effect::new(move |_| {
         let Some(res) = graph.get() else { return };
         match res {
             Ok(g) => {
-                error.set(None);
+                graph_err.set(None);
                 phase.set(if g.nodes.is_empty() {
                     Phase::Empty
                 } else {
@@ -59,19 +67,25 @@ pub fn GraphPage() -> impl IntoView {
                     data.set(g);
                 }
             }
-            Err(e) => error.set(Some(e.message())),
+            Err(e) => {
+                graph_err.set(Some(e.message()));
+                if phase.get_untracked() == Phase::Loading {
+                    phase.set(Phase::Error);
+                }
+            }
         }
     });
     Effect::new(move |_| {
         let Some(res) = top.get() else { return };
         match res {
             Ok(mut t) => {
+                top_err.set(None);
                 t.sort_by_key(|x| x.rank);
                 if top_rows.get_untracked() != t {
                     top_rows.set(t);
                 }
             }
-            Err(e) => error.set(Some(e.message())),
+            Err(e) => top_err.set(Some(e.message())),
         }
     });
 
@@ -96,14 +110,17 @@ pub fn GraphDashboard(
     // greens, in the canvas and in the panel.
     let ranked = Memo::new(move |_| data.with(|g| top.with(|t| vm::apply_top_ranks(g, t))));
     let alerted = Signal::derive(move || ranked.with(vm::alerted_ids));
-    let key = Signal::derive(move || vm::cache_key(&app.state.get()));
+    let key = Memo::new(move |_| vm::cache_key(&app.state.get()));
 
     let hover = RwSignal::new(None::<HoverInfo>);
-    // Row hovered or focused in the side panel.
+    // Side-panel rows: keyboard focus and pointer hover are tracked apart,
+    // so a mouse leaving a row never clears a focused one.
     let row_focus = RwSignal::new(None::<String>);
+    let row_hover = RwSignal::new(None::<String>);
     let selected = Signal::derive(move || {
         row_focus
             .get()
+            .or_else(|| row_hover.get())
             .or_else(|| app.state.with(|s| s.selected.clone()))
     });
     let shown = Signal::derive(move || {
@@ -139,6 +156,7 @@ pub fn GraphDashboard(
     let href = Callback::new(move |ip: String| vm::host_path(&ip, &app.state.get_untracked()));
     let eyebrow = Signal::derive(move || app.state.with(|s| vm::eyebrow(&s.range)));
     let on_focus = Callback::new(move |ip: Option<String>| row_focus.set(ip));
+    let on_row_hover = Callback::new(move |ip: Option<String>| row_hover.set(ip));
 
     let detail = ViewFn::from(move || {
         let Some(id) = shown.get() else {
@@ -190,6 +208,7 @@ pub fn GraphDashboard(
                             <dt>"Volume"</dt>
                             <dd class="mono">{n.bytes}</dd>
                         </dl>
+                        {n.is_host.then(|| view! {
                         <a
                             class="detail__link"
                             href=link
@@ -202,6 +221,7 @@ pub fn GraphDashboard(
                         >
                             "Ouvrir la page de l'hôte"
                         </a>
+                        })}
                     </div>
                 }
                 .into_any()
@@ -210,7 +230,13 @@ pub fn GraphDashboard(
     });
 
     let proto_chip = move |value: &'static str, label: &'static str| {
-        let on = move || app.state.with(|s| s.proto.as_deref() == Some(value));
+        let on = move || {
+            app.state.with(|s| {
+                s.proto
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(value))
+            })
+        };
         view! {
             <button
                 type="button"
@@ -241,6 +267,7 @@ pub fn GraphDashboard(
             {move || error.get().map(|m| view! { <ErrorBanner message=m /> })}
             {move || match phase.get() {
                 Phase::Loading => view! { <LoadingBar /> }.into_any(),
+                Phase::Error => ().into_any(),
                 Phase::Empty => view! { <EmptyState /> }.into_any(),
                 Phase::Ready => {
                     view! {
@@ -261,6 +288,7 @@ pub fn GraphDashboard(
                                 alerted=alerted
                                 selected=selected
                                 on_focus=on_focus
+                                on_hover=on_row_hover
                             />
                         </div>
                     }
