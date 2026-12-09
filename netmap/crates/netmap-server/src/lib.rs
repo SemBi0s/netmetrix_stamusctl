@@ -1,4 +1,5 @@
 pub mod collector;
+pub mod config;
 pub mod eve;
 pub mod health;
 pub mod net;
