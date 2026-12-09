@@ -11,7 +11,7 @@ use duckdb::types::{TimeUnit, Value};
 use duckdb::{Appender, Config, Connection, OptionalExt, appender_params_from_iter, params};
 
 mod archive;
-pub use archive::{HOST_RETENTION_DAYS, Retention, dataset_dir_name};
+pub use archive::{HOST_RETENTION_DAYS, Retention, dataset_dir_name, scan_sql};
 
 use crate::eve::Event;
 pub use crate::rollup::{ConvRow, DatasetUpsert, HostRow, HostUpsert, NameUpsert, RollupDelta};
@@ -46,6 +46,9 @@ pub struct Store {
     conn: Connection,
     /// Holds `netmap.duckdb` and the Parquet archive (see [`archive`]).
     data_dir: PathBuf,
+    /// Parts unlisted by retention/`delete_dataset`, unlinked at the next
+    /// maintenance call (lost on exit: the open-time cleanup removes them).
+    pending_unlink: Vec<String>,
 }
 
 impl Store {
@@ -65,14 +68,18 @@ impl Store {
             .with_context(|| format!("opening {}", path.display()))?;
         // Timestamps are bound as UTC instants; the session zone must never
         // reinterpret them (ICU is linked in, so this cannot fetch anything).
-        conn.execute_batch("SET GLOBAL TimeZone = 'UTC';")
-            .context("setting TimeZone")?;
+        // Parquet footers are cached across queries (many small daily parts).
+        conn.execute_batch(
+            "SET GLOBAL TimeZone = 'UTC'; SET GLOBAL parquet_metadata_cache = true;",
+        )
+        .context("setting TimeZone")?;
         conn.execute_batch(SCHEMA).context("applying schema")?;
         // Drop parts a crash left unlisted, then point the views at the rest.
         archive::startup(&conn, &cfg.data_dir).context("checking the Parquet archive")?;
         Ok(Store {
             conn,
             data_dir: cfg.data_dir.clone(),
+            pending_unlink: Vec::new(),
         })
     }
 

@@ -509,6 +509,7 @@ fn retention_respects_windows() {
     s.write_batch(&batch(vec![
         flow_in("old.pcap", "10.0.0.7", "10.0.0.8", traffic, 1),
         flow_in("new.pcap", "10.0.0.7", "10.0.0.8", traffic, 1),
+        dns("new.pcap", traffic),
     ]))
     .unwrap();
     s.seal_idle_replays(Utc::now() + Duration::minutes(11))
@@ -522,7 +523,16 @@ fn retention_respects_windows() {
             (n - Duration::days(1)).to_rfc3339()
         ),
     );
+    let old_dir = dir
+        .path()
+        .join(format!("flows/dataset=live/day={}", old.date_naive()));
+    assert!(!parquets(&old_dir).is_empty());
     s.apply_retention(n, &retention()).unwrap();
+    // Unlinks are deferred: the files stay (unlisted, not counted) until the
+    // next maintenance call.
+    assert!(!parquets(&old_dir).is_empty());
+    assert!(!parquets(&dir.path().join("flows/dataset=old.pcap")).is_empty());
+    assert!(!s.archive_next(n).unwrap());
 
     let live = |sql: &str| count(&s, &format!("{sql} AND dataset = 'live'"));
     // Raw: 31-day-old day deleted, 8- and 6-day-old kept.
@@ -585,6 +595,23 @@ fn retention_respects_windows() {
     assert_eq!(
         count(&s, "SELECT count(*) FROM datasets WHERE id = 'new.pcap'"),
         1
+    );
+    // Replay hosts and names are kept although their traffic is > 365 days
+    // old: they go with their dataset, not with host retention.
+    assert_eq!(
+        count(&s, "SELECT count(*) FROM hosts WHERE dataset = 'new.pcap'"),
+        4
+    );
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM host_names WHERE dataset = 'new.pcap'"
+        ),
+        2
+    );
+    assert_eq!(
+        count(&s, "SELECT count(*) FROM hosts WHERE dataset = 'old.pcap'"),
+        0
     );
     assert_eq!(
         count(
@@ -703,11 +730,16 @@ fn delete_dataset_removes_replay() {
         ),
         0
     );
-    let left: Vec<_> = files_under(dir.path())
-        .into_iter()
-        .filter(|p| p.to_string_lossy().contains("eternalblue"))
-        .collect();
-    assert!(left.is_empty(), "{left:?}");
+    let left = || -> Vec<_> {
+        files_under(dir.path())
+            .into_iter()
+            .filter(|p| p.to_string_lossy().contains("eternalblue"))
+            .collect()
+    };
+    // Files are unlinked at the next maintenance call, not under readers.
+    assert!(!left().is_empty());
+    assert!(!s.archive_next(now()).unwrap());
+    assert!(left().is_empty(), "{:?}", left());
     // Live untouched.
     assert_eq!(
         count(&s, "SELECT count(*) FROM v_flows WHERE dataset = 'live'"),
@@ -820,13 +852,187 @@ fn dataset_ids_are_path_and_sql_safe() {
             "{id}"
         );
     }
-    // "." and ".." cannot be archived: their rows stay hot.
-    assert_eq!(count(&s, "SELECT count(*) FROM flows"), 2);
+    // "." and ".." are archived under %2E and %2E%2E.
+    assert_eq!(count(&s, "SELECT count(*) FROM flows"), 0);
+    assert!(dir.path().join("flows/dataset=%2E/day=2025-03-01").is_dir());
+    assert!(
+        dir.path()
+            .join("flows/dataset=%2E%2E/day=2025-03-01")
+            .is_dir()
+    );
     for id in ids {
         s.delete_dataset(id).unwrap();
     }
     assert_eq!(count(&s, "SELECT count(*) FROM v_flows"), 0);
+    s.roll_over(now()).unwrap();
     assert!(parquets(dir.path()).is_empty());
     // The injection attempt did not drop anything.
     assert_eq!(count(&s, "SELECT count(*) FROM flows"), 0);
+}
+
+#[test]
+fn archive_next_converges_one_part_per_call() {
+    let dir = TempDir::new().unwrap();
+    let mut s = open(&dir);
+    let y = t("2026-12-08T10:00:00Z");
+    s.write_batch(&batch(vec![
+        flow(y, 1),
+        flow(y - Duration::days(1), 2),
+        dns("live", y),
+        flow(t("2026-12-09T10:00:00Z"), 3),
+        flow_in(
+            "r.pcap",
+            "10.0.0.5",
+            "10.0.0.6",
+            t("2025-03-01T14:00:00Z"),
+            4,
+        ),
+    ]))
+    .unwrap();
+    let later = Utc::now() + Duration::minutes(11);
+    let parts = |s: &Store| count(s, "SELECT count(*) FROM archive_parts");
+    let mut steps = 0;
+    loop {
+        let before = parts(&s);
+        let more = s.archive_next(later.max(now())).unwrap();
+        let after = parts(&s);
+        assert!(after - before <= 1, "one part per call at most");
+        if !more {
+            break;
+        }
+        steps += 1;
+        assert!(steps < 100, "archive_next does not converge");
+    }
+    // Live: 2 days × (flows + 4 rollups) + dns; replay: flows + 4 rollups,
+    // plus one step marking it sealed.
+    assert_eq!(parts(&s), 2 * 5 + 1 + 5);
+    assert_eq!(steps, 2 * 5 + 1 + 5 + 1);
+    assert_eq!(count(&s, "SELECT count(*) FROM flows"), 1);
+    assert_eq!(count(&s, "SELECT count(*) FROM v_flows"), 4);
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM datasets WHERE id = 'r.pcap' AND sealed_at IS NOT NULL"
+        ),
+        1
+    );
+    assert!(!s.archive_next(later).unwrap());
+}
+
+/// Sorted (ts_end µs, src_ip, dst_ip, bytes_ts) rows of a query.
+fn flow_rows(
+    c: &duckdb::Connection,
+    sql: &str,
+    p: &[duckdb::types::Value],
+) -> Vec<(i64, u128, u128, i64)> {
+    let mut st = c.prepare(sql).unwrap();
+    let mut v: Vec<(i64, u128, u128, i64)> = st
+        .query_map(duckdb::params_from_iter(p.iter()), |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn scan_sql_matches_views_and_reads_only_matching_parts() {
+    let dir = TempDir::new().unwrap();
+    let mut s = open(&dir);
+    let day = |d: &str| t(&format!("{d}T10:00:00Z"));
+    s.write_batch(&batch(vec![
+        flow(day("2026-12-01"), 1), // outside the range
+        flow(day("2026-12-06"), 2),
+        flow_in("live", "fe80::1", "10.0.0.9", day("2026-12-07"), 3),
+        flow(day("2026-12-08"), 4),
+        flow_in("r.pcap", "10.0.0.5", "10.0.0.6", day("2026-12-07"), 5),
+    ]))
+    .unwrap();
+    s.roll_over(now()).unwrap();
+    s.seal_idle_replays(Utc::now() + Duration::minutes(11))
+        .unwrap();
+    // Today stays hot; a late event for an archived day is hot too.
+    s.write_batch(&batch(vec![
+        flow(day("2026-12-09"), 6),
+        flow(day("2026-12-07"), 7),
+    ]))
+    .unwrap();
+    assert_eq!(count(&s, "SELECT count(*) FROM flows"), 2);
+
+    let from = chrono::NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+    let to = chrono::NaiveDate::from_ymd_opt(2026, 12, 9).unwrap();
+    let (sql, p) = s.scan_sql("flows", "live", from, to).unwrap();
+    let c = s.reader().unwrap();
+    let got = flow_rows(
+        &c,
+        &format!("SELECT epoch_us(ts_end), src_ip, dst_ip, bytes_ts::BIGINT FROM ({sql}) AS s"),
+        &p,
+    );
+    let want = flow_rows(
+        &c,
+        "SELECT epoch_us(ts_end), src_ip, dst_ip, bytes_ts::BIGINT FROM v_flows \
+         WHERE dataset = 'live' AND day BETWEEN DATE '2026-12-06' AND DATE '2026-12-09'",
+        &[],
+    );
+    assert_eq!(got.len(), 5);
+    assert_eq!(got, want);
+    assert!(got.iter().any(|r| r.1 == ip("fe80::1")));
+    // Only the parts of live 2026-12-06..08 are referenced.
+    assert!(sql.contains("dataset=live/day=2026-12-06/"), "{sql}");
+    assert!(sql.contains("dataset=live/day=2026-12-08/"), "{sql}");
+    assert!(!sql.contains("day=2026-12-01"), "{sql}");
+    assert!(!sql.contains("r.pcap"), "{sql}");
+    assert!(!sql.contains("union_by_name"), "{sql}");
+
+    // Rollups too, and a range with no part is hot-only.
+    let (sql, p) = s.scan_sql("conv_1h", "live", from, to).unwrap();
+    let n: i64 = c
+        .query_row(
+            &format!("SELECT sum(bytes_ts)::BIGINT FROM ({sql}) AS s"),
+            duckdb::params_from_iter(p.iter()),
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 2 + 3 + 4 + 6 + 7);
+    let (sql, _) = s.scan_sql("flows", "live", to, to).unwrap();
+    assert!(!sql.contains("read_parquet"), "{sql}");
+    let (sql, p) = s.scan_sql("flows", "r.pcap", from, to).unwrap();
+    assert!(!sql.contains("dataset=live"), "{sql}");
+    let n: i64 = c
+        .query_row(
+            &format!("SELECT count(*) FROM ({sql}) AS s"),
+            duckdb::params_from_iter(p.iter()),
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    assert!(s.scan_sql("hosts", "live", from, to).is_err());
+}
+
+#[test]
+fn listed_part_missing_at_open_is_forgotten() {
+    let dir = TempDir::new().unwrap();
+    {
+        let mut s = open(&dir);
+        s.write_batch(&batch(vec![
+            flow(t("2026-12-07T10:00:00Z"), 1),
+            flow(t("2026-12-08T10:00:00Z"), 2),
+        ]))
+        .unwrap();
+        s.roll_over(now()).unwrap();
+    }
+    let lost = parquets(&dir.path().join("flows/dataset=live/day=2026-12-07"));
+    assert_eq!(lost.len(), 1);
+    std::fs::remove_file(&lost[0]).unwrap();
+    let s = open(&dir);
+    assert_eq!(count(&s, "SELECT count(*) FROM v_flows"), 1);
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM archive_parts WHERE table_name = 'flows'"
+        ),
+        1
+    );
 }
