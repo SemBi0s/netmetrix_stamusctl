@@ -3,7 +3,7 @@
 //! written in **one transaction**: either all of it lands or none of it does,
 //! which makes ingestion exactly-once across crashes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
@@ -41,6 +41,7 @@ pub struct Batch {
 
 pub struct Store {
     conn: Connection,
+    data_dir: PathBuf,
 }
 
 impl Store {
@@ -63,7 +64,15 @@ impl Store {
         conn.execute_batch("SET GLOBAL TimeZone = 'UTC';")
             .context("setting TimeZone")?;
         conn.execute_batch(SCHEMA).context("applying schema")?;
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            data_dir: cfg.data_dir.clone(),
+        })
+    }
+
+    /// The directory holding `netmap.duckdb` (and archives).
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
     }
 
     /// A new connection to the same database, for queries.

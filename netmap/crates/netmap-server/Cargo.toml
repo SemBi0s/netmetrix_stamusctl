@@ -20,6 +20,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 duckdb.workspace = true
 zstd.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+netmap-types = { path = "../netmap-types" }
 
 [build-dependencies]
 zstd.workspace = true
