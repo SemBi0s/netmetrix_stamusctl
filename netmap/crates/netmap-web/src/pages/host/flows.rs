@@ -50,11 +50,12 @@ pub fn FlowsCard(
             .then(|| "Port invalide (0 à 65535).".to_string())
     });
     // The valid drafts as a filter triple; `None` while one of them is invalid.
-    let valid = move |p: &(
+    type Drafts = (
         Result<Option<String>, ()>,
         Result<Option<u16>, ()>,
         Option<String>,
-    )| { Some((p.0.clone().ok()?, p.1.ok()?, p.2.clone())) };
+    );
+    let valid = move |p: &Drafts| Some((p.0.clone().ok()?, p.1.ok()?, p.2.clone()));
     let pending: Rc<RefCell<Option<Timeout>>> = Rc::new(RefCell::new(None));
     Effect::new(move |_| {
         let Some((np, nport, nproto)) = parsed.with(valid) else {

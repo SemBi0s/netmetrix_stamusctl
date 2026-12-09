@@ -494,6 +494,7 @@ mod tests {
         assert_eq!(line[0].1, inner.center().1);
     }
 
+    #[allow(clippy::type_complexity)]
     fn ring(n: usize) -> (Vec<(String, f32)>, Vec<(usize, usize, f32)>) {
         let nodes = (0..n)
             .map(|i| (format!("10.0.0.{i}"), 1000.0 + i as f32))

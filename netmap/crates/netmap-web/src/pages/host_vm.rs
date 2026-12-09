@@ -318,6 +318,7 @@ pub fn flows_csv_url(ip: &str, st: &ViewState, now: DateTime<Utc>) -> String {
 }
 
 /// Peer filter draft: empty = no filter, an IP in any form = its canonical text.
+#[allow(clippy::result_unit_err)] // Err means "draft not valid yet"; no detail is shown
 pub fn parse_peer_draft(s: &str) -> Result<Option<String>, ()> {
     let s = s.trim();
     if s.is_empty() {
@@ -327,6 +328,7 @@ pub fn parse_peer_draft(s: &str) -> Result<Option<String>, ()> {
 }
 
 /// Port filter draft: empty = no filter, otherwise 0..=65535.
+#[allow(clippy::result_unit_err)] // Err means "draft not valid yet"; no detail is shown
 pub fn parse_port_draft(s: &str) -> Result<Option<u16>, ()> {
     let s = s.trim();
     if s.is_empty() {

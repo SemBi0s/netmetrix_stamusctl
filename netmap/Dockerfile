@@ -1,37 +1,84 @@
 # syntax=docker/dockerfile:1
 # Netmap Network Map Viewer image. Build context: netmap/ (cd netmap && docker build -t netmap:dev .)
+#
+# Base images are pinned by tag. To pin by digest, resolve it with
+# `docker buildx imagetools inspect rust:1.100-slim-trixie` and append `@sha256:<digest>`
+# (placeholder: FROM rust:1.100-slim-trixie@sha256:<digest>). Dependabot (docker ecosystem) keeps them current.
+# rust:*-trixie and debian:trixie-slim share glibc/libstdc++, so the binary links the same libraries at run time.
 
+# Build tool versions. WASM_BINDGEN_VERSION must equal the `wasm-bindgen` version in Cargo.lock
+# (the `web` stage fails the build otherwise).
 ARG TRUNK_VERSION=0.22.2
+ARG WASM_BINDGEN_VERSION=0.2.130
 
-# ---- web: Leptos WASM app (trunk) --------------------------------------------------------
-FROM rust:1.100-slim AS web
+# ---- tools: trunk + wasm-bindgen-cli, compiled from crates.io with --locked ----------------------
+# Chosen over downloading release tarballs: crates.io checksums are verified through each tool's own
+# Cargo.lock, so there is no hash to maintain per architecture. The layer is cached until a version changes.
+FROM rust:1.100-slim-trixie AS tools
 ARG TRUNK_VERSION
+ARG WASM_BINDGEN_VERSION
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl binaryen brotli \
+ && apt-get install -y --no-install-recommends g++ make pkg-config \
  && rm -rf /var/lib/apt/lists/*
-# Run from / so rustup uses the image toolchain and not a project file.
-RUN rustup target add wasm32-unknown-unknown
-RUN set -eux; \
-    case "$(uname -m)" in x86_64) t=x86_64-unknown-linux-gnu;; aarch64) t=aarch64-unknown-linux-gnu;; *) exit 1;; esac; \
-    curl -fsSL --retry 3 "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-${t}.tar.gz" \
-      | tar -xz -C /usr/local/bin trunk; \
-    trunk --version
-WORKDIR /src
-COPY . .
-# Leptos type erasure (smaller wasm). Setting RUSTFLAGS overrides .cargo/config.toml, so repeat the cfg here.
-# No `dev-gallery` feature: it is not enabled by default and must stay off in the image.
-ENV RUSTFLAGS="--cfg erase_components"
-WORKDIR /src/crates/netmap-web
-# --no-sri: wasm-opt rewrites the wasm after trunk computed its integrity hashes.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
-    trunk build --release --public-url /netmap/ --no-sri
-# Second wasm-opt pass (same feature set as index.html), then precompress for the server.
+    cargo install --locked --version "${TRUNK_VERSION}" trunk \
+ && cargo install --locked --version "${WASM_BINDGEN_VERSION}" wasm-bindgen-cli
+
+# ---- deps-base: workspace manifests and empty stub sources --------------------------------------
+# Only manifests are copied here, so the dependency layers below are rebuilt only when
+# Cargo.toml/Cargo.lock/a manifest changes, not when sources change.
+FROM rust:1.100-slim-trixie AS deps-base
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends g++ make pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY .cargo .cargo
+COPY crates/netmap-types/Cargo.toml crates/netmap-types/Cargo.toml
+COPY crates/netmap-layout/Cargo.toml crates/netmap-layout/Cargo.toml
+COPY crates/nmx-ds/Cargo.toml crates/nmx-ds/Cargo.toml
+COPY crates/netmap-web/Cargo.toml crates/netmap-web/Cargo.toml
+COPY crates/netmap-server/Cargo.toml crates/netmap-server/Cargo.toml
+COPY tools/evegen/Cargo.toml tools/evegen/Cargo.toml
+# Every member gets an empty lib and bin (and netmap-web its worker bin) so cargo can resolve the workspace.
 RUN set -eux; \
-    for f in dist/*.wasm; do \
-      wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
-        --enable-reference-types --enable-mutable-globals "$f" -o "$f.opt" && mv "$f.opt" "$f"; \
+    for d in crates/netmap-types crates/netmap-layout crates/nmx-ds crates/netmap-web crates/netmap-server tools/evegen; do \
+      mkdir -p "$d/src"; : > "$d/src/lib.rs"; echo 'fn main() {}' > "$d/src/main.rs"; \
     done; \
+    mkdir -p crates/netmap-web/src/bin; echo 'fn main() {}' > crates/netmap-web/src/bin/layout_worker.rs
+
+# ---- web-deps: third-party crates for wasm32 (cached layer) --------------------------------------
+FROM deps-base AS web-deps
+RUN rustup target add wasm32-unknown-unknown
+# Leptos type erasure (smaller wasm). Set per target, not as a global RUSTFLAGS, so host build scripts and
+# proc macros are unaffected (this is the same value as .cargo/config.toml). No `dev-gallery` feature.
+ENV CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg erase_components"
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo build --locked --profile wasm-release --target wasm32-unknown-unknown -p netmap-web --bins
+
+# ---- web: Leptos WASM app (trunk) -----------------------------------------------------------------
+FROM web-deps AS web
+ARG WASM_BINDGEN_VERSION
+# binaryen provides the wasm-opt that trunk runs (data-wasm-opt="z" in index.html, before SRI hashes are computed).
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates binaryen brotli \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=tools /usr/local/cargo/bin/trunk /usr/local/cargo/bin/wasm-bindgen /usr/local/cargo/bin/
+# Keep the pinned wasm-bindgen-cli in step with the lockfile (trunk would otherwise download its own copy).
+RUN grep -A1 '^name = "wasm-bindgen"$' Cargo.lock | grep -q "^version = \"${WASM_BINDGEN_VERSION}\"$" \
+ || { echo "WASM_BINDGEN_VERSION=${WASM_BINDGEN_VERSION} does not match Cargo.lock"; exit 1; }
+# Only the crates the web build depends on (netmap-web -> netmap-types, netmap-layout, nmx-ds).
+COPY crates/netmap-types crates/netmap-types
+COPY crates/netmap-layout crates/netmap-layout
+COPY crates/nmx-ds crates/nmx-ds
+COPY crates/netmap-web crates/netmap-web
+# Stub sources are newer than the copied ones: touch so cargo rebuilds the workspace crates.
+RUN find crates/netmap-types crates/netmap-layout crates/nmx-ds crates/netmap-web -name '*.rs' -exec touch {} +
+WORKDIR /src/crates/netmap-web
+# SRI stays on: trunk optimises both wasm files (wasm-opt -Oz via index.html) before hashing them.
+RUN trunk build --release --public-url /netmap/
+# Precompress for the server.
+RUN set -eux; \
     find dist -type f \( -name '*.wasm' -o -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.svg' \) \
       | while read -r f; do gzip -9 -k -f "$f"; brotli -q 11 -k -f "$f"; done; \
     ls -l dist
@@ -40,24 +87,25 @@ RUN set -eux; \
 FROM scratch AS web-dist
 COPY --from=web /src/crates/netmap-web/dist /
 
-# ---- server: netmap binary with the web assets embedded -----------------------------------
-FROM rust:1.100-slim AS server
-RUN apt-get update \
- && apt-get install -y --no-install-recommends g++ make pkg-config \
- && rm -rf /var/lib/apt/lists/*
-WORKDIR /src
-COPY . .
+# ---- server-deps: third-party crates for the server (cached layer; duckdb bundled is slow) -------
+FROM deps-base AS server-deps
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo build --release --locked -p netmap-server
+
+# ---- server: netmap binary with the web assets embedded -----------------------------------------
+FROM server-deps AS server
+COPY crates crates
 # crates/netmap-server/data/ (optional oui.csv) is copied as is; the build works without it.
 COPY --from=web /src/crates/netmap-web/dist crates/netmap-web/dist
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p netmap-server \
+RUN find crates -name '*.rs' -exec touch {} + \
+ && cargo build --release --locked -p netmap-server \
  && install -D target/release/netmap /out/netmap
 
-# ---- runtime ---------------------------------------------------------------------------------
-FROM debian:stable-slim AS runtime
+# ---- runtime ---------------------------------------------------------------------------------------
+FROM debian:trixie-slim AS runtime
+# libstdc++6: the bundled DuckDB is C++ and links it dynamically.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates \
+ && apt-get install -y --no-install-recommends ca-certificates libstdc++6 \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 10001 netmap \
  && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin netmap \
@@ -69,7 +117,8 @@ ENV NETMAP_LISTEN=0.0.0.0:8080 \
 USER 10001:10001
 VOLUME /data
 EXPOSE 8080
-# No curl in the image: plain HTTP/1.0 request over bash's /dev/tcp.
+# TODO(Task 9): replace with a binary `netmap --healthcheck` flag and drop the bash dependency.
+# For now: plain HTTP/1.0 request over bash's /dev/tcp (no curl in the image).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
   CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /netmap/api/health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
 ENTRYPOINT ["/usr/local/bin/netmap"]

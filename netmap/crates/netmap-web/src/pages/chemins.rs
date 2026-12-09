@@ -212,8 +212,10 @@ pub fn PathsDashboard(
             Some(Focus::Link(l)) => match data.with(|d| model.with(|m| vm::link_detail(m, d, l))) {
                 None => hint("Ce lien n'est plus affiché."),
                 Some(d) => {
-                    if let Some(p) = d.single {
-                        if let Some(pd) = data.with(|d| d.get(p).map(vm::path_detail)) {
+                    if let Some(p) = d.single
+                        && let Some(pd) = data.with(|d| d.get(p).map(vm::path_detail))
+                    {
+                        {
                             return view! {
                                 <div class="detail__body">
                                     <p class="detail__title mono">{pd.title}</p>

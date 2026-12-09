@@ -14,7 +14,8 @@ on:
 
 concurrency:
   group: netmap-${{ github.ref }}
-  cancel-in-progress: true
+  # Cancel superseded PR runs only: never interrupt a push to main or a tag that is publishing.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   IMAGE: ghcr.io/sembi0s/netmetrix_stamusctl/netmap
@@ -24,6 +25,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      # Same value as netmap/.cargo/config.toml, set per target rather than as a global RUSTFLAGS.
+      CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: "--cfg erase_components"
     defaults:
       run:
         working-directory: netmap
@@ -35,9 +39,9 @@ jobs:
         with:
           workspaces: netmap
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --locked -- -D warnings
-      # Native tests of the crates that do not need a wasm runtime.
-      - run: cargo test --locked -p netmap-types -p netmap-layout -p netmap-server -p nmx-ds
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy -p netmap-web --target wasm32-unknown-unknown --locked -- -D warnings
+      - run: cargo test --workspace --locked
 
   image:
     runs-on: ubuntu-latest
@@ -49,8 +53,12 @@ jobs:
       - name: Fetch the IEEE OUI table (optional)
         run: |
           mkdir -p netmap/crates/netmap-server/data
-          curl -fL --retry 3 -o netmap/crates/netmap-server/data/oui.csv https://standards-oui.ieee.org/oui/oui.csv \
-            || { rm -f netmap/crates/netmap-server/data/oui.csv; echo "::warning::oui.csv unavailable, building without vendor table"; }
+          if curl -fL --proto '=https' --tlsv1.2 --retry 3 -o netmap/crates/netmap-server/data/oui.csv https://standards-oui.ieee.org/oui/oui.csv; then
+            sha256sum netmap/crates/netmap-server/data/oui.csv
+          else
+            rm -f netmap/crates/netmap-server/data/oui.csv
+            echo "::warning::oui.csv unavailable, building without vendor table"
+          fi
       - uses: docker/setup-buildx-action@v3
       - name: Build the web assets
         uses: docker/build-push-action@v6
@@ -76,6 +84,7 @@ jobs:
           context: netmap
           push: false
           cache-from: type=gha,scope=netmap
+          cache-to: type=gha,scope=netmap,mode=max
 
   publish:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/netmap-v'))
@@ -89,8 +98,12 @@ jobs:
       - name: Fetch the IEEE OUI table (optional)
         run: |
           mkdir -p netmap/crates/netmap-server/data
-          curl -fL --retry 3 -o netmap/crates/netmap-server/data/oui.csv https://standards-oui.ieee.org/oui/oui.csv \
-            || { rm -f netmap/crates/netmap-server/data/oui.csv; echo "::warning::oui.csv unavailable, building without vendor table"; }
+          if curl -fL --proto '=https' --tlsv1.2 --retry 3 -o netmap/crates/netmap-server/data/oui.csv https://standards-oui.ieee.org/oui/oui.csv; then
+            sha256sum netmap/crates/netmap-server/data/oui.csv
+          else
+            rm -f netmap/crates/netmap-server/data/oui.csv
+            echo "::warning::oui.csv unavailable, building without vendor table"
+          fi
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -111,4 +124,6 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # Reuses the layers cached by the `image` job (same scope); mode=max keeps the intermediate stages.
           cache-from: type=gha,scope=netmap
+          cache-to: type=gha,scope=netmap,mode=max
