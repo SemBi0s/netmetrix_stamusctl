@@ -82,6 +82,7 @@ pub fn DsGallery() -> impl IntoView {
             <GraphFixture />
             <NetworksFixture />
             <PathsFixture />
+            <PortsFixture />
             <HostFixture />
             <TestGraph />
         </section>
@@ -223,6 +224,34 @@ fn PathsFixture() -> impl IntoView {
             top=Signal::stored(top)
             phase=Signal::stored(Phase::Ready)
             error=Signal::stored(None::<String>)
+        />
+    }
+}
+
+/// The full Ports page fed by a fixture (no network): KPIs, bars, table with
+/// the `ps`/`pd` keys, detail and heatmap.
+#[cfg(feature = "dev-gallery")]
+#[component]
+fn PortsFixture() -> impl IntoView {
+    use super::ports::PortsDashboard;
+    use super::ports_vm::fixture;
+    use crate::shell::use_app;
+    let app = use_app();
+    let f = fixture();
+    let talkers = Signal::derive(move || {
+        let k = app.state.with(|s| s.port_detail.clone());
+        Some((k, f.talkers.clone()))
+    });
+    let f = fixture();
+    view! {
+        <h2>"Page Ports et protocoles (jeu de test)"</h2>
+        <PortsDashboard
+            kpis=Signal::stored(Some(f.kpis))
+            protos=Signal::stored(Some(f.protos))
+            ports=Signal::stored(Some(f.ports))
+            talkers=talkers
+            heat=Signal::stored(Some(f.heat))
+            errors=Signal::stored(Vec::<String>::new())
         />
     }
 }

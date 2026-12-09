@@ -122,10 +122,27 @@ async fn check(resp: &Response, want_json: bool) -> Result<(), ApiError> {
     }
 }
 
-async fn fetch<T: DeserializeOwned>(url: &str) -> Result<T, ApiError> {
+async fn fetch_text(url: &str) -> Result<String, ApiError> {
     let resp = Request::get(url).send().await.map_err(net_err)?;
     check(&resp, true).await?;
-    resp.json::<T>().await.map_err(net_err)
+    resp.text().await.map_err(net_err)
+}
+
+/// Decoding is the only generic part, so each endpoint type adds little code.
+pub fn parse<T: DeserializeOwned>(text: &str) -> Result<T, ApiError> {
+    serde_json::from_str(text).map_err(|_| {
+        ApiError::Message("Le serveur est injoignable ou sa réponse est illisible.".into())
+    })
+}
+
+async fn fetch<T: DeserializeOwned>(url: &str) -> Result<T, ApiError> {
+    parse(&fetch_text(url).await?)
+}
+
+/// Like [`get`], but returns the body for [`parse`].
+pub async fn get_text(path: &str, st: &ViewState) -> Result<String, ApiError> {
+    let sep = if path.contains('?') { '&' } else { '?' };
+    fetch_text(&format!("{BASE}{path}{sep}{}", st.api_query(now()))).await
 }
 
 /// GET `path` (e.g. `/graph`) with the view's dataset, window and filters appended.

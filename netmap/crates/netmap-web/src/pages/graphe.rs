@@ -154,6 +154,40 @@ pub fn detail_body(d: Detail, link: String, open_host: Callback<String>) -> AnyV
     }
 }
 
+/// Transport-protocol filter chips (`proto`), shared by the dashboards.
+#[component]
+pub fn ProtoChips() -> impl IntoView {
+    let app = use_app();
+    let chip = move |(value, label): (&'static str, &'static str)| {
+        let on = move || {
+            app.state.with(|s| {
+                s.proto
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(value))
+            })
+        };
+        view! {
+            <button
+                type="button"
+                class="chip"
+                class:chip--on=on
+                aria-pressed=move || on().to_string()
+                on:click=move |_| {
+                    app.state
+                        .update(|s| s.proto = vm::toggle_proto(s.proto.as_deref(), value));
+                }
+            >
+                {label}
+            </button>
+        }
+    };
+    view! {
+        <div class="chips" role="group" aria-label="Protocole de transport">
+            {vm::PROTOS.into_iter().map(chip).collect_view()}
+        </div>
+    }
+}
+
 /// The page body, fed by signals so the `/_ds` gallery can drive it with a
 /// fixture instead of the network.
 #[component]
@@ -239,37 +273,11 @@ pub fn GraphDashboard(
         }
     });
 
-    let proto_chip = move |value: &'static str, label: &'static str| {
-        let on = move || {
-            app.state.with(|s| {
-                s.proto
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(value))
-            })
-        };
-        view! {
-            <button
-                type="button"
-                class="chip"
-                class:chip--on=on
-                aria-pressed=move || on().to_string()
-                on:click=move |_| {
-                    app.state
-                        .update(|s| s.proto = vm::toggle_proto(s.proto.as_deref(), value));
-                }
-            >
-                {label}
-            </button>
-        }
-    };
-
     view! {
         <section class="page graphe">
             <div class="graphe__head">
                 <h1>"Graphe"</h1>
-                <div class="chips" role="group" aria-label="Protocole de transport">
-                    {vm::PROTOS.into_iter().map(|(v, l)| proto_chip(v, l)).collect_view()}
-                </div>
+                <ProtoChips />
                 <p class="graphe__legend">
                     "Taille = volume · Vert = top 10 · Cercle rouge = alerte"
                 </p>

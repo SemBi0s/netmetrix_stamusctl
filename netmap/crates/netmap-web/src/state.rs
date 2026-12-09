@@ -2,7 +2,8 @@
 //!
 //! Query keys: `d` dataset, `a` relative range (`15m|1h|24h|7d`), `ds`/`de` custom
 //! range start/end (RFC 3339 UTC), `proto`, `port`, `sel`, `g` (network group
-//! opened on `/reseaux`), `n` number of paths on `/chemins` (`10|20|50`), and the
+//! opened on `/reseaux`), `n` number of paths on `/chemins` (`10|20|50`), `ps=src`
+//! (source-port side of `/ports`), `pd=<proto>/<port>` (port opened there), and the
 //! flow-table filters of `/hotes/:ip`: `fd` direction (`out|in`), `fp` peer,
 //! `fo` port, `fr` protocol (distinct from the global `proto`/`port`). Defaults
 //! are omitted.
@@ -124,6 +125,25 @@ pub struct ViewState {
     pub paths: u32,
     /// Flow-table filters of the host page (`fd`, `fp`, `fo`, `fr`).
     pub flows: FlowFilters,
+    /// Source-port side of `/ports` (`ps=src`); destination when false.
+    pub port_src: bool,
+    /// Port opened on `/ports` (`pd`): lower-case protocol and port.
+    pub port_detail: Option<(String, u16)>,
+}
+
+/// `tcp/445` (any case) -> `("tcp", 445)`; `None` unless a short token of
+/// letters, digits, `-` and `_`, a slash and a `u16`.
+pub(crate) fn parse_port_detail(v: &str) -> Option<(String, u16)> {
+    let (p, n) = v.split_once('/')?;
+    let ok = !p.is_empty()
+        && p.len() <= 16
+        && p.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    let n = n
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| n.parse().ok())??;
+    ok.then(|| (p.to_ascii_lowercase(), n))
 }
 
 impl Default for ViewState {
@@ -137,6 +157,8 @@ impl Default for ViewState {
             group: None,
             paths: DEFAULT_PATHS,
             flows: FlowFilters::default(),
+            port_src: false,
+            port_detail: None,
         }
     }
 }
@@ -222,6 +244,8 @@ impl ViewState {
                 "fp" => st.flows.peer = Some(v),
                 "fo" => st.flows.port = v.parse().ok(),
                 "fr" => st.flows.proto = Some(v),
+                "ps" => st.port_src = v == "src",
+                "pd" => st.port_detail = parse_port_detail(&v),
                 _ => {}
             }
         }
@@ -273,6 +297,12 @@ impl ViewState {
         if let Some(p) = &self.flows.proto {
             parts.push(format!("fr={}", encode(p)));
         }
+        if self.port_src {
+            parts.push("ps=src".into());
+        }
+        if let Some((p, n)) = &self.port_detail {
+            parts.push(format!("pd={}", encode(&format!("{p}/{n}"))));
+        }
         parts.join("&")
     }
 
@@ -295,6 +325,8 @@ impl ViewState {
             } else {
                 FlowFilters::default()
             },
+            port_src: page == "ports" && self.port_src,
+            port_detail: self.port_detail.clone().filter(|_| page == "ports"),
             ..self.clone()
         }
     }
@@ -355,6 +387,8 @@ mod tests {
                     port: Some(443),
                     proto: Some("TCP".into()),
                 },
+                port_src: true,
+                port_detail: Some(("tcp".into(), 445)),
             },
             ViewState {
                 dataset: "a b&c=d".into(),
@@ -370,6 +404,8 @@ mod tests {
                     port: Some(0),
                     proto: None,
                 },
+                port_src: false,
+                port_detail: Some(("icmp".into(), 0)),
             },
             ViewState {
                 group: Some("Serveurs & Postes".into()),
@@ -587,6 +623,67 @@ mod tests {
         );
         for page in ["graphe", "reseaux", "chemins", "ports"] {
             assert_eq!(s.for_page(page).flows, FlowFilters::default(), "{page}");
+            assert_eq!(s.for_page(page).to_query(), "", "{page}");
+        }
+    }
+
+    fn ports(src: bool, detail: Option<(&str, u16)>) -> ViewState {
+        ViewState {
+            port_src: src,
+            port_detail: detail.map(|(p, n)| (p.to_string(), n)),
+            ..ViewState::default()
+        }
+    }
+
+    #[test]
+    fn ports_keys_roundtrip_and_defaults_are_omitted() {
+        assert_eq!(ports(false, None).to_query(), "");
+        assert_eq!(ports(true, None).to_query(), "ps=src");
+        assert_eq!(ports(false, Some(("tcp", 445))).to_query(), "pd=tcp%2F445");
+        assert_eq!(
+            ports(true, Some(("udp", 53))).to_query(),
+            "ps=src&pd=udp%2F53"
+        );
+        for s in [
+            ports(true, None),
+            ports(false, Some(("tcp", 445))),
+            ports(true, Some(("ipv6-icmp", 0))),
+        ] {
+            assert_eq!(ViewState::from_query(&s.to_query()), s);
+        }
+        assert_eq!(
+            ViewState::from_query("pd=TCP/445").port_detail,
+            Some(("tcp".into(), 445)),
+            "proto is lower-cased, a raw slash is accepted"
+        );
+        assert!(!ViewState::from_query("ps=dst").port_src);
+    }
+
+    #[test]
+    fn ports_keys_reject_bad_values() {
+        for q in [
+            "pd=445",
+            "pd=tcp/",
+            "pd=/445",
+            "pd=tcp/70000",
+            "pd=tcp/-1",
+            "pd=t cp/1",
+            "pd=tcp/1/2",
+            "pd=%3Cb%3E/80",
+            "pd=",
+        ] {
+            assert_eq!(ViewState::from_query(q).port_detail, None, "{q}");
+        }
+        assert!(!ViewState::from_query("ps=SRC").port_src);
+        assert!(!ViewState::from_query("ps=1").port_src);
+    }
+
+    #[test]
+    fn only_the_ports_page_keeps_ps_and_pd() {
+        let s = ports(true, Some(("tcp", 445)));
+        assert_eq!(s.for_page("ports"), s);
+        assert_eq!(s.for_page("ports").to_query(), "ps=src&pd=tcp%2F445");
+        for page in ["graphe", "reseaux", "chemins", "hotes"] {
             assert_eq!(s.for_page(page).to_query(), "", "{page}");
         }
     }

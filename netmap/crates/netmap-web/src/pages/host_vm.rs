@@ -359,6 +359,8 @@ pub enum Cell {
     Dir(&'static str, &'static str),
     /// `PROTO ← peer`.
     Exchange(String, (&'static str, &'static str), String),
+    /// Button that opens an item: `(data-pd key, shown text, selected)`.
+    Pick(String, String, bool),
 }
 
 /// HTML-escapes text for element content and double-quoted attributes.
@@ -455,6 +457,14 @@ pub fn html_table(
                     h.push_str("<td>");
                     dir(&mut h, (g, w));
                     h.push_str("</td>");
+                }
+                Cell::Pick(key, text, on) => {
+                    let _ = write!(
+                        h,
+                        "<td><button type=\"button\" class=\"tbl__pick mono\" data-pd=\"{}\" aria-pressed=\"{on}\">{}</button></td>",
+                        esc(key),
+                        esc(text)
+                    );
                 }
                 Cell::Exchange(proto, d, ip) => {
                     let _ = write!(h, "<td>{} ", esc(proto));

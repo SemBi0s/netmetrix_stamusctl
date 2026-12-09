@@ -19,6 +19,8 @@ pub fn fetch_state(st: &ViewState) -> ViewState {
         group: None,
         paths: crate::state::DEFAULT_PATHS,
         flows: crate::state::FlowFilters::default(),
+        port_src: false,
+        port_detail: None,
         ..st.clone()
     }
 }
@@ -337,6 +339,8 @@ mod tests {
             group: Some("192.168.1.0/24".into()),
             paths: 50,
             flows: FlowFilters::default(),
+            port_src: true,
+            port_detail: Some(("tcp".into(), 445)),
         };
         let p = host_path("fe80::1", &st);
         let (path, q) = p.split_once('?').unwrap();
@@ -346,6 +350,7 @@ mod tests {
         assert_eq!(back.range, st.range);
         assert_eq!((back.proto.as_deref(), back.port), (Some("UDP"), Some(53)));
         assert_eq!(back.selected, None);
+        assert!(!back.port_src && back.port_detail.is_none());
         assert_eq!(back.group, None, "the group stays on the Networks page");
         let rel = ViewState {
             range: RangeSel::Last(Dur::H24),

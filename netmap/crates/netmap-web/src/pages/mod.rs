@@ -8,6 +8,7 @@ pub mod networks;
 pub mod networks_vm;
 pub mod paths_vm;
 pub mod ports;
+pub mod ports_vm;
 pub mod reseaux;
 
 use leptos::prelude::*;
