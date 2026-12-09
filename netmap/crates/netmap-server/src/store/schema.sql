@@ -1,0 +1,203 @@
+-- netmap DuckDB schema (spec §5.2, §5.3). Applied at every start: idempotent.
+-- IPs are UHUGEINT (IPv4 mapped into ::ffff:0:0/96). `day` is the UTC date of
+-- `ts_end` for flows and of `ts` otherwise; rollups use the bucket's day.
+-- Every event-derived table has `dataset` first; `datasets` is keyed by id and
+-- `ingest_state` by file path (one file may hold several datasets).
+-- Column order matters: the store appends rows positionally.
+
+CREATE TABLE IF NOT EXISTS flows (
+    dataset      VARCHAR NOT NULL,
+    day          DATE NOT NULL,
+    ts_start     TIMESTAMPTZ NOT NULL,
+    ts_end       TIMESTAMPTZ NOT NULL,
+    src_ip       UHUGEINT NOT NULL,
+    src_port     USMALLINT,
+    dst_ip       UHUGEINT NOT NULL,
+    dst_port     USMALLINT,
+    proto        VARCHAR NOT NULL,
+    app_proto    VARCHAR,
+    pkts_ts      UBIGINT NOT NULL,
+    pkts_tc      UBIGINT NOT NULL,
+    bytes_ts     UBIGINT NOT NULL,
+    bytes_tc     UBIGINT NOT NULL,
+    state        VARCHAR,
+    reason       VARCHAR,
+    alerted      BOOLEAN NOT NULL,
+    flow_id      UBIGINT,
+    community_id VARCHAR
+);
+
+CREATE TABLE IF NOT EXISTS dns (
+    dataset VARCHAR NOT NULL,
+    day     DATE NOT NULL,
+    ts      TIMESTAMPTZ NOT NULL,
+    src_ip  UHUGEINT NOT NULL,
+    dst_ip  UHUGEINT NOT NULL,
+    flow_id UBIGINT,
+    type    VARCHAR,
+    rrname  VARCHAR NOT NULL,
+    rrtype  VARCHAR,
+    rcode   VARCHAR,
+    answers VARCHAR[] NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tls (
+    dataset  VARCHAR NOT NULL,
+    day      DATE NOT NULL,
+    ts       TIMESTAMPTZ NOT NULL,
+    src_ip   UHUGEINT NOT NULL,
+    dst_ip   UHUGEINT NOT NULL,
+    dst_port USMALLINT,
+    flow_id  UBIGINT,
+    sni      VARCHAR,
+    version  VARCHAR,
+    ja3      VARCHAR,
+    ja3s     VARCHAR,
+    ja4      VARCHAR,
+    subject  VARCHAR,
+    issuer   VARCHAR
+);
+
+CREATE TABLE IF NOT EXISTS http (
+    dataset    VARCHAR NOT NULL,
+    day        DATE NOT NULL,
+    ts         TIMESTAMPTZ NOT NULL,
+    src_ip     UHUGEINT NOT NULL,
+    dst_ip     UHUGEINT NOT NULL,
+    dst_port   USMALLINT,
+    flow_id    UBIGINT,
+    hostname   VARCHAR,
+    method     VARCHAR,
+    url        VARCHAR,
+    status     USMALLINT,
+    length     UBIGINT,
+    user_agent VARCHAR
+);
+
+-- No `direction` column: Suricata's fileinfo has none; it is derived at query time.
+CREATE TABLE IF NOT EXISTS files (
+    dataset   VARCHAR NOT NULL,
+    day       DATE NOT NULL,
+    ts        TIMESTAMPTZ NOT NULL,
+    src_ip    UHUGEINT NOT NULL,
+    dst_ip    UHUGEINT NOT NULL,
+    flow_id   UBIGINT,
+    app_proto VARCHAR,
+    filename  VARCHAR,
+    size      UBIGINT,
+    magic     VARCHAR,
+    sha256    VARCHAR
+);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    dataset      VARCHAR NOT NULL,
+    day          DATE NOT NULL,
+    ts           TIMESTAMPTZ NOT NULL,
+    src_ip       UHUGEINT NOT NULL,
+    dst_ip       UHUGEINT NOT NULL,
+    src_port     USMALLINT,
+    dst_port     USMALLINT,
+    proto        VARCHAR,
+    flow_id      UBIGINT,
+    signature_id UBIGINT NOT NULL,
+    signature    VARCHAR NOT NULL,
+    category     VARCHAR,
+    severity     UTINYINT NOT NULL,
+    action       VARCHAR
+);
+
+-- Rollups: delta rows appended each batch; queries SUM them.
+-- src_port is NULL unless the flow's source port is well-known (<= 1023).
+CREATE TABLE IF NOT EXISTS conv_1m (
+    dataset   VARCHAR NOT NULL,
+    bucket    TIMESTAMPTZ NOT NULL,
+    day       DATE NOT NULL,
+    src_ip    UHUGEINT NOT NULL,
+    dst_ip    UHUGEINT NOT NULL,
+    proto     VARCHAR NOT NULL,
+    src_port  USMALLINT,
+    dst_port  USMALLINT,
+    app_proto VARCHAR,
+    bytes_ts  UBIGINT NOT NULL,
+    bytes_tc  UBIGINT NOT NULL,
+    pkts      UBIGINT NOT NULL,
+    flows     UBIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS conv_1h (
+    dataset   VARCHAR NOT NULL,
+    bucket    TIMESTAMPTZ NOT NULL,
+    day       DATE NOT NULL,
+    src_ip    UHUGEINT NOT NULL,
+    dst_ip    UHUGEINT NOT NULL,
+    proto     VARCHAR NOT NULL,
+    src_port  USMALLINT,
+    dst_port  USMALLINT,
+    app_proto VARCHAR,
+    bytes_ts  UBIGINT NOT NULL,
+    bytes_tc  UBIGINT NOT NULL,
+    pkts      UBIGINT NOT NULL,
+    flows     UBIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS host_1m (
+    dataset   VARCHAR NOT NULL,
+    bucket    TIMESTAMPTZ NOT NULL,
+    day       DATE NOT NULL,
+    ip        UHUGEINT NOT NULL,
+    bytes_out UBIGINT NOT NULL,
+    bytes_in  UBIGINT NOT NULL,
+    flows_out UBIGINT NOT NULL,
+    flows_in  UBIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS host_1h (
+    dataset   VARCHAR NOT NULL,
+    bucket    TIMESTAMPTZ NOT NULL,
+    day       DATE NOT NULL,
+    ip        UHUGEINT NOT NULL,
+    bytes_out UBIGINT NOT NULL,
+    bytes_in  UBIGINT NOT NULL,
+    flows_out UBIGINT NOT NULL,
+    flows_in  UBIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hosts (
+    dataset    VARCHAR NOT NULL,
+    ip         UHUGEINT NOT NULL,
+    first_seen TIMESTAMPTZ NOT NULL,
+    last_seen  TIMESTAMPTZ NOT NULL,
+    mac        VARCHAR,
+    mac_vendor VARCHAR,
+    internal   BOOLEAN NOT NULL,
+    PRIMARY KEY (dataset, ip)
+);
+
+CREATE TABLE IF NOT EXISTS host_names (
+    dataset    VARCHAR NOT NULL,
+    ip         UHUGEINT NOT NULL,
+    name       VARCHAR NOT NULL,
+    source     VARCHAR NOT NULL,
+    first_seen TIMESTAMPTZ NOT NULL,
+    last_seen  TIMESTAMPTZ NOT NULL,
+    count      UBIGINT NOT NULL,
+    PRIMARY KEY (dataset, ip, name, source)
+);
+
+CREATE TABLE IF NOT EXISTS datasets (
+    id          VARCHAR PRIMARY KEY,
+    kind        VARCHAR NOT NULL,
+    first_event TIMESTAMPTZ NOT NULL,
+    last_event  TIMESTAMPTZ NOT NULL,
+    imported_at TIMESTAMPTZ NOT NULL,
+    flows       UBIGINT NOT NULL,
+    events      UBIGINT NOT NULL,
+    sealed_at   TIMESTAMPTZ
+);
+
+CREATE TABLE IF NOT EXISTS ingest_state (
+    path       VARCHAR PRIMARY KEY,
+    inode      UBIGINT NOT NULL,
+    "offset"   UBIGINT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL
+);

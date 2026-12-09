@@ -1,0 +1,400 @@
+//! Embedded DuckDB store (spec §5.2). Each [`Batch`] — raw rows, rollup
+//! deltas, host/name/dataset upserts and the `eve.json` checkpoint — is
+//! written in **one transaction**: either all of it lands or none of it does,
+//! which makes ingestion exactly-once across crashes.
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
+use duckdb::types::{TimeUnit, Value};
+use duckdb::{Appender, Connection, OptionalExt, appender_params_from_iter, params};
+
+use crate::eve::Event;
+pub use crate::rollup::{ConvRow, DatasetUpsert, HostRow, HostUpsert, NameUpsert, RollupDelta};
+
+const SCHEMA: &str = include_str!("schema.sql");
+
+/// `last_seen` values further ahead than this are clamped to the batch time.
+const MAX_FUTURE: TimeDelta = TimeDelta::minutes(5);
+
+#[derive(Debug, Clone)]
+pub struct StoreConfig {
+    pub data_dir: PathBuf,
+    pub memory_limit: String,
+    pub threads: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub path: String,
+    pub inode: u64,
+    pub offset: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Batch {
+    pub events: Vec<Event>,
+    pub rollups: RollupDelta,
+    pub checkpoint: Checkpoint,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Opens (or creates) `data_dir/netmap.duckdb` and applies the schema.
+    pub fn open(cfg: &StoreConfig) -> Result<Store> {
+        std::fs::create_dir_all(&cfg.data_dir)
+            .with_context(|| format!("creating {}", cfg.data_dir.display()))?;
+        let path = cfg.data_dir.join("netmap.duckdb");
+        let conn =
+            Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        conn.execute_batch(&format!(
+            "SET memory_limit = '{}'; SET threads = {};",
+            cfg.memory_limit.replace('\'', ""),
+            cfg.threads.max(1)
+        ))
+        .context("applying DuckDB resource settings")?;
+        // Timestamps are bound as UTC instants; never reinterpret them in a
+        // local zone. Fails harmlessly if ICU (time zones) is not built in.
+        let _ = conn.execute_batch("SET GLOBAL TimeZone = 'UTC';");
+        conn.execute_batch(SCHEMA).context("applying schema")?;
+        Ok(Store { conn })
+    }
+
+    /// A new connection to the same database, for queries.
+    pub fn reader(&self) -> Result<Connection> {
+        Ok(self.conn.try_clone()?)
+    }
+
+    /// The last committed checkpoint for `path`.
+    pub fn checkpoint(&self, path: &str) -> Result<Option<Checkpoint>> {
+        let row = self
+            .conn
+            .query_row(
+                r#"SELECT inode, "offset" FROM ingest_state WHERE path = ?"#,
+                [path],
+                |r| Ok((r.get::<_, u64>(0)?, r.get::<_, u64>(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(inode, offset)| Checkpoint {
+            path: path.to_owned(),
+            inode,
+            offset,
+        }))
+    }
+
+    /// Writes the whole batch and its checkpoint atomically. On error the
+    /// transaction is rolled back and the store is unchanged.
+    pub fn write_batch(&mut self, batch: &Batch) -> Result<()> {
+        let now = Utc::now();
+        let tx = self.conn.transaction()?;
+        append_events(&tx, &batch.events)?;
+        let r = &batch.rollups;
+        append_conv(&tx, "conv_1m", &r.conv_1m)?;
+        append_conv(&tx, "conv_1h", &r.conv_1h)?;
+        append_host(&tx, "host_1m", &r.host_1m)?;
+        append_host(&tx, "host_1h", &r.host_1h)?;
+        upsert_hosts(&tx, &r.hosts, now)?;
+        upsert_names(&tx, &r.names, now)?;
+        upsert_datasets(&tx, &r.datasets, now)?;
+        // Last statement before commit: the checkpoint.
+        let cp = &batch.checkpoint;
+        tx.execute(
+            r#"INSERT INTO ingest_state (path, inode, "offset", updated_at) VALUES (?, ?, ?, ?)
+               ON CONFLICT (path) DO UPDATE SET inode = EXCLUDED.inode,
+                 "offset" = EXCLUDED."offset", updated_at = EXCLUDED.updated_at"#,
+            params![cp.path, cp.inode, cp.offset, ts(now)],
+        )
+        .context("writing checkpoint")?;
+        tx.commit().context("committing batch")?;
+        Ok(())
+    }
+}
+
+fn ts(t: DateTime<Utc>) -> Value {
+    Value::Timestamp(TimeUnit::Microsecond, t.timestamp_micros())
+}
+
+/// UTC date of `t` as a DuckDB DATE.
+fn day(t: DateTime<Utc>) -> Value {
+    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch");
+    Value::Date32(t.date_naive().signed_duration_since(epoch).num_days() as i32)
+}
+
+fn ip(v: u128) -> Value {
+    Value::UHugeInt(v)
+}
+
+fn text(s: &Option<String>) -> Value {
+    s.as_ref().map_or(Value::Null, |s| Value::Text(s.clone()))
+}
+
+fn port(p: Option<u16>) -> Value {
+    p.map_or(Value::Null, Value::USmallInt)
+}
+
+fn u64v(v: Option<u64>) -> Value {
+    v.map_or(Value::Null, Value::UBigInt)
+}
+
+/// Clamps a `last_seen` more than [`MAX_FUTURE`] ahead of `now` to `now`.
+fn clamp(t: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc> {
+    if t > now + MAX_FUTURE { now } else { t }
+}
+
+struct Appenders<'a> {
+    flows: Appender<'a>,
+    dns: Appender<'a>,
+    tls: Appender<'a>,
+    http: Appender<'a>,
+    files: Appender<'a>,
+    alerts: Appender<'a>,
+}
+
+fn append_events(conn: &Connection, events: &[Event]) -> Result<()> {
+    let mut a = Appenders {
+        flows: conn.appender("flows")?,
+        dns: conn.appender("dns")?,
+        tls: conn.appender("tls")?,
+        http: conn.appender("http")?,
+        files: conn.appender("files")?,
+        alerts: conn.appender("alerts")?,
+    };
+    for ev in events {
+        match ev {
+            Event::Flow(f) => a.flows.append_row(appender_params_from_iter([
+                Value::Text(f.dataset.clone()),
+                day(f.ts_end),
+                ts(f.ts_start),
+                ts(f.ts_end),
+                ip(f.src_ip),
+                port(f.src_port),
+                ip(f.dst_ip),
+                port(f.dst_port),
+                Value::Text(f.proto.clone()),
+                text(&f.app_proto),
+                Value::UBigInt(f.pkts_ts),
+                Value::UBigInt(f.pkts_tc),
+                Value::UBigInt(f.bytes_ts),
+                Value::UBigInt(f.bytes_tc),
+                text(&f.state),
+                text(&f.reason),
+                Value::Boolean(f.alerted),
+                u64v(f.flow_id),
+                text(&f.community_id),
+            ]))?,
+            Event::Dns(e) => a.dns.append_row(appender_params_from_iter([
+                Value::Text(e.dataset.clone()),
+                day(e.ts),
+                ts(e.ts),
+                ip(e.src_ip),
+                ip(e.dst_ip),
+                u64v(e.flow_id),
+                text(&e.dns_type),
+                Value::Text(e.rrname.clone()),
+                text(&e.rrtype),
+                text(&e.rcode),
+                Value::List(e.answers.iter().cloned().map(Value::Text).collect()),
+            ]))?,
+            Event::Tls(e) => a.tls.append_row(appender_params_from_iter([
+                Value::Text(e.dataset.clone()),
+                day(e.ts),
+                ts(e.ts),
+                ip(e.src_ip),
+                ip(e.dst_ip),
+                port(e.dst_port),
+                u64v(e.flow_id),
+                text(&e.sni),
+                text(&e.version),
+                text(&e.ja3),
+                text(&e.ja3s),
+                text(&e.ja4),
+                text(&e.subject),
+                text(&e.issuer),
+            ]))?,
+            Event::Http(e) => a.http.append_row(appender_params_from_iter([
+                Value::Text(e.dataset.clone()),
+                day(e.ts),
+                ts(e.ts),
+                ip(e.src_ip),
+                ip(e.dst_ip),
+                port(e.dst_port),
+                u64v(e.flow_id),
+                text(&e.hostname),
+                text(&e.method),
+                text(&e.url),
+                port(e.status),
+                u64v(e.length),
+                text(&e.user_agent),
+            ]))?,
+            Event::File(e) => a.files.append_row(appender_params_from_iter([
+                Value::Text(e.dataset.clone()),
+                day(e.ts),
+                ts(e.ts),
+                ip(e.src_ip),
+                ip(e.dst_ip),
+                u64v(e.flow_id),
+                text(&e.app_proto),
+                text(&e.filename),
+                u64v(e.size),
+                text(&e.magic),
+                text(&e.sha256),
+            ]))?,
+            Event::Alert(e) => a.alerts.append_row(appender_params_from_iter([
+                Value::Text(e.dataset.clone()),
+                day(e.ts),
+                ts(e.ts),
+                ip(e.src_ip),
+                ip(e.dst_ip),
+                port(e.src_port),
+                port(e.dst_port),
+                text(&e.proto),
+                u64v(e.flow_id),
+                Value::UBigInt(e.signature_id),
+                Value::Text(e.signature.clone()),
+                text(&e.category),
+                Value::UTinyInt(e.severity),
+                text(&e.action),
+            ]))?,
+            // ARP only feeds `hosts` (through the rollup aggregator).
+            Event::Arp(_) => {}
+        }
+    }
+    // Flush explicitly: errors on drop would be silently lost.
+    for app in [
+        &mut a.flows,
+        &mut a.dns,
+        &mut a.tls,
+        &mut a.http,
+        &mut a.files,
+        &mut a.alerts,
+    ] {
+        app.flush()?;
+    }
+    Ok(())
+}
+
+fn append_conv(conn: &Connection, table: &str, rows: &[ConvRow]) -> Result<()> {
+    let mut app = conn.appender(table)?;
+    for r in rows {
+        app.append_row(appender_params_from_iter([
+            Value::Text(r.dataset.clone()),
+            ts(r.bucket),
+            day(r.bucket),
+            ip(r.src_ip),
+            ip(r.dst_ip),
+            Value::Text(r.proto.clone()),
+            port(r.src_port),
+            port(r.dst_port),
+            text(&r.app_proto),
+            Value::UBigInt(r.bytes_ts),
+            Value::UBigInt(r.bytes_tc),
+            Value::UBigInt(r.pkts),
+            Value::UBigInt(r.flows),
+        ]))?;
+    }
+    app.flush()?;
+    Ok(())
+}
+
+fn append_host(conn: &Connection, table: &str, rows: &[HostRow]) -> Result<()> {
+    let mut app = conn.appender(table)?;
+    for r in rows {
+        app.append_row(appender_params_from_iter([
+            Value::Text(r.dataset.clone()),
+            ts(r.bucket),
+            day(r.bucket),
+            ip(r.ip),
+            Value::UBigInt(r.bytes_out),
+            Value::UBigInt(r.bytes_in),
+            Value::UBigInt(r.flows_out),
+            Value::UBigInt(r.flows_in),
+        ]))?;
+    }
+    app.flush()?;
+    Ok(())
+}
+
+fn upsert_hosts(conn: &Connection, rows: &[HostUpsert], now: DateTime<Utc>) -> Result<()> {
+    let mut st = conn.prepare(
+        "INSERT INTO hosts (dataset, ip, first_seen, last_seen, mac, mac_vendor, internal)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (dataset, ip) DO UPDATE SET
+           first_seen = least(first_seen, EXCLUDED.first_seen),
+           last_seen  = greatest(last_seen, EXCLUDED.last_seen),
+           mac        = COALESCE(EXCLUDED.mac, mac),
+           mac_vendor = CASE WHEN EXCLUDED.mac IS NULL THEN mac_vendor
+                             ELSE EXCLUDED.mac_vendor END,
+           internal   = EXCLUDED.internal",
+    )?;
+    for h in rows {
+        let last = clamp(h.last_seen, now);
+        let first = h.first_seen.min(last);
+        st.execute(params![
+            h.dataset,
+            ip(h.ip),
+            ts(first),
+            ts(last),
+            text(&h.mac),
+            text(&h.mac_vendor),
+            h.internal
+        ])
+        .context("upserting hosts")?;
+    }
+    Ok(())
+}
+
+fn upsert_names(conn: &Connection, rows: &[NameUpsert], now: DateTime<Utc>) -> Result<()> {
+    let mut st = conn.prepare(
+        "INSERT INTO host_names (dataset, ip, name, source, first_seen, last_seen, count)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (dataset, ip, name, source) DO UPDATE SET
+           first_seen = least(first_seen, EXCLUDED.first_seen),
+           last_seen  = greatest(last_seen, EXCLUDED.last_seen),
+           count      = count + EXCLUDED.count",
+    )?;
+    for n in rows {
+        let last = clamp(n.last_seen, now);
+        let first = n.first_seen.min(last);
+        st.execute(params![
+            n.dataset,
+            ip(n.ip),
+            n.name,
+            n.source,
+            ts(first),
+            ts(last),
+            n.count
+        ])
+        .context("upserting host names")?;
+    }
+    Ok(())
+}
+
+fn upsert_datasets(conn: &Connection, rows: &[DatasetUpsert], now: DateTime<Utc>) -> Result<()> {
+    let mut st = conn.prepare(
+        "INSERT INTO datasets (id, kind, first_event, last_event, imported_at, flows, events)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET
+           kind        = EXCLUDED.kind,
+           first_event = least(first_event, EXCLUDED.first_event),
+           last_event  = greatest(last_event, EXCLUDED.last_event),
+           flows       = flows + EXCLUDED.flows,
+           events      = events + EXCLUDED.events",
+    )?;
+    for d in rows {
+        st.execute(params![
+            d.id,
+            text(&d.kind),
+            ts(d.first_event),
+            ts(d.last_event),
+            ts(now),
+            d.flows,
+            d.events
+        ])
+        .context("upserting datasets")?;
+    }
+    Ok(())
+}
