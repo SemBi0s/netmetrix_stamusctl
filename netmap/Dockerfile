@@ -76,6 +76,9 @@ COPY crates/netmap-web crates/netmap-web
 RUN find crates/netmap-types crates/netmap-layout crates/nmx-ds crates/netmap-web -name '*.rs' -exec touch {} +
 WORKDIR /src/crates/netmap-web
 # SRI stays on: trunk optimises both wasm files (wasm-opt -Oz via index.html) before hashing them.
+# Fail loudly if the verified apt wasm-opt is missing: trunk would otherwise
+# silently download its own unverified copy.
+RUN command -v wasm-opt && wasm-opt --version
 RUN trunk build --release --public-url /netmap/
 # Precompress for the server.
 RUN set -eux; \
