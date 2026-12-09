@@ -74,6 +74,8 @@ impl Store {
         )
         .context("setting TimeZone")?;
         conn.execute_batch(SCHEMA).context("applying schema")?;
+        conn.execute_batch(STAGING)
+            .context("creating staging tables")?;
         // Drop parts a crash left unlisted, then point the views at the rest.
         archive::startup(&conn, &cfg.data_dir).context("checking the Parquet archive")?;
         Ok(Store {
@@ -337,10 +339,69 @@ fn append_host(conn: &Connection, table: &str, rows: &[HostRow]) -> Result<()> {
     Ok(())
 }
 
+/// Per-connection staging tables for the bulk `hosts` / `host_names` upserts
+/// (TEMP: they live only on the writer connection, never on disk). Each upsert clears its
+/// table inside the batch transaction, appends the rows, then merges them
+/// with ONE `INSERT … SELECT … GROUP BY <key> ON CONFLICT DO UPDATE` (DuckDB
+/// needs the `GROUP BY`: a conflict key may not repeat within one INSERT).
+/// A scanner burst brings thousands of new hosts in one batch; one statement
+/// per row cost ~50 ms each in a debug build. `datasets` keeps its per-row
+/// statement: a batch has one or two datasets, and the bulk statement's
+/// fixed cost (~200 ms in debug) is higher than two prepared executes.
+const STAGING: &str = "
+CREATE TEMP TABLE IF NOT EXISTS stage_hosts (
+    dataset VARCHAR, ip UHUGEINT, first_seen TIMESTAMPTZ, last_seen TIMESTAMPTZ,
+    mac VARCHAR, mac_vendor VARCHAR, internal BOOLEAN);
+CREATE TEMP TABLE IF NOT EXISTS stage_names (
+    dataset VARCHAR, ip UHUGEINT, name VARCHAR, source VARCHAR,
+    first_seen TIMESTAMPTZ, last_seen TIMESTAMPTZ, count UBIGINT);
+";
+
+/// Clears `temp.<table>` and appends `rows` to it.
+fn stage<I>(conn: &Connection, table: &str, rows: I) -> Result<()>
+where
+    I: IntoIterator,
+    I::Item: IntoIterator<Item = Value>,
+{
+    conn.execute_batch(&format!("DELETE FROM temp.{table}"))?;
+    // TEMP tables live in catalog `temp`, schema `main`.
+    let mut app = conn.appender_to_catalog_and_db(table, "temp", "main")?;
+    for r in rows {
+        app.append_row(appender_params_from_iter(r))?;
+    }
+    app.flush()?;
+    Ok(())
+}
+
 fn upsert_hosts(conn: &Connection, rows: &[HostUpsert], now: DateTime<Utc>) -> Result<()> {
-    let mut st = conn.prepare(
+    if rows.is_empty() {
+        return Ok(());
+    }
+    stage(
+        conn,
+        "stage_hosts",
+        rows.iter().map(|h| {
+            let last = clamp(h.last_seen, now);
+            let first = h.first_seen.min(last);
+            [
+                Value::Text(h.dataset.clone()),
+                ip(h.ip),
+                ts(first),
+                ts(last),
+                text(&h.mac),
+                text(&h.mac_vendor),
+                Value::Boolean(h.internal),
+            ]
+        }),
+    )
+    .context("staging hosts")?;
+    conn.execute_batch(
         "INSERT INTO hosts (dataset, ip, first_seen, last_seen, mac, mac_vendor, internal)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+         SELECT dataset, ip, min(first_seen), max(last_seen),
+                arg_max(mac, last_seen) FILTER (WHERE mac IS NOT NULL),
+                arg_max(mac_vendor, last_seen) FILTER (WHERE mac IS NOT NULL),
+                arg_max(internal, last_seen)
+         FROM temp.stage_hosts GROUP BY dataset, ip
          ON CONFLICT (dataset, ip) DO UPDATE SET
            first_seen = least(first_seen, EXCLUDED.first_seen),
            last_seen  = greatest(last_seen, EXCLUDED.last_seen),
@@ -348,48 +409,43 @@ fn upsert_hosts(conn: &Connection, rows: &[HostUpsert], now: DateTime<Utc>) -> R
            mac_vendor = CASE WHEN EXCLUDED.mac IS NULL THEN mac_vendor
                              ELSE EXCLUDED.mac_vendor END,
            internal   = EXCLUDED.internal",
-    )?;
-    for h in rows {
-        let last = clamp(h.last_seen, now);
-        let first = h.first_seen.min(last);
-        st.execute(params![
-            h.dataset,
-            ip(h.ip),
-            ts(first),
-            ts(last),
-            text(&h.mac),
-            text(&h.mac_vendor),
-            h.internal
-        ])
-        .context("upserting hosts")?;
-    }
-    Ok(())
+    )
+    .context("upserting hosts")
 }
 
 fn upsert_names(conn: &Connection, rows: &[NameUpsert], now: DateTime<Utc>) -> Result<()> {
-    let mut st = conn.prepare(
+    if rows.is_empty() {
+        return Ok(());
+    }
+    stage(
+        conn,
+        "stage_names",
+        rows.iter().map(|n| {
+            let last = clamp(n.last_seen, now);
+            let first = n.first_seen.min(last);
+            [
+                Value::Text(n.dataset.clone()),
+                ip(n.ip),
+                Value::Text(n.name.clone()),
+                Value::Text(n.source.clone()),
+                ts(first),
+                ts(last),
+                Value::UBigInt(n.count),
+            ]
+        }),
+    )
+    .context("staging host names")?;
+    conn.execute_batch(
         "INSERT INTO host_names (dataset, ip, name, source, first_seen, last_seen, count)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+         SELECT dataset, ip, name, source, min(first_seen), max(last_seen),
+                SUM(count)::UBIGINT
+         FROM temp.stage_names GROUP BY dataset, ip, name, source
          ON CONFLICT (dataset, ip, name, source) DO UPDATE SET
            first_seen = least(first_seen, EXCLUDED.first_seen),
            last_seen  = greatest(last_seen, EXCLUDED.last_seen),
            count      = count + EXCLUDED.count",
-    )?;
-    for n in rows {
-        let last = clamp(n.last_seen, now);
-        let first = n.first_seen.min(last);
-        st.execute(params![
-            n.dataset,
-            ip(n.ip),
-            n.name,
-            n.source,
-            ts(first),
-            ts(last),
-            n.count
-        ])
-        .context("upserting host names")?;
-    }
-    Ok(())
+    )
+    .context("upserting host names")
 }
 
 fn upsert_datasets(conn: &Connection, rows: &[DatasetUpsert], now: DateTime<Utc>) -> Result<()> {

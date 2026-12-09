@@ -696,3 +696,76 @@ fn future_last_seen_clamped() {
     );
     assert!(first <= last);
 }
+
+/// A scanner burst: 5 000 new hosts and names in one batch must not cost one
+/// statement per row (spec §6 ingest lag < 5 s). Debug build budget: 1 s.
+#[test]
+fn bulk_upsert_5000_hosts_is_fast() {
+    use netmap_server::store::{HostUpsert, NameUpsert, RollupDelta};
+    let dir = TempDir::new().unwrap();
+    let mut s = Store::open(&cfg(&dir)).unwrap();
+    let ts0 = t("2026-12-09T10:00:00Z");
+    let n = 5_000u32;
+    let hosts: Vec<HostUpsert> = (0..n)
+        .map(|i| HostUpsert {
+            dataset: "live".into(),
+            ip: ip(&format!("45.33.{}.{}", i / 256, i % 256)),
+            first_seen: ts0,
+            last_seen: ts0 + Duration::seconds(i as i64),
+            mac: None,
+            mac_vendor: None,
+            internal: false,
+        })
+        .collect();
+    let names: Vec<NameUpsert> = (0..n)
+        .map(|i| NameUpsert {
+            dataset: "live".into(),
+            ip: ip(&format!("45.33.{}.{}", i / 256, i % 256)),
+            name: format!("h{i}.example"),
+            source: "dns".into(),
+            first_seen: ts0,
+            last_seen: ts0,
+            count: 2,
+        })
+        .collect();
+    let mk = |offset| Batch {
+        events: Vec::new(),
+        rollups: RollupDelta {
+            hosts: hosts.clone(),
+            names: names.clone(),
+            datasets: vec![DatasetUpsert {
+                id: "live".into(),
+                kind: Some("live".into()),
+                first_event: ts0,
+                last_event: ts0,
+                flows: 5,
+                events: 7,
+            }],
+            ..Default::default()
+        },
+        checkpoint: Checkpoint {
+            path: "/eve.json".into(),
+            inode: 1,
+            offset,
+        },
+    };
+    let t0 = std::time::Instant::now();
+    s.write_batch(&mk(1)).unwrap();
+    let first = t0.elapsed();
+    // Second batch: every row conflicts and merges.
+    let t1 = std::time::Instant::now();
+    s.write_batch(&mk(2)).unwrap();
+    let second = t1.elapsed();
+    println!("5000 new hosts+names: {first:?}; 5000 merges: {second:?}");
+    assert!(first < std::time::Duration::from_secs(1), "{first:?}");
+    assert!(second < std::time::Duration::from_secs(1), "{second:?}");
+    assert_eq!(count(&s, "SELECT count(*) FROM hosts"), n as i64);
+    assert_eq!(
+        count(&s, "SELECT sum(count)::BIGINT FROM host_names"),
+        4 * n as i64
+    );
+    assert_eq!(
+        count(&s, "SELECT flows::BIGINT * 100 + events FROM datasets"),
+        10 * 100 + 14
+    );
+}

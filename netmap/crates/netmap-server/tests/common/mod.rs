@@ -58,8 +58,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Duration, Utc};
-use duckdb::appender_params_from_iter;
-use duckdb::types::{TimeUnit, Value};
 use netmap_server::eve::*;
 use netmap_server::net::{Networks, parse_ip};
 use netmap_server::query::Params;
@@ -262,17 +260,9 @@ fn write(store: &mut Store, nets: &Networks, events: Vec<Event>, offset: u64) {
     for e in &events {
         a.add(e);
     }
-    let mut rollups = a.drain();
-    // The scanner's 5 000 brand-new targets would be upserted one statement
-    // each (minutes in a debug build of DuckDB): append those `hosts` rows
-    // in bulk instead, with the exact values the upsert would write.
-    let (bulk, upsert): (Vec<_>, Vec<_>) = std::mem::take(&mut rollups.hosts)
-        .into_iter()
-        .partition(|h| h.ip >> 16 == ip("45.33.0.0") >> 16);
-    rollups.hosts = upsert;
     store
         .write_batch(&Batch {
-            rollups,
+            rollups: a.drain(),
             events,
             checkpoint: Checkpoint {
                 path: "/eve.json".into(),
@@ -281,22 +271,6 @@ fn write(store: &mut Store, nets: &Networks, events: Vec<Event>, offset: u64) {
             },
         })
         .unwrap();
-    let conn = store.reader().unwrap();
-    let mut app = conn.appender("hosts").unwrap();
-    let ts = |t: DateTime<Utc>| Value::Timestamp(TimeUnit::Microsecond, t.timestamp_micros());
-    for h in bulk {
-        app.append_row(appender_params_from_iter([
-            Value::Text(h.dataset),
-            Value::UHugeInt(h.ip),
-            ts(h.first_seen),
-            ts(h.last_seen),
-            Value::Null,
-            Value::Null,
-            Value::Boolean(h.internal),
-        ]))
-        .unwrap();
-    }
-    app.flush().unwrap();
 }
 
 /// Live events of today (hot), see the module docs.
