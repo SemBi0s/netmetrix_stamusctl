@@ -12,3 +12,5 @@ profile.cov.tmp
 
 result
 result-*
+# IEEE OUI table, fetched at build time (public data, not committed)
+netmap/crates/netmap-server/data/oui.csv
