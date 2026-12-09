@@ -81,6 +81,7 @@ pub fn DsGallery() -> impl IntoView {
             </Card>
             <GraphFixture />
             <NetworksFixture />
+            <PathsFixture />
             <TestGraph />
         </section>
     }
@@ -199,6 +200,26 @@ fn NetworksFixture() -> impl IntoView {
             data=Signal::stored(f.overview)
             top=Signal::stored(f.top)
             drill=drill
+            phase=Signal::stored(Phase::Ready)
+            error=Signal::stored(None::<String>)
+        />
+    }
+}
+
+/// The full Flow paths page fed by a fixture (no network): Sankey, hover and
+/// keyboard highlight, detail, folded nodes and an IPv6 source.
+#[cfg(feature = "dev-gallery")]
+#[component]
+fn PathsFixture() -> impl IntoView {
+    use super::chemins::PathsDashboard;
+    use super::graphe::Phase;
+    use super::paths_vm::fixture;
+    let (paths, top) = fixture();
+    view! {
+        <h2>"Page Chemins de flux (jeu de test)"</h2>
+        <PathsDashboard
+            data=Signal::stored(paths)
+            top=Signal::stored(top)
             phase=Signal::stored(Phase::Ready)
             error=Signal::stored(None::<String>)
         />

@@ -95,3 +95,20 @@
 .crumbs [aria-current] { font-weight: 600; color: var(--text-strong); }
 .talker--button { width: calc(100% + 16px); font: inherit; font-size: 13px; text-align: left; background: none; border: 0; cursor: pointer; }
 .talker__alert { flex: none; }
+
+/* Flow paths dashboard */
+.sk-wrap { position: relative; height: calc(100vh - 220px); min-height: 420px; background: var(--surface-card); border: 1px solid var(--border-default); border-radius: var(--radius-md, 8px); overflow: hidden; }
+.sk { display: block; width: 100%; height: 100%; }
+.sk-link { fill: none; stroke: var(--text-muted); stroke-opacity: .32; cursor: pointer; transition: stroke-opacity .12s; }
+.sk-link:hover, .sk-link--on { stroke: var(--accent); stroke-opacity: .6; }
+.sk-link--dim { stroke-opacity: .07; }
+.sk-node rect { fill: var(--text-strong); }
+.sk-node--link { cursor: pointer; }
+.sk-node--on rect { fill: var(--accent); }
+.sk-node--dim { opacity: .35; }
+.sk-title { font-size: 11px; letter-spacing: .08em; fill: var(--text-muted); }
+.sk-label { font-size: 12px; fill: var(--text-strong); paint-order: stroke; stroke: var(--surface-card); stroke-width: 3px; stroke-linejoin: round; pointer-events: none; }
+.sk-label--bytes { fill: var(--text-muted); font-size: 11px; }
+.sk-list { list-style: none; margin: 0; padding: 0; }
+.sk-list__btn { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); border: 0; padding: 0; }
+.sk-list__btn:focus-visible { width: auto; height: auto; clip-path: none; left: 12px; right: 12px; top: 40px; z-index: 2; padding: 6px 10px; font: inherit; font-size: 13px; text-align: left; background: var(--surface-card); color: var(--text-strong); border: 1px solid var(--accent); border-radius: 6px; outline: 2px solid var(--accent); }

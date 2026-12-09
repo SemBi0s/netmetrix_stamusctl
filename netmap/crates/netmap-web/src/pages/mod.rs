@@ -5,6 +5,7 @@ pub mod graphe_vm;
 pub mod host;
 pub mod networks;
 pub mod networks_vm;
+pub mod paths_vm;
 pub mod ports;
 pub mod reseaux;
 

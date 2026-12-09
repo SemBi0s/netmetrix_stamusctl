@@ -17,6 +17,7 @@ pub fn fetch_state(st: &ViewState) -> ViewState {
     ViewState {
         selected: None,
         group: None,
+        paths: crate::state::DEFAULT_PATHS,
         ..st.clone()
     }
 }
@@ -333,6 +334,7 @@ mod tests {
             port: Some(53),
             selected: Some("10.0.0.1→10.0.0.2".into()),
             group: Some("192.168.1.0/24".into()),
+            paths: 50,
         };
         let p = host_path("fe80::1", &st);
         let (path, q) = p.split_once('?').unwrap();
@@ -356,6 +358,13 @@ mod tests {
         let mut b = a.clone();
         b.selected = Some("10.0.0.1→10.0.0.2".into());
         assert_eq!(fetch_state(&a), fetch_state(&b));
+        let mut c = a.clone();
+        c.paths = 50;
+        assert_eq!(
+            fetch_state(&a),
+            fetch_state(&c),
+            "n is the paths page's own"
+        );
         b.proto = Some("TCP".into());
         assert_ne!(fetch_state(&a), fetch_state(&b));
         assert_eq!(encode_segment("10.0.0.1"), "10.0.0.1");

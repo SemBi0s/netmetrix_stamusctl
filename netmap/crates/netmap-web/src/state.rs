@@ -2,7 +2,8 @@
 //!
 //! Query keys: `d` dataset, `a` relative range (`15m|1h|24h|7d`), `ds`/`de` custom
 //! range start/end (RFC 3339 UTC), `proto`, `port`, `sel`, `g` (network group
-//! opened on `/reseaux`). Defaults are omitted.
+//! opened on `/reseaux`), `n` number of paths on `/chemins` (`10|20|50`). Defaults
+//! are omitted.
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 
@@ -14,6 +15,10 @@ pub const MAX_RANGE_DAYS: i64 = 365;
 pub fn custom_range_ok(from: DateTime<Utc>, to: DateTime<Utc>) -> bool {
     from <= to && to - from <= Duration::days(MAX_RANGE_DAYS)
 }
+
+/// Choices of the "Top N chemins" selector, and its default.
+pub const PATHS_CHOICES: [u32; 3] = [10, 20, 50];
+pub const DEFAULT_PATHS: u32 = 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dur {
@@ -76,6 +81,8 @@ pub struct ViewState {
     pub selected: Option<String>,
     /// Group id drilled into on the Networks dashboard (`g`).
     pub group: Option<String>,
+    /// Number of paths on `/chemins` (`n`): one of [`PATHS_CHOICES`].
+    pub paths: u32,
 }
 
 impl Default for ViewState {
@@ -87,6 +94,7 @@ impl Default for ViewState {
             port: None,
             selected: None,
             group: None,
+            paths: DEFAULT_PATHS,
         }
     }
 }
@@ -163,6 +171,11 @@ impl ViewState {
                 }
                 "sel" => st.selected = Some(v),
                 "g" => st.group = Some(v),
+                "n" => {
+                    if let Some(n) = v.parse().ok().filter(|n| PATHS_CHOICES.contains(n)) {
+                        st.paths = n;
+                    }
+                }
                 _ => {}
             }
         }
@@ -199,6 +212,9 @@ impl ViewState {
         if let Some(g) = &self.group {
             parts.push(format!("g={}", encode(g)));
         }
+        if self.paths != DEFAULT_PATHS {
+            parts.push(format!("n={}", self.paths));
+        }
         parts.join("&")
     }
 
@@ -210,6 +226,11 @@ impl ViewState {
                 self.group.clone()
             } else {
                 None
+            },
+            paths: if page == "chemins" {
+                self.paths
+            } else {
+                DEFAULT_PATHS
             },
             ..self.clone()
         }
@@ -264,6 +285,7 @@ mod tests {
                 port: Some(443),
                 selected: Some("10.0.0.1".into()),
                 group: Some("192.168.1.0/24".into()),
+                paths: 10,
             },
             ViewState {
                 dataset: "a b&c=d".into(),
@@ -272,6 +294,7 @@ mod tests {
                 port: Some(0),
                 selected: Some("fe80::1".into()),
                 group: Some("2001:db8::/64".into()),
+                paths: 50,
             },
             ViewState {
                 group: Some("Serveurs & Postes".into()),
@@ -305,6 +328,61 @@ mod tests {
         assert_eq!(s.for_page("reseaux").group.as_deref(), Some("internet"));
         for page in ["graphe", "chemins", "ports", "hotes"] {
             assert_eq!(s.for_page(page).group, None, "{page}");
+            assert_eq!(s.for_page(page).to_query(), "", "{page}");
+        }
+    }
+
+    #[test]
+    fn paths_key_roundtrips_and_defaults_are_omitted() {
+        for n in PATHS_CHOICES {
+            let s = ViewState {
+                paths: n,
+                ..ViewState::default()
+            };
+            assert_eq!(ViewState::from_query(&s.to_query()), s, "{n}");
+        }
+        assert_eq!(ViewState::default().to_query(), "");
+        let twenty = ViewState {
+            paths: 20,
+            ..ViewState::default()
+        };
+        assert_eq!(twenty.to_query(), "", "20 is omitted");
+        let fifty = ViewState {
+            paths: 50,
+            proto: Some("TCP".into()),
+            ..ViewState::default()
+        };
+        assert_eq!(fifty.to_query(), "proto=TCP&n=50");
+        assert_eq!(ViewState::from_query("n=10").paths, 10);
+        assert_eq!(ViewState::from_query("n=20").paths, 20);
+    }
+
+    #[test]
+    fn paths_key_rejects_other_values() {
+        for q in [
+            "n=7",
+            "n=0",
+            "n=51",
+            "n=-10",
+            "n=abc",
+            "n=",
+            "n=1e1",
+            "n=%31%30x",
+        ] {
+            assert_eq!(ViewState::from_query(q).paths, DEFAULT_PATHS, "{q}");
+        }
+    }
+
+    #[test]
+    fn only_the_paths_page_keeps_n() {
+        let s = ViewState {
+            paths: 50,
+            ..ViewState::default()
+        };
+        assert_eq!(s.for_page("chemins").paths, 50);
+        assert_eq!(s.for_page("chemins").to_query(), "n=50");
+        for page in ["graphe", "reseaux", "ports", "hotes"] {
+            assert_eq!(s.for_page(page).paths, DEFAULT_PATHS, "{page}");
             assert_eq!(s.for_page(page).to_query(), "", "{page}");
         }
     }
