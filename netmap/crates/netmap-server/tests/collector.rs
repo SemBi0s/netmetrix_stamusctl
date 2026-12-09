@@ -5,10 +5,14 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use netmap_server::collector::{Chunk, CollectorConfig, StartAt, Tailer, run_collector};
+use netmap_server::collector::{
+    Chunk, CollectorConfig, DEFAULT_BATCH_MAX_BYTES, LONG_LINE_EXAMPLE, StartAt, Tailer,
+    parse_batch_max_bytes, run_collector,
+};
 use netmap_server::health::HealthCounters;
 use netmap_server::net::Networks;
 use netmap_server::store::{Store, StoreConfig};
@@ -45,7 +49,7 @@ fn read_n(t: &mut Tailer, want: usize) -> (Vec<String>, Chunk) {
     let mut out = Vec::new();
     let mut last = None;
     for _ in 0..20 {
-        let c = t.read_available(1000).unwrap();
+        let c = t.read_available(1000, usize::MAX).unwrap();
         out.extend(strs(&c));
         last = Some(c);
         if out.len() >= want {
@@ -63,15 +67,15 @@ fn reads_complete_lines_only() {
     let p = dir.path().join("eve.json");
     append(&p, "a\nb\npart");
     let mut t = Tailer::open(&p, StartAt::Beginning).unwrap();
-    let c = t.read_available(100).unwrap();
+    let c = t.read_available(100, usize::MAX).unwrap();
     assert_eq!(strs(&c), ["a", "b"]);
     assert_eq!(c.checkpoint.offset, 4, "offset stops after the last \\n");
     assert_eq!(c.checkpoint.inode, ino(&p));
     assert_eq!(c.checkpoint.path, p.to_str().unwrap());
-    assert!(t.read_available(100).unwrap().lines.is_empty());
+    assert!(t.read_available(100, usize::MAX).unwrap().lines.is_empty());
 
     append(&p, "ial\n");
-    let c = t.read_available(100).unwrap();
+    let c = t.read_available(100, usize::MAX).unwrap();
     assert_eq!(strs(&c), ["partial"]);
     assert_eq!(c.checkpoint.offset, 12);
 }
@@ -82,10 +86,13 @@ fn max_lines_is_respected() {
     let p = dir.path().join("eve.json");
     append(&p, "1\n2\n3\n4\n5\n");
     let mut t = Tailer::open(&p, StartAt::Beginning).unwrap();
-    let c = t.read_available(2).unwrap();
+    let c = t.read_available(2, usize::MAX).unwrap();
     assert_eq!(strs(&c), ["1", "2"]);
     assert_eq!(c.checkpoint.offset, 4);
-    assert_eq!(strs(&t.read_available(10).unwrap()), ["3", "4", "5"]);
+    assert_eq!(
+        strs(&t.read_available(10, usize::MAX).unwrap()),
+        ["3", "4", "5"]
+    );
 }
 
 #[test]
@@ -94,12 +101,15 @@ fn start_at_end_skips_history_but_not_a_partial_line() {
     let p = dir.path().join("eve.json");
     append(&p, "old1\nold2\nhal");
     let mut t = Tailer::open(&p, StartAt::End).unwrap();
-    let c = t.read_available(100).unwrap();
+    let c = t.read_available(100, usize::MAX).unwrap();
     assert!(c.lines.is_empty());
     // The line being written when we started is read whole, not as a tail.
     assert_eq!(c.checkpoint.offset, 10);
     append(&p, "f\nnew\n");
-    assert_eq!(strs(&t.read_available(100).unwrap()), ["half", "new"]);
+    assert_eq!(
+        strs(&t.read_available(100, usize::MAX).unwrap()),
+        ["half", "new"]
+    );
 }
 
 #[test]
@@ -108,7 +118,10 @@ fn follows_rename_rotation() {
     let p = dir.path().join("eve.json");
     append(&p, "a\nb\n");
     let mut t = Tailer::open(&p, StartAt::Beginning).unwrap();
-    assert_eq!(strs(&t.read_available(100).unwrap()), ["a", "b"]);
+    assert_eq!(
+        strs(&t.read_available(100, usize::MAX).unwrap()),
+        ["a", "b"]
+    );
 
     append(&p, "c\n");
     fs::rename(&p, rotated(&p, 1)).unwrap();
@@ -129,14 +142,14 @@ fn keeps_reading_renamed_file_until_reopen() {
     let p = dir.path().join("eve.json");
     append(&p, "a\n");
     let mut t = Tailer::open(&p, StartAt::Beginning).unwrap();
-    assert_eq!(strs(&t.read_available(100).unwrap()), ["a"]);
+    assert_eq!(strs(&t.read_available(100, usize::MAX).unwrap()), ["a"]);
 
     fs::rename(&p, rotated(&p, 1)).unwrap();
     append(&rotated(&p, 1), "b\n");
-    assert_eq!(strs(&t.read_available(100).unwrap()), ["b"]);
+    assert_eq!(strs(&t.read_available(100, usize::MAX).unwrap()), ["b"]);
     assert!(!t.path_present());
     append(&rotated(&p, 1), "c\n");
-    assert_eq!(strs(&t.read_available(100).unwrap()), ["c"]);
+    assert_eq!(strs(&t.read_available(100, usize::MAX).unwrap()), ["c"]);
 
     append(&p, "d\n");
     let (lines, last) = read_n(&mut t, 1);
@@ -151,13 +164,13 @@ fn handles_truncation() {
     let p = dir.path().join("eve.json");
     append(&p, "one\ntwo\nthree\n");
     let mut t = Tailer::open(&p, StartAt::Beginning).unwrap();
-    assert_eq!(t.read_available(100).unwrap().lines.len(), 3);
+    assert_eq!(t.read_available(100, usize::MAX).unwrap().lines.len(), 3);
 
     let f = OpenOptions::new().write(true).open(&p).unwrap();
     f.set_len(0).unwrap();
     drop(f);
     append(&p, "x\n");
-    let c = t.read_available(100).unwrap();
+    let c = t.read_available(100, usize::MAX).unwrap();
     assert_eq!(strs(&c), ["x"]);
     assert_eq!(c.checkpoint.offset, 2);
 }
@@ -170,7 +183,7 @@ fn checkpoint_resumes_in_rotated_file_then_newer_ones() {
     let p = dir.path().join("eve.json");
     append(&p, "a\nb\n");
     let mut t = Tailer::open(&p, StartAt::Beginning).unwrap();
-    let c = t.read_available(1).unwrap();
+    let c = t.read_available(1, usize::MAX).unwrap();
     assert_eq!(strs(&c), ["a"]);
     let cp = c.checkpoint;
     drop(t);
@@ -198,7 +211,10 @@ fn checkpoint_with_vanished_inode_starts_at_zero() {
         offset: 2,
     };
     let mut t = Tailer::open(&p, StartAt::Checkpoint(cp)).unwrap();
-    assert_eq!(strs(&t.read_available(100).unwrap()), ["x", "y"]);
+    assert_eq!(
+        strs(&t.read_available(100, usize::MAX).unwrap()),
+        ["x", "y"]
+    );
 }
 
 #[test]
@@ -260,11 +276,12 @@ fn env() -> Env {
         threads: 1,
     })
     .unwrap();
+    let health = Arc::new(HealthCounters::new(dir.path().join("data")));
     Env {
         _dir: dir,
         eve,
         store: Arc::new(Mutex::new(store)),
-        health: Arc::new(HealthCounters::new()),
+        health,
     }
 }
 
@@ -404,15 +421,15 @@ async fn first_start_begins_at_end_and_checkpoints() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn missing_file_reports_absent() {
     let e = env();
+    // Start from "present" so the first tick must visibly flip it.
+    e.health.eve_present.store(true, Ordering::Relaxed);
     let (tx, h) = e.spawn(None, 10_000);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let snap = |e: &Env| e.health.snapshot(&e.store.lock().unwrap());
-    assert!(!snap(&e).eve_present);
+    wait_for(|| !e.health.snapshot().eve_present).await;
 
     // A file that appears later is read from its start.
     fs::write(&e.eve, flows(0..2)).unwrap();
     wait_for(|| e.count("SELECT count(*) FROM flows") == 2).await;
-    assert!(snap(&e).eve_present);
+    assert!(e.health.snapshot().eve_present);
     tx.send(true).unwrap();
     h.await.unwrap();
 }
@@ -434,24 +451,15 @@ async fn skipped_lines_counted() {
     })
     .await;
     assert_eq!(e.count("SELECT count(*) FROM flows"), 3);
-    let snap = e.health.snapshot(&e.store.lock().unwrap());
+    let snap = e.health.snapshot();
     // Ignored event types and blank lines are not errors.
     assert_eq!(snap.skipped_lines, 1);
-    assert_eq!(
-        e.health
-            .skipped_lines
-            .load(std::sync::atomic::Ordering::Relaxed),
-        1
-    );
+    assert_eq!(e.health.skipped_lines.load(Ordering::Relaxed), 1);
     let example = e.health.last_skip_error().expect("an example is kept");
     assert!(example.contains("JSON"), "{example}");
     assert!(!example.contains("garbage"), "never the line itself");
-    assert_eq!(
-        e.health
-            .events_total
-            .load(std::sync::atomic::Ordering::Relaxed),
-        3
-    );
+    assert_eq!(snap.skip_example.as_deref(), Some(example.as_str()));
+    assert_eq!(e.health.events_total.load(Ordering::Relaxed), 3);
     assert!(snap.eve_present);
     assert!(snap.db_bytes > 0);
     assert!(snap.rss_bytes > 0);
@@ -461,11 +469,214 @@ async fn skipped_lines_counted() {
 #[test]
 fn empty_health_snapshot() {
     let e = env();
-    let h = HealthCounters::new();
-    let s = h.snapshot(&e.store.lock().unwrap());
+    let h = HealthCounters::new(e._dir.path().join("data"));
+    let s = h.snapshot();
     assert!(!s.eve_present);
     assert_eq!(s.ingest_lag_secs, None);
     assert_eq!(s.events_per_sec, 0.0);
     assert_eq!(s.skipped_lines, 0);
     assert_eq!(s.parquet_bytes, 0);
+    assert_eq!(s.skip_example, None);
+    assert!(s.db_bytes > 0, "the store file exists");
+}
+
+// ------------------------------------------------------ Fix round 1 tests
+
+#[test]
+fn byte_budget_limits_lines_but_never_stalls() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path().join("eve.json");
+    let big = "x".repeat(40);
+    append(&p, &format!("123456789\n123456789\n123456789\n{big}\nb\n"));
+    let mut t = Tailer::open(&p, StartAt::Beginning).unwrap();
+    // 9 + 9 bytes fit in 25; a third line would make 27.
+    let c = t.read_available(100, 25).unwrap();
+    assert_eq!(c.lines.len(), 2);
+    assert!(c.limited);
+    assert_eq!(c.checkpoint.offset, 20);
+    assert_eq!(t.read_available(100, 25).unwrap().lines.len(), 1);
+    // A line larger than the whole budget goes through alone.
+    assert_eq!(strs(&t.read_available(100, 25).unwrap()), [big]);
+    assert_eq!(strs(&t.read_available(100, 25).unwrap()), ["b"]);
+}
+
+#[test]
+fn unfinished_line_and_late_writes_after_rotation() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path().join("eve.json");
+    append(&p, "a\npar");
+    let mut t = Tailer::open(&p, StartAt::Beginning).unwrap();
+    t.set_rotation_grace(Duration::from_millis(300));
+    assert_eq!(strs(&t.read_available(100, usize::MAX).unwrap()), ["a"]);
+
+    // logrotate `create`: the new file exists before the writer reopens.
+    fs::rename(&p, rotated(&p, 1)).unwrap();
+    append(&p, "x\n");
+    let c = t.read_available(100, usize::MAX).unwrap();
+    assert_eq!(strs(&c), ["x"]);
+    assert_eq!(c.checkpoint.inode, ino(&p));
+
+    // The writer finishes its line and adds more to the old file.
+    append(&rotated(&p, 1), "t\nlate\nfrag");
+    assert_eq!(
+        strs(&t.read_available(100, usize::MAX).unwrap()),
+        ["part", "late"]
+    );
+    // The unfinished last line is held while the grace lasts...
+    assert!(t.read_available(100, usize::MAX).unwrap().lines.is_empty());
+    // ...and handed out as is once the old file stayed idle that long.
+    std::thread::sleep(Duration::from_millis(350));
+    assert_eq!(strs(&t.read_available(100, usize::MAX).unwrap()), ["frag"]);
+    append(&p, "y\n");
+    assert_eq!(strs(&t.read_available(100, usize::MAX).unwrap()), ["y"]);
+}
+
+#[test]
+fn backfill_survives_live_rotation() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path().join("eve.json");
+    append(&rotated(&p, 3), "r3a\nr3b\n");
+    append(&rotated(&p, 2), "r2\n");
+    append(&rotated(&p, 1), "r1\n");
+    append(&p, "cur\n");
+    let mut t = Tailer::open_backfill(&p).unwrap();
+    assert_eq!(strs(&t.read_available(1, usize::MAX).unwrap()), ["r3a"]);
+
+    // A daily rotation happens mid back-fill: `.3` is dropped (we still hold
+    // it open), every generation shifts, a new `eve.json` starts.
+    fs::remove_file(rotated(&p, 3)).unwrap();
+    fs::rename(rotated(&p, 2), rotated(&p, 3)).unwrap();
+    fs::rename(rotated(&p, 1), rotated(&p, 2)).unwrap();
+    fs::rename(&p, rotated(&p, 1)).unwrap();
+    append(&p, "new\n");
+
+    let (lines, last) = read_n(&mut t, 5);
+    assert_eq!(lines, ["r3b", "r2", "r1", "cur", "new"]);
+    assert_eq!(last.checkpoint.inode, ino(&p));
+}
+
+#[test]
+fn checkpoint_mid_line_means_inode_reuse() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path().join("eve.json");
+    append(&p, "aaaa\nbbbb\n");
+    let cp = |offset| netmap_server::store::Checkpoint {
+        path: p.to_str().unwrap().into(),
+        inode: ino(&p),
+        offset,
+    };
+    // Same inode, but offset 3 is inside a line: another file reused it.
+    let mut t = Tailer::open(&p, StartAt::Checkpoint(cp(3))).unwrap();
+    assert_eq!(
+        strs(&t.read_available(100, usize::MAX).unwrap()),
+        ["aaaa", "bbbb"]
+    );
+    // A genuine checkpoint (after a `\n`) is honoured.
+    let mut t = Tailer::open(&p, StartAt::Checkpoint(cp(5))).unwrap();
+    assert_eq!(strs(&t.read_available(100, usize::MAX).unwrap()), ["bbbb"]);
+}
+
+fn huge_line() -> String {
+    "x".repeat(17 * 1024 * 1024)
+}
+
+#[test]
+fn over_long_line_is_counted_not_returned() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path().join("eve.json");
+    append(&p, &format!("a\n{}\nb\n", huge_line()));
+    let mut t = Tailer::open(&p, StartAt::Beginning).unwrap();
+    let (mut lines, mut oversized) = (Vec::new(), 0);
+    for _ in 0..5 {
+        let c = t.read_available(100, usize::MAX).unwrap();
+        lines.extend(strs(&c));
+        oversized += c.oversized;
+    }
+    assert_eq!(lines, ["a", "b"]);
+    assert_eq!(oversized, 1);
+    assert_eq!(t.checkpoint().offset, fs::metadata(&p).unwrap().len());
+}
+
+#[test]
+fn batch_max_bytes_from_env() {
+    assert_eq!(parse_batch_max_bytes(None).unwrap(), 32 * 1024 * 1024);
+    assert_eq!(DEFAULT_BATCH_MAX_BYTES, 32 * 1024 * 1024);
+    assert_eq!(
+        parse_batch_max_bytes(Some("")).unwrap(),
+        DEFAULT_BATCH_MAX_BYTES
+    );
+    assert_eq!(parse_batch_max_bytes(Some(" 1048576 ")).unwrap(), 1 << 20);
+    assert!(parse_batch_max_bytes(Some("0")).is_err());
+    assert!(parse_batch_max_bytes(Some("32M")).is_err());
+}
+
+/// Runs exactly one batch (stop already requested) with a byte budget.
+async fn one_batch(e: &Env, start: StartAt, max_bytes: usize) {
+    let (_tx, rx) = watch::channel(true);
+    let mut cfg = e.cfg(Some(start), rx);
+    cfg.batch_max_bytes = max_bytes;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        run_collector(cfg, e.store.clone(), e.health.clone()),
+    )
+    .await
+    .expect("collector stops");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_byte_budget_caps_and_never_stalls() {
+    let e = env();
+    let line = flow_line(0).len();
+    fs::write(&e.eve, flows(0..10)).unwrap();
+    // Room for three lines (and a bit): one batch holds exactly three.
+    one_batch(&e, StartAt::Beginning, 3 * line + line / 2).await;
+    assert_eq!(e.count("SELECT count(*) FROM flows"), 3);
+    // A budget smaller than one line: each batch still takes one line.
+    let cp = e.checkpoint().unwrap();
+    one_batch(&e, StartAt::Checkpoint(cp), 10).await;
+    assert_eq!(e.count("SELECT count(*) FROM flows"), 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ingest_lag_grows_when_nothing_is_read() {
+    let e = env();
+    // Only a `stats` line (ignored type) from the live sensor, stamped now.
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6f%z");
+    fs::write(
+        &e.eve,
+        format!(
+            "{{\"timestamp\":\"{now}\",\"event_type\":\"stats\",\"host\":\"suricata\",\"stats\":{{}}}}\n"
+        ),
+    )
+    .unwrap();
+    let (tx, h) = e.spawn(Some(StartAt::Beginning), 10_000);
+    wait_for(|| e.health.snapshot().ingest_lag_secs.is_some()).await;
+    let first = e.health.snapshot().ingest_lag_secs.unwrap();
+    assert!(first < 5.0, "stats lines keep the lag low: {first}");
+    assert_eq!(e.health.events_total.load(Ordering::Relaxed), 0);
+    // Nothing more is written: the lag keeps growing.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let later = e.health.snapshot().ingest_lag_secs.unwrap();
+    assert!(later >= first + 0.35, "{first} -> {later}");
+    tx.send(true).unwrap();
+    h.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn over_long_line_counted_as_skipped() {
+    let e = env();
+    fs::write(
+        &e.eve,
+        format!("{}{}\n{}", flow_line(1), huge_line(), flow_line(2)),
+    )
+    .unwrap();
+    e.run_until(Some(StartAt::Beginning), |e| {
+        e.count("SELECT count(*) FROM flows") >= 2
+    })
+    .await;
+    assert_eq!(e.count("SELECT count(*) FROM flows"), 2);
+    let snap = e.health.snapshot();
+    assert_eq!(snap.skipped_lines, 1);
+    assert_eq!(snap.skip_example.as_deref(), Some(LONG_LINE_EXAMPLE));
+    assert_eq!(LONG_LINE_EXAMPLE, "ligne de plus de 16 Mio");
 }

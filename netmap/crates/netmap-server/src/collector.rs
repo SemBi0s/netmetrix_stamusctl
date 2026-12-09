@@ -2,26 +2,31 @@
 //!
 //! [`Tailer`] hands out complete lines and the `(inode, offset)` checkpoint
 //! that follows them. It survives rename rotation (ClearNDR renames
-//! `eve.json` → `eve.json.1` → … `.3`, then asks Suricata to reopen): the old
-//! descriptor is read until it is at EOF **and** the path names another
-//! inode, then the next newer file is opened at offset 0. A file shorter than
-//! the read position was truncated and is read again from 0.
+//! `eve.json` → `eve.json.1` → … `.3`, then runs `suricatasc -c
+//! reopen-log-files`): the old descriptor is read until it is at EOF **and**
+//! the path names another inode, then the next file is opened at offset 0,
+//! and the old descriptor is still drained for a grace period. A file
+//! shorter than the read position was truncated and is read again from 0.
 //!
-//! [`run_collector`] reads batches, parses and aggregates them, and commits
-//! rows and checkpoint in one transaction, so every line lands exactly once.
+//! [`run_collector`] reads batches bounded in lines, bytes and time, parses
+//! and aggregates them, and commits rows and checkpoint in one transaction,
+//! so every line of the checkpointed files lands exactly once.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use anyhow::{Context, bail};
 use chrono::{DateTime, Utc};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
-use crate::eve::parse_line;
+use crate::eve::parse_line_ts;
 use crate::health::HealthCounters;
 use crate::net::Networks;
 use crate::rollup::Aggregator;
@@ -31,11 +36,34 @@ use crate::store::{Batch, Checkpoint, Store};
 const ROTATED: u32 = 3;
 /// Bytes read from the file per `read` call.
 const READ_SIZE: usize = 64 * 1024;
-/// A line longer than this is dropped (and reported as malformed) instead of
-/// being buffered whole.
+/// A line longer than this is skipped (and counted) instead of buffered.
 const MAX_LINE: usize = 16 * 1024 * 1024;
-/// Bytes of an over-long line kept so it still fails to parse visibly.
-const LONG_LINE_HEAD: usize = 64;
+/// Skip example recorded for such a line.
+pub const LONG_LINE_EXAMPLE: &str = "ligne de plus de 16 Mio";
+/// How long a rotated-away descriptor is still drained after it was last
+/// seen growing.
+const ROTATION_GRACE: Duration = Duration::from_secs(10);
+/// Default byte budget of one batch (sum of line lengths).
+pub const DEFAULT_BATCH_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Environment variable overriding [`DEFAULT_BATCH_MAX_BYTES`].
+pub const BATCH_MAX_BYTES_ENV: &str = "NETMAP_BATCH_MAX_BYTES";
+
+/// Parses `NETMAP_BATCH_MAX_BYTES` (a byte count); unset or empty gives
+/// [`DEFAULT_BATCH_MAX_BYTES`].
+pub fn parse_batch_max_bytes(v: Option<&str>) -> anyhow::Result<usize> {
+    match v.map(str::trim) {
+        None | Some("") => Ok(DEFAULT_BATCH_MAX_BYTES),
+        Some(s) => {
+            let n: usize = s
+                .parse()
+                .with_context(|| format!("{BATCH_MAX_BYTES_ENV}={s:?} is not a byte count"))?;
+            if n == 0 {
+                bail!("{BATCH_MAX_BYTES_ENV} must be greater than 0");
+            }
+            Ok(n)
+        }
+    }
+}
 
 /// Where a [`Tailer`] starts reading.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +83,42 @@ pub enum StartAt {
 pub struct Chunk {
     pub lines: Vec<Vec<u8>>,
     pub checkpoint: Checkpoint,
+    /// Lines longer than 16 MiB passed over (not in `lines`).
+    pub oversized: u64,
+    /// A line or byte limit stopped the read: more is available now.
+    pub limited: bool,
+}
+
+/// Collects lines up to a line count and a byte budget. The first line
+/// always fits, so a line larger than the whole budget still goes through
+/// (alone) and can never stall the reader.
+struct Out {
+    lines: Vec<Vec<u8>>,
+    bytes: usize,
+    max_lines: usize,
+    max_bytes: usize,
+    oversized: u64,
+}
+
+impl Out {
+    fn fits(&self, len: usize) -> bool {
+        self.lines.len() < self.max_lines
+            && (self.lines.is_empty() || self.bytes.saturating_add(len) <= self.max_bytes)
+    }
+
+    fn push(&mut self, line: Vec<u8>) {
+        self.bytes += line.len();
+        self.lines.push(line);
+    }
+}
+
+/// A rotated-away descriptor still drained in case the writer flushes late.
+struct Grace {
+    file: File,
+    /// Bytes read from it not yet ending in `\n`.
+    buf: Vec<u8>,
+    last_data: Instant,
+    warned: bool,
 }
 
 pub struct Tailer {
@@ -72,24 +136,31 @@ pub struct Tailer {
     buf: Vec<u8>,
     /// Leading bytes of `buf` known to contain no `\n`.
     scanned: usize,
-    /// Head of an over-long line being skipped, until its `\n` arrives.
-    long_line: Option<Vec<u8>>,
+    /// Inside an over-long line, dropping bytes until its `\n`.
+    long_line: bool,
     present: bool,
+    /// Files to read after the current one, oldest first, recorded by inode
+    /// when opening for back-fill or a resume into a rotated file, so a
+    /// rotation happening meanwhile cannot make us skip a generation.
+    chain: VecDeque<u64>,
+    grace: Option<Grace>,
+    grace_period: Duration,
 }
 
 impl Tailer {
     pub fn open(path: &Path, start: StartAt) -> io::Result<Tailer> {
         match start {
-            StartAt::Beginning => Tailer::with_file(path, File::open(path)?, 0),
+            StartAt::Beginning => Tailer::with_file(path, File::open(path)?, 0, VecDeque::new()),
             StartAt::End => {
                 let file = File::open(path)?;
                 let end = last_line_end(&file)?;
-                Tailer::with_file(path, file, end)
+                Tailer::with_file(path, file, end, VecDeque::new())
             }
             StartAt::Checkpoint(cp) => {
                 let current = match File::open(path) {
                     Ok(f) if f.metadata()?.ino() == cp.inode => {
-                        return Tailer::with_file(path, f, cp.offset);
+                        let offset = resume_offset(path, &f, cp.offset)?;
+                        return Tailer::with_file(path, f, offset, VecDeque::new());
                     }
                     Ok(f) => Some(f),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -102,24 +173,25 @@ impl Tailer {
                     {
                         info!(file = %p.display(), offset = cp.offset,
                               "eve.json rotated while stopped; finishing the rotated file first");
-                        return Tailer::with_file(path, f, cp.offset);
+                        let offset = resume_offset(path, &f, cp.offset)?;
+                        return Tailer::with_file(path, f, offset, chain_after(path, k));
                     }
                 }
                 let f = current.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
                 warn!(path = %path.display(), inode = cp.inode,
                       "checkpointed file is gone (rotated out?); lines after the checkpoint \
                        in it are lost, reading eve.json from offset 0");
-                Tailer::with_file(path, f, 0)
+                Tailer::with_file(path, f, 0, VecDeque::new())
             }
         }
     }
 
     /// Back-fill: starts at the oldest of `eve.json.3` … `.1` that exists,
-    /// then follows the newer files up to `eve.json`.
+    /// then reads the newer ones and `eve.json`, as they were at open time.
     pub fn open_backfill(path: &Path) -> io::Result<Tailer> {
         for k in (1..=ROTATED).rev() {
             match File::open(rotated(path, k)) {
-                Ok(f) => return Tailer::with_file(path, f, 0),
+                Ok(f) => return Tailer::with_file(path, f, 0, chain_after(path, k)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
@@ -127,7 +199,12 @@ impl Tailer {
         Tailer::open(path, StartAt::Beginning)
     }
 
-    fn with_file(path: &Path, mut file: File, offset: u64) -> io::Result<Tailer> {
+    fn with_file(
+        path: &Path,
+        mut file: File,
+        offset: u64,
+        chain: VecDeque<u64>,
+    ) -> io::Result<Tailer> {
         let meta = file.metadata()?;
         let offset = if meta.len() < offset {
             warn!(path = %path.display(), offset, len = meta.len(),
@@ -146,9 +223,17 @@ impl Tailer {
             read_pos: offset,
             buf: Vec::new(),
             scanned: 0,
-            long_line: None,
+            long_line: false,
             present: path.exists(),
+            chain,
+            grace: None,
+            grace_period: ROTATION_GRACE,
         })
+    }
+
+    /// How long a rotated-away file is still drained once idle (10 s).
+    pub fn set_rotation_grace(&mut self, d: Duration) {
+        self.grace_period = d;
     }
 
     /// The checkpoint just after the last line handed out.
@@ -166,31 +251,47 @@ impl Tailer {
         self.present
     }
 
-    /// Up to `max_lines` complete lines available now. A trailing line
-    /// without `\n` is held back until completed (or until the file is
-    /// rotated away, when it is handed out as is).
-    pub fn read_available(&mut self, max_lines: usize) -> io::Result<Chunk> {
-        let mut lines = Vec::new();
+    /// Complete lines available now: at most `max_lines`, and at most
+    /// `max_bytes` of line bytes, except that a first line larger than
+    /// `max_bytes` is returned alone. A trailing line without `\n` is held
+    /// back until completed (or, once its file is rotated away, until the
+    /// rotation grace ends, when it is handed out as is).
+    pub fn read_available(&mut self, max_lines: usize, max_bytes: usize) -> io::Result<Chunk> {
+        let mut out = Out {
+            lines: Vec::new(),
+            bytes: 0,
+            max_lines,
+            max_bytes,
+            oversized: 0,
+        };
+        let mut limited = self.drain_grace(&mut out);
+        // Truncation in place is detected when the file is now shorter than
+        // what we read. `copytruncate` rotation is NOT supported: lines
+        // written between its copy and its truncation are lost, and a file
+        // that grows past our offset again before we look goes unnoticed.
+        // ClearNDR rotates by rename.
         if self.file.metadata()?.len() < self.read_pos {
             warn!(path = %self.path.display(), offset = self.read_pos,
                   "eve.json truncated; reading from 0");
             self.restart_at_zero()?;
         }
         loop {
-            self.take_lines(&mut lines, max_lines);
-            if lines.len() >= max_lines {
+            if self.take_lines(&mut out) {
+                limited = true;
                 break;
             }
             if self.fill()? > 0 {
                 continue;
             }
-            if !self.rotate_if_done(&mut lines)? {
+            if !self.rotate_if_done(&mut out)? {
                 break;
             }
         }
         Ok(Chunk {
-            lines,
+            lines: out.lines,
             checkpoint: self.checkpoint(),
+            oversized: out.oversized,
+            limited,
         })
     }
 
@@ -200,68 +301,80 @@ impl Tailer {
         self.read_pos = 0;
         self.buf.clear();
         self.scanned = 0;
-        self.long_line = None;
+        self.long_line = false;
         Ok(())
     }
 
     /// Reads once into `buf`; returns the byte count (0 at EOF).
     fn fill(&mut self) -> io::Result<usize> {
-        let start = self.buf.len();
-        self.buf.resize(start + READ_SIZE, 0);
-        let n = loop {
-            match self.file.read(&mut self.buf[start..]) {
-                Ok(n) => break n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    self.buf.truncate(start);
-                    return Err(e);
-                }
-            }
-        };
-        self.buf.truncate(start + n);
+        let n = read_into(&mut self.file, &mut self.buf)?;
         self.read_pos += n as u64;
         Ok(n)
     }
 
-    /// Moves complete lines from `buf` to `out`, up to `max` in `out`.
-    fn take_lines(&mut self, out: &mut Vec<Vec<u8>>, max: usize) {
+    /// Moves complete lines from `buf` to `out`. Returns whether `out`'s
+    /// limits stopped it.
+    fn take_lines(&mut self, out: &mut Out) -> bool {
         let mut start = 0;
         let mut scan = self.scanned;
-        while out.len() < max {
+        let mut limited = false;
+        loop {
             let Some(i) = self.buf[scan..].iter().position(|&b| b == b'\n') else {
                 scan = self.buf.len();
                 break;
             };
             let end = scan + i;
-            match self.long_line.take() {
-                Some(head) => out.push(head),
-                None => out.push(self.buf[start..end].to_vec()),
+            if self.long_line {
+                // The end of an over-long line: counted, not handed out.
+                self.long_line = false;
+                out.oversized += 1;
+            } else if out.fits(end - start) {
+                out.push(self.buf[start..end].to_vec());
+            } else {
+                limited = true;
+                scan = start;
+                break;
             }
             start = end + 1;
             scan = start;
         }
+        if out.lines.len() >= out.max_lines {
+            limited = true;
+        }
         if start > 0 {
-            // `buf` now starts right after the last line handed out.
+            // `buf` now starts right after the last line consumed.
             self.offset = self.read_pos - (self.buf.len() - start) as u64;
             self.buf.drain(..start);
         }
         self.scanned = scan - start;
-        if self.long_line.is_some() {
+        if self.long_line {
             // Still inside an over-long line: drop what arrived of it.
             self.buf.clear();
             self.scanned = 0;
         } else if self.buf.len() > MAX_LINE && self.scanned == self.buf.len() {
             warn!(path = %self.path.display(), offset = self.offset,
                   "line longer than {MAX_LINE} bytes; skipping it");
-            self.long_line = Some(self.buf[..LONG_LINE_HEAD].to_vec());
+            self.long_line = true;
             self.buf.clear();
             self.scanned = 0;
         }
+        limited
     }
 
     /// At EOF: if the path now names another file, finishes the old one and
-    /// switches to the next newer file. Returns whether it switched.
-    fn rotate_if_done(&mut self, out: &mut Vec<Vec<u8>>) -> io::Result<bool> {
+    /// switches to the next file. Returns whether it switched (or found more
+    /// data in the old file).
+    ///
+    /// Deployment assumption: a new `eve.json` appears when Suricata reopens
+    /// its logs after ClearNDR's rename, so once the path names another inode
+    /// the writer has moved on and the old file is complete. If something
+    /// else creates the file first (logrotate's `create`), the writer may
+    /// still append to the old file for a moment: the old descriptor is
+    /// kept and drained until it has been idle for the grace period
+    /// ([`Tailer::set_rotation_grace`], 10 s). Lines found there are handed
+    /// out with the new file's checkpoint, so a crash during the grace
+    /// period can lose them.
+    fn rotate_if_done(&mut self, out: &mut Out) -> io::Result<bool> {
         let ino = match std::fs::metadata(&self.path) {
             Ok(m) => m.ino(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -275,41 +388,132 @@ impl Tailer {
         if ino == self.inode {
             return Ok(false);
         }
-        // The new file exists, so the writer has reopened: anything it wrote
-        // to the old file is visible now. Drain it before leaving.
+        // Read what the writer put in the old file before the switch.
         if self.fill()? > 0 {
             return Ok(true);
         }
-        if let Some(head) = self.long_line.take() {
-            out.push(head);
-        } else if !self.buf.is_empty() {
-            // A last line that will never be completed.
-            out.push(std::mem::take(&mut self.buf));
-        }
-        let next = self.next_file();
-        let file = File::open(&next)?;
+        let (next, file) = self.next_file()?;
         let inode = file.metadata()?.ino();
         info!(file = %next.display(), inode, "eve.json rotated; following the new file");
-        self.file = file;
+        // A previous grace (two rotations within the grace period) ends now.
+        self.end_grace(out, true);
+        if self.long_line {
+            out.oversized += 1;
+        }
+        let old = std::mem::replace(&mut self.file, file);
+        self.grace = Some(Grace {
+            file: old,
+            buf: std::mem::take(&mut self.buf),
+            last_data: Instant::now(),
+            warned: false,
+        });
         self.inode = inode;
         self.restart_at_zero()?;
         Ok(true)
     }
 
-    /// The file written after the current one: the next newer rotated
-    /// generation (when several rotations were missed), else `eve.json`.
-    fn next_file(&self) -> PathBuf {
+    /// Drains the rotated-away descriptor, ending the grace once it has been
+    /// idle for the grace period. Returns whether `out`'s limits stopped it.
+    fn drain_grace(&mut self, out: &mut Out) -> bool {
+        let Some(g) = self.grace.as_mut() else {
+            return false;
+        };
+        let mut got = 0;
+        let cap = out.max_bytes.max(READ_SIZE);
+        while got < cap {
+            match read_into(&mut g.file, &mut g.buf) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) => {
+                    warn!("reading the rotated eve.json failed: {e}; leaving it");
+                    self.grace = None;
+                    return false;
+                }
+            }
+        }
+        if got > 0 {
+            g.last_data = Instant::now();
+            if !g.warned {
+                warn!("the writer still appends to the rotated eve.json; draining it");
+                g.warned = true;
+            }
+        }
+        let mut start = 0;
+        let mut limited = false;
+        while let Some(i) = g.buf[start..].iter().position(|&b| b == b'\n') {
+            let end = start + i;
+            if !out.fits(end - start) {
+                limited = true;
+                break;
+            }
+            out.push(g.buf[start..end].to_vec());
+            start = end + 1;
+        }
+        g.buf.drain(..start);
+        if g.buf.len() > MAX_LINE {
+            out.oversized += 1;
+            g.buf.clear();
+        }
+        let idle = g.last_data.elapsed() >= self.grace_period;
+        if got == 0 && idle && !limited {
+            self.end_grace(out, false);
+        }
+        limited
+    }
+
+    /// Closes the rotated-away descriptor, handing out its unfinished last
+    /// line (it will never be completed). Unless `force`, waits for room.
+    fn end_grace(&mut self, out: &mut Out, force: bool) {
+        let Some(g) = self.grace.as_mut() else {
+            return;
+        };
+        if !g.buf.is_empty() {
+            if !force && !out.fits(g.buf.len()) {
+                return;
+            }
+            out.push(std::mem::take(&mut g.buf));
+        }
+        self.grace = None;
+    }
+
+    /// The file written after the current one: the next one recorded at open
+    /// (wherever it moved since), else the next newer rotated generation
+    /// (when several rotations were missed), else `eve.json`.
+    fn next_file(&mut self) -> io::Result<(PathBuf, File)> {
+        while let Some(want) = self.chain.pop_front() {
+            if let Some(found) = find_inode(&self.path, want) {
+                return Ok(found);
+            }
+            warn!(
+                inode = want,
+                "a rotated eve.json waiting to be read is gone; skipping it"
+            );
+        }
         let current = (1..=ROTATED).find(|&k| ino_of(&rotated(&self.path, k)) == Some(self.inode));
         if let Some(k) = current {
             for newer in (1..k).rev() {
                 let p = rotated(&self.path, newer);
-                if p.exists() {
-                    return p;
+                if let Ok(f) = File::open(&p) {
+                    return Ok((p, f));
                 }
             }
         }
-        self.path.clone()
+        Ok((self.path.clone(), File::open(&self.path)?))
     }
+}
+
+/// Appends one `read` worth of bytes to `buf`; returns the count.
+fn read_into(file: &mut File, buf: &mut Vec<u8>) -> io::Result<usize> {
+    let start = buf.len();
+    buf.resize(start + READ_SIZE, 0);
+    let r = loop {
+        match file.read(&mut buf[start..]) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            r => break r,
+        }
+    };
+    buf.truncate(start + *r.as_ref().unwrap_or(&0));
+    r
 }
 
 fn rotated(path: &Path, k: u32) -> PathBuf {
@@ -320,6 +524,45 @@ fn rotated(path: &Path, k: u32) -> PathBuf {
 
 fn ino_of(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|m| m.ino())
+}
+
+/// Inodes of the files newer than `path.k`, oldest first, `eve.json` last.
+fn chain_after(path: &Path, k: u32) -> VecDeque<u64> {
+    (1..k)
+        .rev()
+        .map(|j| rotated(path, j))
+        .chain([path.to_path_buf()])
+        .filter_map(|p| ino_of(&p))
+        .collect()
+}
+
+/// The file among `eve.json` and its rotated generations with inode `want`.
+fn find_inode(path: &Path, want: u64) -> Option<(PathBuf, File)> {
+    std::iter::once(path.to_path_buf())
+        .chain((1..=ROTATED).map(|k| rotated(path, k)))
+        .find_map(|p| {
+            let f = File::open(&p).ok()?;
+            (f.metadata().ok()?.ino() == want).then_some((p, f))
+        })
+}
+
+/// A checkpoint offset always follows a `\n`. If the byte before it is
+/// something else, the inode was reused by another file: read it from 0.
+fn resume_offset(path: &Path, file: &File, offset: u64) -> io::Result<u64> {
+    if offset == 0 || file.metadata()?.len() < offset {
+        // Shorter files are handled as truncated by `with_file`.
+        return Ok(offset);
+    }
+    let mut b = [0u8];
+    file.read_exact_at(&mut b, offset - 1)?;
+    if b[0] == b'\n' {
+        Ok(offset)
+    } else {
+        warn!(path = %path.display(), offset,
+              "checkpoint is not at a line boundary (inode reused by another file?); \
+               reading it from 0");
+        Ok(0)
+    }
 }
 
 /// Offset just after the last `\n` of `file` (0 if it has none), so a line
@@ -354,6 +597,9 @@ pub struct CollectorConfig {
     pub backfill: bool,
     /// Most lines per batch (10 000).
     pub batch_lines: usize,
+    /// `NETMAP_BATCH_MAX_BYTES`: most line bytes per batch (32 MiB). A single
+    /// line larger than it forms a batch alone.
+    pub batch_max_bytes: usize,
     /// Longest time spent filling a batch (1 s).
     pub batch_time: Duration,
     /// Pause when there is nothing to read (250 ms).
@@ -374,6 +620,7 @@ impl CollectorConfig {
             start: None,
             backfill: false,
             batch_lines: 10_000,
+            batch_max_bytes: DEFAULT_BATCH_MAX_BYTES,
             batch_time: Duration::from_secs(1),
             idle_sleep: Duration::from_millis(250),
             missing_retry: Duration::from_secs(2),
@@ -402,6 +649,7 @@ struct Shared {
     path: PathBuf,
     live_sensor: String,
     batch_lines: usize,
+    batch_max_bytes: usize,
     batch_time: Duration,
     store: Arc<Mutex<Store>>,
     health: Arc<HealthCounters>,
@@ -413,7 +661,8 @@ struct State {
     plan: Plan,
     /// The checkpoint the store holds.
     committed: Option<Checkpoint>,
-    /// A batch whose commit failed, retried before reading further.
+    /// A batch whose commit failed (with its newest live timestamp),
+    /// retried before reading further.
     pending: Option<(Batch, Option<DateTime<Utc>>)>,
     agg: Aggregator,
     /// Last open error logged, to log each distinct one once.
@@ -431,6 +680,7 @@ pub async fn run_collector(
         path: cfg.eve_path.clone(),
         live_sensor: cfg.live_sensor.clone(),
         batch_lines: cfg.batch_lines.max(1),
+        batch_max_bytes: cfg.batch_max_bytes.max(1),
         batch_time: cfg.batch_time,
         store,
         health,
@@ -523,9 +773,7 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
                 st.tailer = Some(t);
             }
             Err(e) => {
-                sh.health
-                    .eve_present
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                sh.health.eve_present.store(false, Ordering::Relaxed);
                 let msg = e.to_string();
                 if st.open_err.as_deref() != Some(&msg) {
                     warn!(path = %sh.path.display(), "cannot open eve.json ({msg}); retrying");
@@ -545,12 +793,24 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
 
     let deadline = Instant::now() + sh.batch_time;
     let mut lines = Vec::new();
+    let mut bytes = 0;
+    let mut oversized = 0;
     let checkpoint = loop {
-        match t.read_available(sh.batch_lines - lines.len()) {
+        match t.read_available(sh.batch_lines - lines.len(), sh.batch_max_bytes - bytes) {
             Ok(c) => {
-                let empty = c.lines.is_empty();
+                let empty = c.lines.is_empty() && c.oversized == 0;
+                let limited = c.limited;
+                bytes += c.lines.iter().map(Vec::len).sum::<usize>();
+                oversized += c.oversized;
                 lines.extend(c.lines);
-                if empty || lines.len() >= sh.batch_lines || Instant::now() >= deadline {
+                // `limited`: calling again would let one more line through
+                // (the first line of a call always fits).
+                if empty
+                    || limited
+                    || lines.len() >= sh.batch_lines
+                    || bytes >= sh.batch_max_bytes
+                    || Instant::now() >= deadline
+                {
                     break c.checkpoint;
                 }
             }
@@ -567,32 +827,32 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
     };
     sh.health
         .eve_present
-        .store(t.path_present(), std::sync::atomic::Ordering::Relaxed);
-    if lines.is_empty() && st.committed.as_ref() == Some(&checkpoint) {
+        .store(t.path_present(), Ordering::Relaxed);
+    let read_something = !lines.is_empty() || oversized > 0;
+    if !read_something && st.committed.as_ref() == Some(&checkpoint) {
         return Tick::Idle;
     }
 
     let mut events = Vec::new();
     let mut newest_live: Option<DateTime<Utc>> = None;
-    let mut skipped = 0;
-    let mut example = None;
+    let mut skipped = oversized;
+    let mut example = (oversized > 0).then(|| LONG_LINE_EXAMPLE.to_owned());
     for line in &lines {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        match parse_line(line, &sh.live_sensor) {
-            Ok(Some(ev)) => {
-                if ev.dataset() == "live" {
-                    newest_live = newest_live.max(Some(ev.ts()));
+        match parse_line_ts(line, &sh.live_sensor) {
+            Ok((ev, live_ts)) => {
+                newest_live = newest_live.max(live_ts);
+                if let Some(ev) = ev {
+                    st.agg.add(&ev);
+                    events.push(ev);
                 }
-                st.agg.add(&ev);
-                events.push(ev);
             }
-            Ok(None) => {}
             Err(e) => {
                 skipped += 1;
                 // The error only: lines are large and carry user data.
-                example.get_or_insert_with(|| format!("{e} ({} bytes)", line.len()));
+                example.get_or_insert_with(|| format!("{e} ({} octets)", line.len()));
             }
         }
     }
@@ -610,10 +870,10 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
     if !commit(st, sh, batch, newest_live) {
         return Tick::Retry;
     }
-    if lines.is_empty() {
-        Tick::Idle
-    } else {
+    if read_something {
         Tick::Busy
+    } else {
+        Tick::Idle
     }
 }
 

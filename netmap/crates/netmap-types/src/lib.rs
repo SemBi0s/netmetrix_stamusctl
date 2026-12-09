@@ -254,6 +254,10 @@ pub struct Health {
     pub db_bytes: u64,
     pub parquet_bytes: u64,
     pub rss_bytes: u64,
+    /// One recent reason a line was skipped (an error message, truncated;
+    /// never the line itself).
+    #[serde(default)]
+    pub skip_example: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

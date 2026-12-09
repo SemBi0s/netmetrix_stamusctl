@@ -406,7 +406,27 @@ fn req<'a, T>(v: Option<T>, name: &'static str) -> Result<T, ParseError> {
 /// Parses one `eve.json` line. `Ok(None)` for event types we do not store.
 /// `live_sensor` is the sensor name whose events belong to dataset `live`.
 pub fn parse_line(line: &[u8], live_sensor: &str) -> Result<Option<Event>, ParseError> {
+    parse_line_ts(line, live_sensor).map(|(ev, _)| ev)
+}
+
+/// Like [`parse_line`], also returning the line's timestamp when it comes
+/// from the live sensor, whatever its type (`stats` included): the
+/// collector's ingest lag is measured on every line it reads.
+pub fn parse_line_ts(
+    line: &[u8],
+    live_sensor: &str,
+) -> Result<(Option<Event>, Option<DateTime<Utc>>), ParseError> {
     let e: Envelope = serde_json::from_slice(line)?;
+    let live = e.host.as_deref().is_none_or(|h| h == live_sensor);
+    let ts = if live {
+        e.timestamp.as_deref().and_then(|t| parse_ts(t).ok())
+    } else {
+        None
+    };
+    Ok((from_envelope(e, live_sensor)?, ts))
+}
+
+fn from_envelope(e: Envelope<'_>, live_sensor: &str) -> Result<Option<Event>, ParseError> {
     let kind = req(e.event_type.as_deref(), "event_type")?;
     if !matches!(
         kind,
