@@ -12,7 +12,7 @@ pub enum Tone {
 }
 
 impl Tone {
-    pub(crate) fn class(self) -> &'static str {
+    pub fn class(self) -> &'static str {
         match self {
             Self::Neutral => "neutral",
             Self::Accent => "accent",
@@ -33,7 +33,7 @@ pub enum BadgeVariant {
 }
 
 impl BadgeVariant {
-    fn class(self) -> &'static str {
+    pub fn class(self) -> &'static str {
         match self {
             Self::Soft => "soft",
             Self::Solid => "solid",

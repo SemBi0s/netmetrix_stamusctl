@@ -463,7 +463,8 @@ pub fn host_click() -> impl Fn(leptos::ev::MouseEvent) + 'static {
             .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
             .and_then(|e| e.closest("a[data-ip]").ok().flatten())
             .and_then(|a| a.get_attribute("data-ip"));
-        if let Some(ip) = ip {
+        // Re-checked at click time: only a real address navigates.
+        if let Some(ip) = ip.and_then(|ip| vm::parse_host_param(&ip)) {
             ev.prevent_default();
             navigate(
                 &vm::host_path(&ip, &app.state.get_untracked()),
@@ -471,6 +472,12 @@ pub fn host_click() -> impl Fn(leptos::ev::MouseEvent) + 'static {
             );
         }
     }
+}
+
+/// The part of the view state that host links carry.
+pub fn link_state() -> Memo<ViewState> {
+    let app = use_app();
+    Memo::new(move |_| vm::fetch_state(&app.state.get()))
 }
 
 /// A scrolling table, or the empty line.
@@ -482,7 +489,10 @@ pub fn table(
     if rows.is_empty() {
         return none_line(empty);
     }
-    let html = vm::html_table("tbl", cols, &rows, &use_app().state.get_untracked());
+    // Rebuilt when the carried state (dataset, range, filters) changes, so the
+    // hrefs of middle-click and new-tab never go stale.
+    let fs = link_state();
+    let html = move || vm::html_table("tbl", cols, &rows, &fs.get());
     view! { <div class="tbl-wrap" inner_html=html on:click=host_click()></div> }.into_any()
 }
 

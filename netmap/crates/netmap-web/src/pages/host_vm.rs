@@ -5,7 +5,7 @@ use crate::i18n::{fmt_bytes, fmt_count, fmt_time_local};
 use crate::state::ViewState;
 use chrono::{DateTime, Utc};
 use netmap_types::{Dir, FlowPage, FlowRow, TimelinePoint};
-use nmx_ds::{Tone, Trend};
+use nmx_ds::{BadgeVariant, Tone, Trend};
 use serde::de::DeserializeOwned;
 
 pub use super::graphe_vm::{cache_key, encode_segment, fetch_state, host_path};
@@ -353,7 +353,8 @@ pub enum Cell {
     Num(String),
     /// Link to a host: `(ip, shown text, optional second line)`.
     Host(String, String, Option<String>),
-    Badge(Tone, String),
+    /// `(tone, text, with a status dot)`.
+    Badge(Tone, String, bool),
     /// Direction glyph with its spoken word.
     Dir(&'static str, &'static str),
     /// `PROTO ← peer`.
@@ -392,13 +393,14 @@ pub fn html_table(
     }
     h.push_str("</tr></thead><tbody>");
     let host = |h: &mut String, ip: &str, text: &str| {
-        if parse_host_param(ip).is_some() {
+        // The canonical IP, never the raw text, goes into the attributes.
+        if let Some(ip) = parse_host_param(ip) {
             let _ = write!(
                 h,
                 "<a class=\"host-link mono\" href=\"{}{}\" data-ip=\"{}\">{}</a>",
                 crate::shell::BASE_PATH,
-                esc(&host_path(ip, st)),
-                esc(ip),
+                esc(&host_path(&ip, st)),
+                esc(&ip),
                 esc(text)
             );
         } else {
@@ -435,18 +437,17 @@ pub fn html_table(
                     }
                     h.push_str("</td>");
                 }
-                Cell::Badge(tone, t) => {
-                    let tone = match tone {
-                        Tone::Accent => "accent",
-                        Tone::Ok => "ok",
-                        Tone::Warn => "warn",
-                        Tone::Crit => "crit",
-                        Tone::Info => "info",
-                        Tone::Neutral => "neutral",
+                Cell::Badge(tone, t, dot) => {
+                    let dot = if *dot {
+                        "<span class=\"nmx-badge__dot\"></span>"
+                    } else {
+                        ""
                     };
                     let _ = write!(
                         h,
-                        "<td><span class=\"nmx-badge nmx-badge--{tone} nmx-badge--soft\">{}</span></td>",
+                        "<td><span class=\"nmx-badge nmx-badge--{} nmx-badge--{}\">{dot}{}</span></td>",
+                        tone.class(),
+                        BadgeVariant::Soft.class(),
                         esc(t)
                     );
                 }
@@ -1444,7 +1445,7 @@ mod tests {
             Cell::Host("fe80::1".into(), "[fe80::1]:53".into(), Some("gw".into())),
             Cell::Host("pas une ip".into(), "pas une ip".into(), None),
             Cell::Strong("10.0.0.1:1".into()),
-            Cell::Badge(Tone::Crit, "Sévérité 1".into()),
+            Cell::Badge(Tone::Crit, "Sévérité 1".into(), true),
             Cell::Dir("→", "sortant"),
             Cell::Exchange("SMB".into(), ("←", "entrant"), "10.0.0.9".into()),
             Cell::Num("1,00 Ko".into()),
@@ -1456,7 +1457,7 @@ mod tests {
         assert!(h.contains(r#"<a class="host-link mono" href="/netmap/hotes/fe80%3A%3A1" data-ip="fe80::1">[fe80::1]:53</a><span class="tbl__sub">gw</span>"#), "{h}");
         assert!(h.contains(r#"<span class="mono">pas une ip</span>"#));
         assert!(h.contains(r#"<td class="mono flow-self">10.0.0.1:1</td>"#));
-        assert!(h.contains(r#"nmx-badge nmx-badge--crit nmx-badge--soft">Sévérité 1</span>"#));
+        assert!(h.contains(r#"nmx-badge nmx-badge--crit nmx-badge--soft"><span class="nmx-badge__dot"></span>Sévérité 1</span>"#));
         assert!(
             h.contains(r#"<span aria-hidden="true">→</span><span class="sr-only">sortant</span>"#)
         );
@@ -1478,6 +1479,86 @@ mod tests {
             h.contains(r#"href="/netmap/hotes/10.0.0.1?d=rejeu""#),
             "{h}"
         );
+    }
+
+    #[test]
+    fn host_links_use_the_canonical_ip() {
+        let st = ViewState::default();
+        let h = html_table(
+            "t",
+            &[("x", false)],
+            &[vec![Cell::Host(
+                "FE80:0:0:0:0:0:0:1".into(),
+                "FE80:0:0:0:0:0:0:1".into(),
+                None,
+            )]],
+            &st,
+        );
+        assert!(
+            h.contains(r#"href="/netmap/hotes/fe80%3A%3A1" data-ip="fe80::1""#),
+            "{h}"
+        );
+        let h = html_table(
+            "t",
+            &[("x", false)],
+            &[vec![Cell::Host("::ffff:10.0.0.1".into(), "x".into(), None)]],
+            &st,
+        );
+        assert!(h.contains(r#"data-ip="10.0.0.1""#), "{h}");
+    }
+
+    #[test]
+    fn hostile_text_never_breaks_out_of_tags_or_attributes() {
+        let payloads = [
+            r#" onmouseover=x "#,
+            r#"'><img src=x onerror=alert(1)>"#,
+            r#"</td><script>x</script>"#,
+            r#"" onmouseover="x"#,
+        ];
+        let st = ViewState::default();
+        for p in payloads {
+            let p = p.to_string();
+            let cells = vec![
+                Cell::Host("10.0.0.1".into(), p.clone(), Some(p.clone())),
+                Cell::Host(p.clone(), p.clone(), Some(p.clone())),
+                Cell::Text(p.clone()),
+                Cell::Mono(p.clone()),
+                Cell::Strong(p.clone()),
+                Cell::Num(p.clone()),
+                Cell::Badge(Tone::Warn, p.clone(), true),
+                Cell::Exchange(p.clone(), ("→", "x"), p.clone()),
+                Cell::Exchange("TCP".into(), ("→", "x"), "10.0.0.2".into()),
+            ];
+            let h = html_table("tbl", &[(p.as_str(), false)], &[cells], &st);
+            for bad in ["<img", "<script", "</td><script"] {
+                assert!(!h.contains(bad), "{bad} in {h}");
+            }
+            // Every `<` starts a known tag, and no tag holds a raw quote
+            // other than the delimiters of our own attributes.
+            let mut rest = h.as_str();
+            while let Some(i) = rest.find('<') {
+                rest = &rest[i + 1..];
+                let end = rest.find('>').expect("closed tag");
+                let tag = &rest[..end];
+                let name: String = tag
+                    .trim_start_matches('/')
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .collect();
+                assert!(
+                    ["table", "thead", "tbody", "tr", "th", "td", "a", "span"]
+                        .contains(&name.as_str()),
+                    "unexpected tag {tag} in {h}"
+                );
+                assert_eq!(
+                    tag.matches('"').count() % 2,
+                    0,
+                    "odd quotes in <{tag}> of {h}"
+                );
+                assert!(!tag.contains('\''), "{tag}");
+                rest = &rest[end + 1..];
+            }
+        }
     }
 
     #[test]

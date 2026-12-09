@@ -24,7 +24,7 @@ pub fn names_card(names: Signal<Raw>, retry: Callback<Res>) -> impl IntoView {
                 .map(|n| {
                     vec![
                         Cell::Mono(n.name),
-                        Cell::Badge(vm::source_tone(&n.source), n.source.to_uppercase()),
+                        Cell::Badge(vm::source_tone(&n.source), n.source.to_uppercase(), false),
                         Cell::Num(fmt_count(n.count)),
                     ]
                 })
@@ -45,7 +45,7 @@ pub fn alerts_card(alerts: Signal<Raw>, retry: Callback<Res>) -> impl IntoView {
                     let (tone, text) = vm::severity(a.severity);
                     vec![
                         Cell::Text(a.signature),
-                        Cell::Badge(tone, text),
+                        Cell::Badge(tone, text, true),
                         Cell::Num(fmt_count(a.count)),
                         Cell::Mono(fmt_time_local(a.last)),
                     ]

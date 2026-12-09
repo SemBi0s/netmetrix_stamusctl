@@ -1,7 +1,7 @@
 //! "Tous les flux de ou vers cet hôte": filters kept in the URL (`fd fp fo fr`),
 //! keyset pagination ("Charger plus"), CSV export of the same filters.
 
-use super::{More, Res, host_click, loaded, raw_line};
+use super::{More, Res, host_click, link_state, loaded, raw_line};
 use crate::api;
 use crate::i18n::fmt_count;
 use crate::pages::host_vm::{self as vm, FlowsList, Load};
@@ -135,8 +135,9 @@ pub fn FlowsCard(
         ("Octets →/←", true),
         ("État", false),
     ];
+    let fs = link_state();
     let html = Signal::derive(move || {
-        let st = app.state.get_untracked();
+        let st = fs.get();
         flows.with(|l| match l {
             Load::Ready(l) => {
                 let rows: Vec<_> = l.rows.iter().map(|r| vm::flow_cells(r, &ip)).collect();
