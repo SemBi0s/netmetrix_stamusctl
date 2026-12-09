@@ -158,6 +158,22 @@ impl Networks {
         })
     }
 
+    /// Every range [`Networks::is_internal`] accepts (homenet, loopback,
+    /// link-local), as inclusive integer bounds for SQL range predicates.
+    pub fn internal_ranges(&self) -> Vec<(u128, u128)> {
+        self.home
+            .iter()
+            .chain(&self.always)
+            .map(|c| (c.start, c.end))
+            .collect()
+    }
+
+    /// Named networks, most specific first (the order [`Networks::group_for`]
+    /// tries them in).
+    pub fn named(&self) -> &[(Cidr, String)] {
+        &self.names
+    }
+
     pub fn is_internal(&self, v: u128) -> bool {
         self.home.iter().chain(&self.always).any(|c| c.contains(v))
     }

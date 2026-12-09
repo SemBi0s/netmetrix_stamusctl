@@ -1,0 +1,658 @@
+//! Shared fixture store for the query tests (Tasks 7, 8 and 21).
+//!
+//! [`fixture_store`] builds a small but data-rich store through the real
+//! ingestion path (`Aggregator` → `Store::write_batch`), then archives the
+//! previous live day and seals the replay, so queries read **both** the hot
+//! tables and Parquet parts.
+//!
+//! **Clock.** Everything is relative to [`NOW`] = `2026-12-09T12:00:00Z`.
+//! Use `Params { now: NOW, .. }` (see [`params`]) so tests never depend on
+//! the wall clock.
+//!
+//! **Networks** ([`fixture_networks`]): homenet
+//! `10.0.0.0/8,192.168.0.0/16,172.16.0.0/12,fd00::/8`; names
+//! `10.0.1.0/24=Serveurs,10.0.2.0/24=Postes`. So the groups are `Serveurs`,
+//! `Postes`, `192.168.1.0/24`, `fd00::/64`, `fe80::/64` and `internet`.
+//!
+//! **Live dataset `live`**, today 2026-12-09 08:00–11:59 UTC (hot):
+//! | src → dst | proto / port / app | bytes (ts + tc) | notes |
+//! |---|---|---|---|
+//! | `10.0.1.42` → `10.0.1.10` | TCP 49152→445 smb | 10 × (4 000 000 + 100 000) | path #1; one flow alerted |
+//! | `10.0.2.1..=40` → `10.0.1.10` | TCP 50000+i→445 smb | 200 000 + 800 000 each | |
+//! | `10.0.2.1..=20` → `198.51.100.7` | TCP →443 tls | 30 000 + 170 000 each | TLS SNI `www.example.com` |
+//! | `10.0.1.42` → `198.51.100.7` | TCP →443 tls | 200 000 + 800 000 | |
+//! | `10.0.2.1..=40` → `10.0.1.53` | UDP →53 dns | 80 + 120 each | |
+//! | `10.0.1.53` → `9.9.9.9` | UDP 53→53 dns | 100 + 300 | well-known src port kept |
+//! | `10.0.2.1..=5` → `10.0.1.5` | TCP →88 krb5, TCP →389 ldap | 2 000 + 3 000 each | domain controller |
+//! | `10.0.2.5` → `10.0.1.1` | ICMP (no ports) | 3 × (98 + 98) | |
+//! | `fe80::1` → `fe80::2` | IPv6-ICMP (no ports) | 2 × (64 + 64) | link-local = internal |
+//! | `10.0.1.1` → `192.0.2.123` | UDP 123→123 ntp | 90 + 90 | |
+//! | `10.0.2.7` → `203.0.113.50` | TCP →8443 (no app) | 20 000 + 30 000 | label `TCP/8443` |
+//! | `10.0.2.9` → `203.0.113.80` | TCP →80 http | 5 000 + 15 000 | HTTP host `intranet.example.org` |
+//! | `10.0.2.8` → `192.168.1.20` | TCP →9100 (no app) | 300 000 + 1 000 | printer, unnamed subnet |
+//! | `fd00::10` → `2001:db8::5` | TCP →443 tls | 40 000 + 60 000 | IPv6 |
+//! | `10.0.2.99` → 5 000 × `45.33.x.y` | TCP →22 (no app) | 60 + 0 each | scanner |
+//!
+//! Yesterday 2026-12-08 20:00 UTC (archived to Parquet by `roll_over`):
+//! `10.0.2.1..=10` → `10.0.1.10` TCP →445 smb, 200 000 + 800 000 each.
+//!
+//! Other events: an alert `10.0.1.42` → `10.0.1.10` (sid 2_100_001,
+//! severity 2) at 10:00; DNS answers `fileserver.corp.lan` → `10.0.1.10` (3×)
+//! and `www.example.com` → `198.51.100.7`; ARP `10.0.1.10` =
+//! `00:50:56:aa:bb:cc`, `10.0.1.42` = `3c:22:fb:12:34:56`.
+//!
+//! Resulting ranking over `-24h` (bytes in + out): #1 `10.0.1.10`
+//! (91 000 000), #2 `10.0.1.42` (42 000 000), #3 `198.51.100.7`.
+//!
+//! **Replay dataset `capture.pcap`** (sealed to Parquet), 2025-06-01 10:00:
+//! `10.66.66.66` → `10.0.1.10` TCP →445 smb (1e12 + 0) and `10.66.66.66` →
+//! `198.51.100.7` TCP →443 tls (1 000 + 2 000) with SNI `replay.example.net`;
+//! plus, at 2026-12-09 09:00 (inside the live window), `10.66.66.66` →
+//! `10.0.1.42` TCP →445 smb (5e11 + 0). `10.66.66.66` exists only in the
+//! replay.
+
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use chrono::{DateTime, Duration, Utc};
+use duckdb::appender_params_from_iter;
+use duckdb::types::{TimeUnit, Value};
+use netmap_server::eve::*;
+use netmap_server::net::{Networks, parse_ip};
+use netmap_server::query::Params;
+use netmap_server::rollup::Aggregator;
+use netmap_server::store::{Batch, Checkpoint, Store, StoreConfig};
+use tempfile::TempDir;
+
+pub const HOMENET: &str = "10.0.0.0/8,192.168.0.0/16,172.16.0.0/12,fd00::/8";
+pub const NAMES: &str = "10.0.1.0/24=Serveurs,10.0.2.0/24=Postes";
+pub const REPLAY: &str = "capture.pcap";
+pub const SCANNER: &str = "10.0.2.99";
+pub const SCANNED: usize = 5_000;
+
+pub fn t(s: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(s).unwrap().into()
+}
+
+/// The fixture's "now".
+pub fn now() -> DateTime<Utc> {
+    t("2026-12-09T12:00:00Z")
+}
+
+/// When the replay capture happened.
+pub fn replay_time() -> DateTime<Utc> {
+    t("2025-06-01T10:00:00Z")
+}
+
+pub fn ip(s: &str) -> u128 {
+    parse_ip(s).unwrap()
+}
+
+pub fn fixture_networks() -> Networks {
+    Networks::parse(HOMENET, NAMES).unwrap()
+}
+
+pub struct Fixture {
+    /// Keeps the data dir alive.
+    pub dir: TempDir,
+    pub store: Store,
+    pub nets: Networks,
+}
+
+impl Fixture {
+    pub fn conn(&self) -> duckdb::Connection {
+        self.store.reader().unwrap()
+    }
+}
+
+/// Live params over `[now - 24h, now)`.
+pub fn params() -> Params {
+    params_in("live", now() - Duration::hours(24), now())
+}
+
+pub fn params_in(dataset: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> Params {
+    Params {
+        dataset: dataset.into(),
+        from,
+        to,
+        proto: None,
+        port: None,
+        now: now(),
+        minute_days: 7,
+    }
+}
+
+/// Replay params over the capture's hour.
+pub fn replay_params() -> Params {
+    params_in(
+        REPLAY,
+        replay_time() - Duration::hours(1),
+        replay_time() + Duration::hours(1),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn flow(
+    ds: &str,
+    end: DateTime<Utc>,
+    src: &str,
+    sport: Option<u16>,
+    dst: &str,
+    dport: Option<u16>,
+    proto: &str,
+    app: Option<&str>,
+    b_ts: u64,
+    b_tc: u64,
+) -> Event {
+    Event::Flow(FlowEv {
+        dataset: ds.into(),
+        ts: end,
+        ts_start: end - Duration::seconds(2),
+        ts_end: end,
+        src_ip: ip(src),
+        dst_ip: ip(dst),
+        flow_id: Some(1),
+        src_port: sport,
+        dst_port: dport,
+        proto: proto.into(),
+        app_proto: app.map(str::to_owned),
+        pkts_ts: 1 + b_ts / 1000,
+        pkts_tc: b_tc / 1000,
+        bytes_ts: b_ts,
+        bytes_tc: b_tc,
+        state: Some("closed".into()),
+        reason: Some("timeout".into()),
+        alerted: false,
+        community_id: None,
+        src_mac: None,
+        dst_mac: None,
+    })
+}
+
+fn dns_answer(ts: DateTime<Utc>, name: &str, addr: &str) -> Event {
+    Event::Dns(DnsEv {
+        dataset: "live".into(),
+        ts,
+        src_ip: ip("10.0.1.53"),
+        dst_ip: ip("10.0.2.1"),
+        flow_id: Some(2),
+        dns_type: Some("answer".into()),
+        rrname: name.into(),
+        rrtype: Some("A".into()),
+        rcode: Some("NOERROR".into()),
+        answers: vec![addr.into()],
+    })
+}
+
+fn tls(ds: &str, ts: DateTime<Utc>, src: &str, dst: &str, sni: &str) -> Event {
+    Event::Tls(TlsEv {
+        dataset: ds.into(),
+        ts,
+        src_ip: ip(src),
+        dst_ip: ip(dst),
+        flow_id: Some(3),
+        src_port: Some(51000),
+        dst_port: Some(443),
+        sni: Some(sni.into()),
+        subject: None,
+        issuer: None,
+        version: Some("TLS 1.3".into()),
+        ja3: None,
+        ja3s: None,
+        ja4: None,
+        fingerprint: None,
+    })
+}
+
+fn http(ts: DateTime<Utc>, src: &str, dst: &str, host: &str) -> Event {
+    Event::Http(HttpEv {
+        dataset: "live".into(),
+        ts,
+        src_ip: ip(src),
+        dst_ip: ip(dst),
+        flow_id: Some(4),
+        src_port: Some(52000),
+        dst_port: Some(80),
+        hostname: Some(host.into()),
+        url: Some("/".into()),
+        method: Some("GET".into()),
+        status: Some(200),
+        content_type: None,
+        user_agent: Some("curl/8".into()),
+        length: Some(15_000),
+    })
+}
+
+fn arp(ts: DateTime<Utc>, addr: &str, mac: &str) -> Event {
+    Event::Arp(ArpEv {
+        dataset: "live".into(),
+        ts,
+        ip: ip(addr),
+        mac: mac.into(),
+    })
+}
+
+fn alert(ts: DateTime<Utc>, src: &str, dst: &str) -> Event {
+    Event::Alert(AlertEv {
+        dataset: "live".into(),
+        ts,
+        src_ip: ip(src),
+        dst_ip: ip(dst),
+        flow_id: Some(5),
+        src_port: Some(49152),
+        dst_port: Some(445),
+        proto: Some("TCP".into()),
+        app_proto: Some("smb".into()),
+        community_id: None,
+        signature: "ET POLICY SMB executable transfer".into(),
+        signature_id: 2_100_001,
+        gid: 1,
+        rev: 1,
+        severity: 2,
+        category: Some("Potential Corporate Privacy Violation".into()),
+        action: Some("allowed".into()),
+    })
+}
+
+fn write(store: &mut Store, nets: &Networks, events: Vec<Event>, offset: u64) {
+    let mut a = Aggregator::new(Arc::new(nets.clone()));
+    for e in &events {
+        a.add(e);
+    }
+    let mut rollups = a.drain();
+    // The scanner's 5 000 brand-new targets would be upserted one statement
+    // each (minutes in a debug build of DuckDB): append those `hosts` rows
+    // in bulk instead, with the exact values the upsert would write.
+    let (bulk, upsert): (Vec<_>, Vec<_>) = std::mem::take(&mut rollups.hosts)
+        .into_iter()
+        .partition(|h| h.ip >> 16 == ip("45.33.0.0") >> 16);
+    rollups.hosts = upsert;
+    store
+        .write_batch(&Batch {
+            rollups,
+            events,
+            checkpoint: Checkpoint {
+                path: "/eve.json".into(),
+                inode: 1,
+                offset,
+            },
+        })
+        .unwrap();
+    let conn = store.reader().unwrap();
+    let mut app = conn.appender("hosts").unwrap();
+    let ts = |t: DateTime<Utc>| Value::Timestamp(TimeUnit::Microsecond, t.timestamp_micros());
+    for h in bulk {
+        app.append_row(appender_params_from_iter([
+            Value::Text(h.dataset),
+            Value::UHugeInt(h.ip),
+            ts(h.first_seen),
+            ts(h.last_seen),
+            Value::Null,
+            Value::Null,
+            Value::Boolean(h.internal),
+        ]))
+        .unwrap();
+    }
+    app.flush().unwrap();
+}
+
+/// Live events of today (hot), see the module docs.
+fn live_today() -> Vec<Event> {
+    let day = |hm: &str| t(&format!("2026-12-09T{hm}:00Z"));
+    let at = |h: u32, m: u32| day(&format!("{h:02}:{m:02}"));
+    let mut ev = Vec::new();
+    let tcp = "TCP";
+    let udp = "UDP";
+    for i in 0..10u32 {
+        ev.push(flow(
+            "live",
+            at(8 + i % 4, 5 * i),
+            "10.0.1.42",
+            Some(49152),
+            "10.0.1.10",
+            Some(445),
+            tcp,
+            Some("smb"),
+            4_000_000,
+            100_000,
+        ));
+    }
+    if let Event::Flow(f) = &mut ev[5] {
+        f.alerted = true;
+    }
+    for i in 1..=40u32 {
+        let c = format!("10.0.2.{i}");
+        let m = at(8 + i % 4, i);
+        ev.push(flow(
+            "live",
+            m,
+            &c,
+            Some(50000 + i as u16),
+            "10.0.1.10",
+            Some(445),
+            tcp,
+            Some("smb"),
+            200_000,
+            800_000,
+        ));
+        ev.push(flow(
+            "live",
+            m,
+            &c,
+            Some(40000 + i as u16),
+            "10.0.1.53",
+            Some(53),
+            udp,
+            Some("dns"),
+            80,
+            120,
+        ));
+        if i <= 20 {
+            ev.push(flow(
+                "live",
+                m,
+                &c,
+                Some(51000 + i as u16),
+                "198.51.100.7",
+                Some(443),
+                tcp,
+                Some("tls"),
+                30_000,
+                170_000,
+            ));
+            ev.push(tls("live", m, &c, "198.51.100.7", "www.example.com"));
+        }
+        if i <= 5 {
+            for (port, app) in [(88, "krb5"), (389, "ldap")] {
+                ev.push(flow(
+                    "live",
+                    m,
+                    &c,
+                    Some(52000 + i as u16),
+                    "10.0.1.5",
+                    Some(port),
+                    tcp,
+                    Some(app),
+                    2_000,
+                    3_000,
+                ));
+            }
+        }
+    }
+    ev.push(flow(
+        "live",
+        at(9, 30),
+        "10.0.1.42",
+        Some(55555),
+        "198.51.100.7",
+        Some(443),
+        tcp,
+        Some("tls"),
+        200_000,
+        800_000,
+    ));
+    ev.push(flow(
+        "live",
+        at(9, 31),
+        "10.0.1.53",
+        Some(53),
+        "9.9.9.9",
+        Some(53),
+        udp,
+        Some("dns"),
+        100,
+        300,
+    ));
+    for m in 0..3 {
+        ev.push(flow(
+            "live",
+            at(10, m),
+            "10.0.2.5",
+            None,
+            "10.0.1.1",
+            None,
+            "ICMP",
+            None,
+            98,
+            98,
+        ));
+    }
+    for m in 0..2 {
+        ev.push(flow(
+            "live",
+            at(10, 10 + m),
+            "fe80::1",
+            None,
+            "fe80::2",
+            None,
+            "IPv6-ICMP",
+            None,
+            64,
+            64,
+        ));
+    }
+    ev.push(flow(
+        "live",
+        at(10, 20),
+        "10.0.1.1",
+        Some(123),
+        "192.0.2.123",
+        Some(123),
+        udp,
+        Some("ntp"),
+        90,
+        90,
+    ));
+    ev.push(flow(
+        "live",
+        at(10, 30),
+        "10.0.2.7",
+        Some(60001),
+        "203.0.113.50",
+        Some(8443),
+        tcp,
+        None,
+        20_000,
+        30_000,
+    ));
+    ev.push(flow(
+        "live",
+        at(10, 40),
+        "10.0.2.9",
+        Some(52000),
+        "203.0.113.80",
+        Some(80),
+        tcp,
+        Some("http"),
+        5_000,
+        15_000,
+    ));
+    ev.push(http(
+        at(10, 40),
+        "10.0.2.9",
+        "203.0.113.80",
+        "intranet.example.org",
+    ));
+    ev.push(flow(
+        "live",
+        at(10, 50),
+        "10.0.2.8",
+        Some(61000),
+        "192.168.1.20",
+        Some(9100),
+        tcp,
+        None,
+        300_000,
+        1_000,
+    ));
+    ev.push(flow(
+        "live",
+        at(11, 0),
+        "fd00::10",
+        Some(51515),
+        "2001:db8::5",
+        Some(443),
+        tcp,
+        Some("tls"),
+        40_000,
+        60_000,
+    ));
+    for i in 0..SCANNED {
+        let dst = format!("45.33.{}.{}", i / 256, i % 256);
+        ev.push(flow(
+            "live",
+            at(11, (i % 60) as u32),
+            SCANNER,
+            Some(44444),
+            &dst,
+            Some(22),
+            tcp,
+            None,
+            60,
+            0,
+        ));
+    }
+    for k in 0..3 {
+        ev.push(dns_answer(at(9, k), "fileserver.corp.lan", "10.0.1.10"));
+    }
+    ev.push(dns_answer(at(9, 5), "www.example.com", "198.51.100.7"));
+    ev.push(arp(at(8, 0), "10.0.1.10", "00:50:56:aa:bb:cc"));
+    ev.push(arp(at(8, 0), "10.0.1.42", "3c:22:fb:12:34:56"));
+    ev.push(alert(at(10, 0), "10.0.1.42", "10.0.1.10"));
+    ev
+}
+
+fn live_yesterday() -> Vec<Event> {
+    let end = t("2026-12-08T20:00:00Z");
+    (1..=10u32)
+        .map(|i| {
+            flow(
+                "live",
+                end + Duration::minutes(i as i64),
+                &format!("10.0.2.{i}"),
+                Some(50000),
+                "10.0.1.10",
+                Some(445),
+                "TCP",
+                Some("smb"),
+                200_000,
+                800_000,
+            )
+        })
+        .collect()
+}
+
+fn replay() -> Vec<Event> {
+    let at = replay_time();
+    vec![
+        flow(
+            REPLAY,
+            at,
+            "10.66.66.66",
+            Some(50001),
+            "10.0.1.10",
+            Some(445),
+            "TCP",
+            Some("smb"),
+            1_000_000_000_000,
+            0,
+        ),
+        flow(
+            REPLAY,
+            at,
+            "10.66.66.66",
+            Some(50002),
+            "198.51.100.7",
+            Some(443),
+            "TCP",
+            Some("tls"),
+            1_000,
+            2_000,
+        ),
+        tls(
+            REPLAY,
+            at,
+            "10.66.66.66",
+            "198.51.100.7",
+            "replay.example.net",
+        ),
+        // A capture of today's traffic: inside the live window, other dataset.
+        flow(
+            REPLAY,
+            t("2026-12-09T09:00:00Z"),
+            "10.66.66.66",
+            Some(50003),
+            "10.0.1.42",
+            Some(445),
+            "TCP",
+            Some("smb"),
+            500_000_000_000,
+            0,
+        ),
+    ]
+}
+
+/// Builds the fixture described in the module docs into `dir`.
+fn build(dir: &Path) {
+    let mut store = Store::open(&config(dir)).unwrap();
+    let nets = fixture_networks();
+    write(&mut store, &nets, live_yesterday(), 1);
+    write(&mut store, &nets, replay(), 2);
+    // Archive 2026-12-08 (live) and seal the replay: both now read from Parquet.
+    store.roll_over(now()).unwrap();
+    store
+        .seal_idle_replays(Utc::now() + Duration::minutes(11))
+        .unwrap();
+    write(&mut store, &nets, live_today(), 3);
+}
+
+fn config(dir: &Path) -> StoreConfig {
+    StoreConfig {
+        data_dir: dir.to_path_buf(),
+        memory_limit: "256MB".into(),
+        threads: 2,
+    }
+}
+
+/// The fixture is built once per test binary (in `CARGO_TARGET_TMPDIR`,
+/// replaced at each run) and copied for every test.
+fn template() -> &'static Path {
+    static TEMPLATE: OnceLock<PathBuf> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        let exe = std::env::current_exe().unwrap();
+        let name = exe.file_stem().unwrap().to_string_lossy().into_owned();
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fixture-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        build(&dir);
+        dir
+    })
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let target = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &target);
+        } else {
+            std::fs::copy(e.path(), &target).unwrap();
+        }
+    }
+}
+
+/// A fresh copy of the fixture described in the module docs (tests may
+/// write to it freely).
+pub fn fixture_store() -> Fixture {
+    let dir = TempDir::new().unwrap();
+    copy_dir(template(), dir.path());
+    let store = Store::open(&config(dir.path())).unwrap();
+    Fixture {
+        dir,
+        store,
+        nets: fixture_networks(),
+    }
+}
