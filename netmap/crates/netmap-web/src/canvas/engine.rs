@@ -325,15 +325,10 @@ impl Stage {
     }
 }
 
-/// What a view plugs into the engine. Called with no engine borrow held
-/// (except [`Host::paint`]), so hosts may run user callbacks.
-pub trait Host {
-    fn surface(&self) -> &Surface;
-    /// World bounds to frame.
-    fn bounds(&self) -> Option<Bounds>;
-    /// One frame, after the canvas is cleared and scaled for the DPR. All
-    /// coordinates are CSS pixels.
-    fn paint(&self, st: &Stage, g: &CanvasRenderingContext2d);
+/// The view's reactions to gestures. Pure (no web types), so the routing
+/// below is tested natively with a mock. Called with no engine borrow held,
+/// so a view may run user callbacks.
+pub trait Handler {
     /// A pointer went down at `p` (`single`: the only one). Returns the
     /// item to grab, if any; `None` pans.
     fn press(&self, _view: View, _p: Pt, _single: bool) -> Option<(usize, Pt)> {
@@ -347,16 +342,79 @@ pub trait Host {
     fn drag(&self, _idx: usize, _at: Pt) {}
     /// Click at `p`; `item` when the press grabbed one.
     fn click(&self, view: View, p: Pt, item: Option<usize>);
-    /// An item drag ended.
-    fn dropped(&self) {}
+    /// A layout is still moving items (a drop is then saved by the layout
+    /// when it settles, not by the drop).
+    fn busy(&self) -> bool {
+        false
+    }
+    /// Saves item positions after a drop.
+    fn persist(&self) {}
     fn double_click(&self, _view: View, _p: Pt) {}
     fn escape(&self);
     /// `auto_fit` after "Recentrer" (or key 0).
     fn follow_after_recentre(&self) -> bool {
         true
     }
+}
+
+/// What a view plugs into the engine: its [`Handler`] plus its canvas,
+/// bounds and drawing.
+pub trait Host: Handler {
+    fn surface(&self) -> &Surface;
+    /// World bounds to frame.
+    fn bounds(&self) -> Option<Bounds>;
+    /// One frame, after the canvas is cleared and scaled for the DPR. All
+    /// coordinates are CSS pixels. Called with the stage borrowed.
+    fn paint(&self, st: &Stage, g: &CanvasRenderingContext2d);
     /// Extra cleanup when unmounted.
     fn teardown(&self) {}
+}
+
+/// Routes a pointer move through `st` to `h`. Returns `true` when the
+/// frame must be redrawn by the caller (the hover hook schedules its own).
+pub fn route_move(st: &RefCell<Stage>, h: &dyn Handler, id: i32, p: Pt) -> bool {
+    let mv = st.borrow_mut().moved(id, p);
+    match mv {
+        Move::Idle => false,
+        Move::View => true,
+        Move::Drag(idx, at) => {
+            h.drag(idx, at);
+            true
+        }
+        Move::Hover => {
+            let view = st.borrow().view;
+            h.hover(view, p);
+            false
+        }
+    }
+}
+
+/// Routes a pointer release (`cancelled` for `pointercancel`) through `st`
+/// to `h`. Returns whether a gesture is still in progress (cursor stays
+/// "grabbing"). The caller redraws afterwards.
+pub fn route_release(
+    st: &RefCell<Stage>,
+    h: &dyn Handler,
+    id: i32,
+    p: Pt,
+    cancelled: bool,
+) -> bool {
+    let (rel, still_down, view) = {
+        let mut st = st.borrow_mut();
+        let rel = st.up(id, cancelled);
+        (rel, st.gesture != Gesture::None, st.view)
+    };
+    match rel {
+        Release::Click => h.click(view, p, None),
+        Release::ClickItem(i) => h.click(view, p, Some(i)),
+        Release::Dropped => {
+            if !h.busy() {
+                h.persist();
+            }
+        }
+        Release::Nothing => {}
+    }
+    still_down
 }
 
 /// The canvas, its 2D context, the [`Stage`] and rAF state of one view.
@@ -453,19 +511,47 @@ pub fn recentre(h: &dyn Host) {
     h.surface().schedule();
 }
 
-/// Canvas events, in listener order (the index is the dispatch key).
-const EVENTS: [&str; 8] = [
-    "pointerdown",
-    "pointermove",
-    "pointerup",
-    "pointercancel",
-    "pointerleave",
-    "wheel",
-    "keydown",
-    "dblclick",
-];
+/// Canvas events the engine listens to. Each handler is chosen by its
+/// variant, never by position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ev {
+    Down,
+    Move,
+    Up,
+    Cancel,
+    Leave,
+    Wheel,
+    Key,
+    DblClick,
+}
 
-fn on_event(h: &dyn Host, kind: usize, ev: &Event) {
+impl Ev {
+    /// Listened to by every view (`DblClick` only on request).
+    const COMMON: [Ev; 7] = [
+        Ev::Down,
+        Ev::Move,
+        Ev::Up,
+        Ev::Cancel,
+        Ev::Leave,
+        Ev::Wheel,
+        Ev::Key,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Ev::Down => "pointerdown",
+            Ev::Move => "pointermove",
+            Ev::Up => "pointerup",
+            Ev::Cancel => "pointercancel",
+            Ev::Leave => "pointerleave",
+            Ev::Wheel => "wheel",
+            Ev::Key => "keydown",
+            Ev::DblClick => "dblclick",
+        }
+    }
+}
+
+fn on_event(h: &dyn Host, kind: Ev, ev: &Event) {
     let s = h.surface();
     // Pointer position in CSS px (mouse, pointer and wheel events only).
     let pos = || {
@@ -473,7 +559,7 @@ fn on_event(h: &dyn Host, kind: usize, ev: &Event) {
         (f64::from(me.offset_x()), f64::from(me.offset_y()))
     };
     match kind {
-        0 => {
+        Ev::Down => {
             let pe: &PointerEvent = ev.unchecked_ref();
             if pe.pointer_type() == "mouse" && pe.button() != 0 {
                 return;
@@ -488,53 +574,33 @@ fn on_event(h: &dyn Host, kind: usize, ev: &Event) {
             }
             s.set_cursor("grabbing");
         }
-        1 => {
+        Ev::Move => {
             let id = ev.unchecked_ref::<PointerEvent>().pointer_id();
-            let p = pos();
-            let mv = s.st.borrow_mut().moved(id, p);
-            match mv {
-                Move::Idle => {}
-                Move::View => s.schedule(),
-                Move::Drag(idx, at) => {
-                    h.drag(idx, at);
-                    s.schedule();
-                }
-                Move::Hover => h.hover(s.view(), p),
+            if route_move(&s.st, h, id, pos()) {
+                s.schedule();
             }
         }
-        2 | 3 => {
+        Ev::Up | Ev::Cancel => {
             let id = ev.unchecked_ref::<PointerEvent>().pointer_id();
             let _ = s.canvas.release_pointer_capture(id);
-            let p = pos();
-            let (rel, still_down) = {
-                let mut st = s.st.borrow_mut();
-                let rel = st.up(id, kind == 3);
-                (rel, st.gesture != Gesture::None)
-            };
-            if !still_down {
+            if !route_release(&s.st, h, id, pos(), kind == Ev::Cancel) {
                 s.set_cursor("grab");
-            }
-            match rel {
-                Release::Click => h.click(s.view(), p, None),
-                Release::ClickItem(i) => h.click(s.view(), p, Some(i)),
-                Release::Dropped => h.dropped(),
-                Release::Nothing => {}
             }
             s.schedule();
         }
-        4 => {
+        Ev::Leave => {
             if s.st.borrow().gesture == Gesture::None {
                 h.leave();
             }
         }
-        5 => {
+        Ev::Wheel => {
             ev.prevent_default();
             let we: &WheelEvent = ev.unchecked_ref();
             let f = wheel_factor(we.delta_y(), we.delta_mode());
             s.st.borrow_mut().wheel(pos(), f);
             s.schedule();
         }
-        6 => {
+        Ev::Key => {
             let key = ev.unchecked_ref::<KeyboardEvent>().key();
             let action = s.st.borrow_mut().key(&key);
             if action == KeyAction::Ignored {
@@ -547,7 +613,7 @@ fn on_event(h: &dyn Host, kind: usize, ev: &Event) {
                 _ => s.schedule(),
             }
         }
-        _ => h.double_click(s.view(), pos()),
+        Ev::DblClick => h.double_click(s.view(), pos()),
     }
 }
 
@@ -584,12 +650,9 @@ pub fn mount(host: Rc<dyn Host>, dblclick: bool) -> Result<Mounted, JsValue> {
     // Non-passive so `wheel` can prevent the page from scrolling.
     let opts = AddEventListenerOptions::new();
     opts.set_passive(false);
-    let n = if dblclick {
-        EVENTS.len()
-    } else {
-        EVENTS.len() - 1
-    };
-    for (kind, name) in EVENTS.iter().take(n).enumerate() {
+    let dbl = dblclick.then_some(Ev::DblClick);
+    for kind in Ev::COMMON.into_iter().chain(dbl) {
+        let name = kind.name();
         let w = weak.clone();
         let cb = Closure::<dyn FnMut(Event)>::new(move |ev: Event| {
             if let Some(h) = w.upgrade() {
@@ -905,5 +968,123 @@ mod tests {
         st.w = 100.4;
         st.dpr = 1.5;
         assert_eq!(st.backing().0, 151);
+    }
+
+    /// Records every hook call; `busy` stands for GraphView's running
+    /// layout (NetworksView is never busy).
+    #[derive(Default)]
+    struct Mock {
+        busy: bool,
+        log: RefCell<Vec<String>>,
+    }
+
+    impl Handler for Mock {
+        fn hover(&self, _view: View, p: Pt) {
+            self.log.borrow_mut().push(format!("hover {p:?}"));
+        }
+        fn leave(&self) {
+            self.log.borrow_mut().push("leave".into());
+        }
+        fn drag(&self, idx: usize, _at: Pt) {
+            self.log.borrow_mut().push(format!("drag {idx}"));
+        }
+        fn click(&self, _view: View, _p: Pt, item: Option<usize>) {
+            self.log.borrow_mut().push(format!("click {item:?}"));
+        }
+        fn busy(&self) -> bool {
+            self.busy
+        }
+        fn persist(&self) {
+            self.log.borrow_mut().push("persist".into());
+        }
+        fn escape(&self) {
+            self.log.borrow_mut().push("escape".into());
+        }
+    }
+
+    impl Mock {
+        fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.log.borrow_mut())
+        }
+    }
+
+    fn grab_at(st: &RefCell<Stage>, idx: usize, p: Pt) {
+        let mut st = st.borrow_mut();
+        assert!(st.down(1, p));
+        st.press(p, Some((idx, (0.0, 0.0))));
+    }
+
+    #[test]
+    fn route_release_click_item_and_background() {
+        let h = Mock::default();
+        let st = RefCell::new(stage());
+        grab_at(&st, 4, (50.0, 50.0));
+        assert!(!route_release(&st, &h, 1, (51.0, 50.0), false));
+        assert_eq!(h.take(), ["click Some(4)"]);
+        press_pan(&mut st.borrow_mut(), 1, (50.0, 50.0));
+        assert!(!route_release(&st, &h, 1, (50.0, 50.0), false));
+        assert_eq!(h.take(), ["click None"]);
+        // Cancelled: no click at all.
+        grab_at(&st, 4, (50.0, 50.0));
+        route_release(&st, &h, 1, (50.0, 50.0), true);
+        assert!(h.take().is_empty());
+    }
+
+    #[test]
+    fn route_release_saves_drop_only_when_not_busy() {
+        for (busy, cancelled, expect) in [
+            (false, false, vec!["drag 2", "persist"]),
+            (false, true, vec!["drag 2", "persist"]),
+            (true, false, vec!["drag 2"]),
+        ] {
+            let h = Mock {
+                busy,
+                ..Mock::default()
+            };
+            let st = RefCell::new(stage());
+            grab_at(&st, 2, (50.0, 50.0));
+            assert!(route_move(&st, &h, 1, (80.0, 50.0)), "a drag redraws");
+            route_release(&st, &h, 1, (80.0, 50.0), cancelled);
+            assert_eq!(h.take(), expect, "busy={busy} cancelled={cancelled}");
+        }
+    }
+
+    #[test]
+    fn route_move_hovers_only_without_gesture() {
+        let h = Mock::default();
+        let st = RefCell::new(stage());
+        assert!(
+            !route_move(&st, &h, 1, (5.0, 6.0)),
+            "hover schedules itself"
+        );
+        assert_eq!(h.take(), ["hover (5.0, 6.0)"]);
+        // Pan: below the threshold nothing, past it a redraw; never hover.
+        press_pan(&mut st.borrow_mut(), 1, (5.0, 6.0));
+        assert!(!route_move(&st, &h, 1, (6.0, 6.0)));
+        assert!(route_move(&st, &h, 1, (20.0, 6.0)));
+        // Pinch: a second finger.
+        st.borrow_mut().down(2, (100.0, 100.0));
+        assert!(route_move(&st, &h, 2, (120.0, 100.0)));
+        assert!(h.take().is_empty(), "no hover during a gesture");
+        // Two fingers up: the gesture ends, hover again.
+        assert!(
+            route_release(&st, &h, 2, (120.0, 100.0), false),
+            "hand-back pan"
+        );
+        assert!(!route_release(&st, &h, 1, (20.0, 6.0), false));
+        assert!(h.take().is_empty(), "a pinch never clicks");
+        route_move(&st, &h, 1, (7.0, 7.0));
+        assert_eq!(h.take(), ["hover (7.0, 7.0)"]);
+    }
+
+    #[test]
+    fn event_names_are_distinct_and_dblclick_opt_in() {
+        let mut names: Vec<&str> = Ev::COMMON.iter().map(|e| e.name()).collect();
+        assert!(!Ev::COMMON.contains(&Ev::DblClick));
+        names.push(Ev::DblClick.name());
+        let n = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), n);
     }
 }

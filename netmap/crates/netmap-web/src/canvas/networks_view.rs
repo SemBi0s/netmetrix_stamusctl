@@ -7,7 +7,7 @@
 //! (natively tested). The keyboard path is the side panel, which lists the
 //! same groups and hosts as links.
 
-use super::engine::{self, Host, Stage, Surface, probe};
+use super::engine::{self, Handler, Host, Stage, Surface, probe};
 use super::networks_scene::{NetPick, Scene};
 use super::palette::Palette;
 use super::view::{Bounds, View, size_scale};
@@ -95,7 +95,9 @@ impl Host for Ctx {
     fn paint(&self, st: &Stage, g: &CanvasRenderingContext2d) {
         paint(&self.net.borrow(), st, g);
     }
+}
 
+impl Handler for Ctx {
     fn hover(&self, view: View, p: (f64, f64)) {
         let t = self.hit(&view, p);
         let mut e = self.net.borrow_mut();

@@ -10,7 +10,7 @@
 
 mod draw;
 
-use super::engine::{self, Host, Stage, Surface, probe};
+use super::engine::{self, Handler, Host, Stage, Surface, probe};
 use super::hit::{SpatialGrid, hit_edge, hit_node};
 use super::model::{Fill, GraphModel};
 use super::pins::Pins;
@@ -181,6 +181,13 @@ impl Host for Ctx {
         }
     }
 
+    fn teardown(&self) {
+        // Terminates the worker.
+        self.layout.borrow_mut().take();
+    }
+}
+
+impl Handler for Ctx {
     fn press(&self, view: View, p: (f64, f64), single: bool) -> Option<(usize, (f64, f64))> {
         // Hide the tooltip while a gesture is in progress.
         let had_hover = self.graph.borrow_mut().hover.take().is_some();
@@ -268,10 +275,13 @@ impl Host for Ctx {
         self.select(t);
     }
 
-    fn dropped(&self) {
-        if !self.running.get_untracked() {
-            self.save();
-        }
+    fn busy(&self) -> bool {
+        // The layout saves positions itself when it settles.
+        self.running.get_untracked()
+    }
+
+    fn persist(&self) {
+        self.save();
     }
 
     fn double_click(&self, view: View, p: (f64, f64)) {
@@ -289,11 +299,6 @@ impl Host for Ctx {
     fn follow_after_recentre(&self) -> bool {
         // Keep following a layout that is still running.
         self.running.get_untracked()
-    }
-
-    fn teardown(&self) {
-        // Terminates the worker.
-        self.layout.borrow_mut().take();
     }
 }
 
