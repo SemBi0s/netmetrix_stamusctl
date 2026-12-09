@@ -556,13 +556,100 @@ fn grain_selection() {
     assert_eq!(replay_params().grain(), Grain::Minute);
 }
 
-/// Spec §6: a dashboard over 24 h at ~1 M flows/day answers in < 300 ms.
-/// Generates ~1 M flows (rollups only) over the last 24 h, half of them in an
-/// archived (Parquet) day. Run with
-/// `cargo test --release -p netmap-server --test query_dashboards -- --ignored --nocapture`.
-#[test]
-#[ignore]
-fn graph_24h_1m_flows_under_300ms() {
+/// Synthetic traffic for the benches.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Profile {
+    /// Every flow a random (client, server, service): almost no two flows
+    /// share a rollup row (≈ 1 M `conv_1m` rows for 1 M flows).
+    WorstCase,
+    /// Heavily recurring pairs: 20 % of 2 000 clients make 80 % of the
+    /// flows, each to its resolver, 3 favourite SaaS endpoints and one
+    /// internal server, plus a 10 % long tail to 20 000 externals.
+    Realistic,
+}
+
+/// (src, dst, proto, dst_port, app) of flow number `r` (a random u64).
+fn bench_flow(profile: Profile, r: u64) -> (u128, u128, &'static str, u16, Option<&'static str>) {
+    const SERVICES: [(&str, u16, Option<&str>); 8] = [
+        ("TCP", 443, Some("tls")),
+        ("TCP", 445, Some("smb")),
+        ("UDP", 53, Some("dns")),
+        ("TCP", 80, Some("http")),
+        ("TCP", 22, Some("ssh")),
+        ("UDP", 123, Some("ntp")),
+        ("TCP", 3389, Some("rdp")),
+        ("TCP", 8443, None),
+    ];
+    let ext = |x: u64| {
+        parse(&format!(
+            "45.{}.{}.{}",
+            10 + x / 65_536,
+            (x / 256) % 256,
+            x % 256
+        ))
+    };
+    match profile {
+        Profile::WorstCase => {
+            let src = parse(&format!("10.0.{}.{}", 2 + (r % 8), (r >> 8) % 250 + 1));
+            let dst = if (r >> 16) % 3 == 0 {
+                parse(&format!("10.0.1.{}", (r >> 20) % 200 + 1))
+            } else {
+                ext((r >> 20) % 20_000)
+            };
+            let (proto, port, app) = SERVICES[((r >> 40) % 8) as usize];
+            (src, dst, proto, port, app)
+        }
+        Profile::Realistic => {
+            let client = if r % 5 != 0 {
+                (r >> 3) % 400
+            } else {
+                (r >> 3) % 2_000
+            };
+            let src = parse(&format!("10.0.{}.{}", 2 + client / 250, client % 250 + 1));
+            match (r >> 24) % 20 {
+                // 40 %: DNS to the client's resolver.
+                0..=7 => (
+                    src,
+                    parse(&format!("10.0.1.{}", 53 + client % 2)),
+                    "UDP",
+                    53,
+                    Some("dns"),
+                ),
+                // 30 %: HTTPS to one of 3 favourite SaaS endpoints (of 50).
+                8..=13 => (
+                    src,
+                    ext((client * 7 + (r >> 32) % 3) % 50),
+                    "TCP",
+                    443,
+                    Some("tls"),
+                ),
+                // 15 %: the client's internal server (of 20).
+                14..=16 => {
+                    let (proto, port, app) = [
+                        ("TCP", 445, Some("smb")),
+                        ("TCP", 389, Some("ldap")),
+                        ("TCP", 88, Some("krb5")),
+                    ][((r >> 40) % 3) as usize];
+                    (
+                        src,
+                        parse(&format!("10.0.1.{}", 100 + client % 20)),
+                        proto,
+                        port,
+                        app,
+                    )
+                }
+                // 5 %: NTP to 2 public servers.
+                17 => (src, ext(60 + client % 2), "UDP", 123, Some("ntp")),
+                // 10 %: long tail.
+                _ => (src, ext(100 + (r >> 32) % 20_000), "TCP", 443, Some("tls")),
+            }
+        }
+    }
+}
+
+/// A store with 1 M flows (rollups, hosts and names; no raw rows) over the
+/// last 24 h before [`now`], the previous day archived to Parquet.
+fn bench_store(profile: Profile) -> (tempfile::TempDir, netmap_server::store::Store) {
     use std::sync::Arc;
 
     use netmap_server::eve::{Event, FlowEv};
@@ -587,35 +674,12 @@ fn graph_24h_1m_flows_under_300ms() {
         rng ^= rng << 17;
         rng
     };
-    let services: [(&str, u16, Option<&str>); 8] = [
-        ("TCP", 443, Some("tls")),
-        ("TCP", 445, Some("smb")),
-        ("UDP", 53, Some("dns")),
-        ("TCP", 80, Some("http")),
-        ("TCP", 22, Some("ssh")),
-        ("UDP", 123, Some("ntp")),
-        ("TCP", 3389, Some("rdp")),
-        ("TCP", 8443, None),
-    ];
     let chunk = 100_000u64;
     for (batch_no, c0) in (0..n_flows).step_by(chunk as usize).enumerate() {
         let mut a = Aggregator::new(Arc::new(nets.clone()));
         for i in c0..c0 + chunk {
             let r = next();
-            // 2 000 internal clients, 200 internal servers, 20 000 externals.
-            let src = parse(&format!("10.0.{}.{}", 2 + (r % 8), (r >> 8) % 250 + 1));
-            let dst = if (r >> 16) % 3 == 0 {
-                parse(&format!("10.0.1.{}", (r >> 20) % 200 + 1))
-            } else {
-                let x = (r >> 20) % 20_000;
-                parse(&format!(
-                    "45.{}.{}.{}",
-                    10 + x / 65_536,
-                    (x / 256) % 256,
-                    x % 256
-                ))
-            };
-            let (proto, port, app) = services[((r >> 40) % 8) as usize];
+            let (src, dst, proto, port, app) = bench_flow(profile, r);
             let end = start + Duration::milliseconds((i * 86_400_000 / n_flows) as i64);
             a.add(&Event::Flow(FlowEv {
                 dataset: "live".into(),
@@ -641,14 +705,9 @@ fn graph_24h_1m_flows_under_300ms() {
                 dst_mac: None,
             }));
         }
-        let mut rollups = a.drain();
-        // The dashboards never read `hosts` / `host_names`; their per-row
-        // upserts would dominate the generation time.
-        rollups.hosts.clear();
-        rollups.names.clear();
         store
             .write_batch(&Batch {
-                rollups,
+                rollups: a.drain(),
                 events: Vec::new(),
                 checkpoint: Checkpoint {
                     path: "/eve.json".into(),
@@ -660,69 +719,100 @@ fn graph_24h_1m_flows_under_300ms() {
     }
     store.roll_over(now()).unwrap();
     let c = store.reader().unwrap();
-    let rows: i64 = c
-        .query_row("SELECT count(*) FROM v_conv_1m", [], |r| r.get(0))
-        .unwrap();
+    let rows = |t: &str| -> i64 {
+        c.query_row(&format!("SELECT count(*) FROM v_{t}"), [], |r| r.get(0))
+            .unwrap()
+    };
     println!(
-        "generated {n_flows} flows -> {rows} conv_1m rows in {:?}",
+        "{profile:?}: {n_flows} flows -> {} conv_1m / {} conv_1h / {} host_1m rows in {:?}",
+        rows("conv_1m"),
+        rows("conv_1h"),
+        rows("host_1m"),
         gen_t.elapsed()
     );
+    (dir, store)
+}
 
-    let p = params();
-    // Floor: reading the range's rollup rows (hot + Parquet) and nothing else.
-    let (scan, sp) = store
-        .scan_sql("conv_1m", "live", p.from.date_naive(), p.to.date_naive())
-        .unwrap();
-    for _ in 0..3 {
-        let t0 = Instant::now();
-        let n: i64 = c
-            .query_row(
-                &format!(
-                    "SELECT count(*) FROM ({scan}) AS s WHERE bucket >= ? AND bucket < ? \
-                     AND src_ip > 0 AND dst_ip > 0"
-                ),
-                duckdb::params_from_iter(sp.iter().cloned().chain([us(p.from), us(p.to)])),
-                |r| r.get(0),
-            )
-            .unwrap();
-        println!("scan only ({n} rows): {:?}", t0.elapsed());
-    }
-    let mut times = Vec::new();
-    for _ in 0..7 {
-        let t0 = Instant::now();
-        let g = graph(&c, dir.path(), &p, &nets, 300).unwrap();
-        times.push(t0.elapsed());
-        assert!(g.nodes.len() <= 302);
-    }
+/// p95 of `n` runs of `f` (nearest rank), with min and median.
+fn p95(
+    n: usize,
+    mut f: impl FnMut(),
+) -> (
+    std::time::Duration,
+    std::time::Duration,
+    std::time::Duration,
+) {
+    let mut times: Vec<_> = (0..n)
+        .map(|_| {
+            let t0 = Instant::now();
+            f();
+            t0.elapsed()
+        })
+        .collect();
     times.sort();
-    println!(
-        "graph limit=300: min {:?} median {:?} max {:?}",
-        times[0], times[3], times[6]
-    );
-    let other = |name: &str, f: &dyn Fn()| {
-        let t0 = Instant::now();
-        f();
-        println!("{name}: {:?}", t0.elapsed());
+    let rank = (n * 95).div_ceil(100) - 1;
+    (times[0], times[n / 2], times[rank])
+}
+
+/// Spec §6: dashboards over 24 h at ~1 M flows/day answer in < 300 ms p95.
+/// Prints min / median / p95 of 20 runs per endpoint; asserts the graph's.
+fn run_bench(profile: Profile) {
+    let (dir, store) = bench_store(profile);
+    let c = store.reader().unwrap();
+    let nets = fixture_networks();
+    let p = params();
+    let d = dir.path();
+    let n = 20;
+    let graph_p95 = {
+        let (min, med, p95) = p95(n, || {
+            assert!(graph(&c, d, &p, &nets, 300).unwrap().nodes.len() <= 302);
+        });
+        println!("{profile:?} graph limit=300: min {min:?} median {med:?} p95 {p95:?}");
+        p95
     };
-    other("networks", &|| {
-        networks(&c, dir.path(), &p, &nets, None).unwrap();
+    let mut report = |name: &str, f: &mut dyn FnMut()| {
+        let (min, med, p95) = p95(n, f);
+        let over = if p95 >= std::time::Duration::from_millis(300) {
+            "  OVER"
+        } else {
+            ""
+        };
+        println!("{profile:?} {name}: min {min:?} median {med:?} p95 {p95:?}{over}");
+    };
+    report("networks", &mut || {
+        networks(&c, d, &p, &nets, None).unwrap();
     });
-    other("networks group=Postes", &|| {
-        networks(&c, dir.path(), &p, &nets, Some("Postes")).unwrap();
+    report("networks group=Postes", &mut || {
+        networks(&c, d, &p, &nets, Some("Postes")).unwrap();
     });
-    other("paths", &|| {
-        paths(&c, dir.path(), &p, 20).unwrap();
+    report("paths", &mut || {
+        paths(&c, d, &p, 20).unwrap();
     });
-    other("top_talkers", &|| {
-        top_talkers(&c, dir.path(), &p, 10).unwrap();
+    report("top_talkers", &mut || {
+        top_talkers(&c, d, &p, 10).unwrap();
     });
-    other("search", &|| {
-        search(&c, dir.path(), &p, "10.0.1.").unwrap();
+    report("search", &mut || {
+        search(&c, d, &p, "10.0.1.").unwrap();
     });
     assert!(
-        times[3] < std::time::Duration::from_millis(300),
-        "{times:?}"
+        graph_p95 < std::time::Duration::from_millis(300),
+        "{profile:?} graph p95 {graph_p95:?}"
     );
+}
+
+/// Worst case (the scanner-like profile). Run with
+/// `cargo test --release -p netmap-server --test query_dashboards -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn graph_24h_1m_flows_under_300ms() {
+    run_bench(Profile::WorstCase);
+}
+
+/// Realistic profile: recurring pairs.
+#[test]
+#[ignore]
+fn graph_24h_realistic_under_300ms() {
+    run_bench(Profile::Realistic);
 }
 
 fn parse(s: &str) -> u128 {
