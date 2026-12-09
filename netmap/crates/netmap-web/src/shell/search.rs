@@ -38,7 +38,7 @@ pub fn SearchBox() -> impl IntoView {
         Callback::new(move |ip: String| {
             value.set(String::new());
             open.set(false);
-            let q = app.state.get_untracked().to_query();
+            let q = app.state.get_untracked().for_page("hotes").to_query();
             let path = format!("/hotes/{ip}");
             navigate(
                 &if q.is_empty() {

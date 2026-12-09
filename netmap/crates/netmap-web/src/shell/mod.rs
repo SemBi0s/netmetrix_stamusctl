@@ -44,6 +44,12 @@ pub fn relative_path(pathname: &str) -> String {
     if p.is_empty() { "/".into() } else { p.into() }
 }
 
+/// Filter and selection changes replace the history entry; opening or leaving
+/// a network group pushes one.
+pub fn replace_history(old: &ViewState, new: &ViewState) -> bool {
+    old.group == new.group
+}
+
 /// Top bar + page area; keeps `ViewState` and the URL query in sync.
 #[component]
 pub fn Shell(children: Children) -> impl IntoView {
@@ -65,12 +71,15 @@ pub fn Shell(children: Children) -> impl IntoView {
         }
     });
 
-    // state -> URL (replace, keeps the current page).
+    // state -> URL (replace, keeps the current page; opening or leaving a
+    // network group is a history entry so Back works).
     {
         let navigate = navigate.clone();
         Effect::new(move |_| {
-            let q = state.get().to_query();
-            let current = ViewState::from_query(&location.search.get_untracked()).to_query();
+            let new = state.get();
+            let q = new.to_query();
+            let old = ViewState::from_query(&location.search.get_untracked());
+            let current = old.to_query();
             if q != current {
                 let path = relative_path(&location.pathname.get_untracked());
                 let url = if q.is_empty() {
@@ -81,7 +90,7 @@ pub fn Shell(children: Children) -> impl IntoView {
                 navigate(
                     &url,
                     NavigateOptions {
-                        replace: true,
+                        replace: replace_history(&old, &new),
                         ..Default::default()
                     },
                 );
@@ -100,5 +109,27 @@ pub fn Shell(children: Children) -> impl IntoView {
     view! {
         <topbar::TopBar />
         <main class="app-main">{children()}</main>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_group_changes_push_history() {
+        let a = ViewState::default();
+        let b = ViewState {
+            group: Some("internet".into()),
+            ..a.clone()
+        };
+        assert!(replace_history(&a, &a));
+        assert!(!replace_history(&a, &b), "open a group: push");
+        assert!(!replace_history(&b, &a), "leave it: push");
+        let c = ViewState {
+            proto: Some("TCP".into()),
+            ..b.clone()
+        };
+        assert!(replace_history(&b, &c), "a filter inside a group: replace");
     }
 }

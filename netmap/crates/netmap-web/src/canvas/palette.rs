@@ -7,7 +7,8 @@
 use super::model::Fill;
 
 /// Every token the graph view reads.
-pub const TOKENS: [&str; 13] = [
+pub const TOKENS: [&str; 14] = [
+    "--border-default",
     "--text-muted",
     "--border-strong",
     "--nmx-green-700",
@@ -42,6 +43,8 @@ pub struct Palette {
     pub strong: String,
     /// Halo behind labels.
     pub halo: String,
+    /// Dashed outlines of the Networks boxes (`--border-default`).
+    pub border: String,
     pub font_body: String,
     pub font_mono: String,
 }
@@ -74,6 +77,7 @@ impl Palette {
             label: c("--text-body"),
             strong: c("--text-strong"),
             halo: c("--surface-card"),
+            border: c("--border-default"),
             font_body: tok("--font-body", "system-ui, sans-serif"),
             font_mono: tok("--font-mono", "ui-monospace, monospace"),
         }
@@ -105,6 +109,7 @@ mod tests {
     fn light() -> HashMap<&'static str, &'static str> {
         HashMap::from([
             ("--text-muted", " #6c6f72"),
+            ("--border-default", "#d9dcde"),
             ("--border-strong", "#9a9d9f"),
             ("--nmx-green-700", "#5c7d38"),
             ("--nmx-green-600", "#729946"),
@@ -133,6 +138,7 @@ mod tests {
         assert_eq!(p.accent, "#84bd46");
         assert_eq!(p.crit, "#e5484d");
         assert_eq!(p.halo, "#ffffff");
+        assert_eq!(p.border, "#d9dcde");
         assert!(p.font_mono.contains("JetBrains Mono"));
         for name in TOKENS {
             assert!(t.contains_key(name), "{name} covered by the fixture");

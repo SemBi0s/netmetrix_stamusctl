@@ -80,6 +80,7 @@ pub fn DsGallery() -> impl IntoView {
                 <Tabs items=tabs value=tab />
             </Card>
             <GraphFixture />
+            <NetworksFixture />
             <TestGraph />
         </section>
     }
@@ -170,6 +171,34 @@ fn GraphFixture() -> impl IntoView {
         <GraphDashboard
             data=Signal::stored(g)
             top=Signal::stored(top)
+            phase=Signal::stored(Phase::Ready)
+            error=Signal::stored(None::<String>)
+        />
+    }
+}
+
+/// The full Networks page fed by a fixture (no network): overview, drill-down
+/// through `?g=`, breadcrumb, lists and keyboard path.
+#[cfg(feature = "dev-gallery")]
+#[component]
+fn NetworksFixture() -> impl IntoView {
+    use super::graphe::Phase;
+    use super::networks::NetworksDashboard;
+    use super::networks_vm::{fixture, fixture_drill};
+    use crate::shell::use_app;
+    let app = use_app();
+    let f = fixture();
+    let drill = Signal::derive(move || {
+        app.state
+            .with(|s| s.group.clone())
+            .map(|g| fixture_drill(&g))
+    });
+    view! {
+        <h2>"Page Réseaux (jeu de test)"</h2>
+        <NetworksDashboard
+            data=Signal::stored(f.overview)
+            top=Signal::stored(f.top)
+            drill=drill
             phase=Signal::stored(Phase::Ready)
             error=Signal::stored(None::<String>)
         />

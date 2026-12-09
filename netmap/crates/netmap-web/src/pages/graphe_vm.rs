@@ -11,10 +11,12 @@ pub const GRAPH_LIMIT: u32 = 300;
 pub const TOP_LIMIT: u32 = 10;
 
 /// State that drives the network fetches: everything but the selection, so
-/// selecting never refetches. Feed it through a `Memo`.
+/// selecting never refetches. Feed it through a `Memo`. The Networks group
+/// is dropped too: it does not belong on this page nor in host links.
 pub fn fetch_state(st: &ViewState) -> ViewState {
     ViewState {
         selected: None,
+        group: None,
         ..st.clone()
     }
 }
@@ -330,6 +332,7 @@ mod tests {
             proto: Some("UDP".into()),
             port: Some(53),
             selected: Some("10.0.0.1→10.0.0.2".into()),
+            group: Some("192.168.1.0/24".into()),
         };
         let p = host_path("fe80::1", &st);
         let (path, q) = p.split_once('?').unwrap();
@@ -339,6 +342,7 @@ mod tests {
         assert_eq!(back.range, st.range);
         assert_eq!((back.proto.as_deref(), back.port), (Some("UDP"), Some(53)));
         assert_eq!(back.selected, None);
+        assert_eq!(back.group, None, "the group stays on the Networks page");
         let rel = ViewState {
             range: RangeSel::Last(Dur::H24),
             ..ViewState::default()

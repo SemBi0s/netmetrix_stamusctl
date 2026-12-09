@@ -82,3 +82,16 @@
 .detail__list dt { color: var(--text-muted); }
 .detail__list dd { margin: 0; }
 .detail__link { font-size: 13px; color: var(--accent-strong, var(--text-strong)); }
+
+/* Networks dashboard */
+.networks__layout .graph-view { height: calc(100vh - 220px); min-height: 420px; }
+.networks__side { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.networks__groupby { font-size: 12px; color: var(--text-muted); border: 1px solid var(--border-default); border-radius: 999px; padding: 2px 10px; }
+.crumbs ol { display: flex; align-items: center; gap: 8px; list-style: none; margin: 0; padding: 0; font-size: 14px; }
+.crumbs li { margin: 0; }
+.crumbs a { color: var(--accent-strong, var(--text-strong)); }
+.crumbs a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.crumbs__sep { color: var(--text-muted); }
+.crumbs [aria-current] { font-weight: 600; color: var(--text-strong); }
+.talker--button { width: calc(100% + 16px); font: inherit; font-size: 13px; text-align: left; background: none; border: 0; cursor: pointer; }
+.talker__alert { flex: none; }

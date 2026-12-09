@@ -3,6 +3,8 @@ pub mod ds_gallery;
 pub mod graphe;
 pub mod graphe_vm;
 pub mod host;
+pub mod networks;
+pub mod networks_vm;
 pub mod ports;
 pub mod reseaux;
 

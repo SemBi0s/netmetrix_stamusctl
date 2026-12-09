@@ -1,7 +1,8 @@
 //! View state shared by every page and mirrored in the URL query. No web-sys here.
 //!
 //! Query keys: `d` dataset, `a` relative range (`15m|1h|24h|7d`), `ds`/`de` custom
-//! range start/end (RFC 3339 UTC), `proto`, `port`, `sel`. Defaults are omitted.
+//! range start/end (RFC 3339 UTC), `proto`, `port`, `sel`, `g` (network group
+//! opened on `/reseaux`). Defaults are omitted.
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 
@@ -73,6 +74,8 @@ pub struct ViewState {
     pub proto: Option<String>,
     pub port: Option<u16>,
     pub selected: Option<String>,
+    /// Group id drilled into on the Networks dashboard (`g`).
+    pub group: Option<String>,
 }
 
 impl Default for ViewState {
@@ -83,6 +86,7 @@ impl Default for ViewState {
             proto: None,
             port: None,
             selected: None,
+            group: None,
         }
     }
 }
@@ -158,6 +162,7 @@ impl ViewState {
                     }
                 }
                 "sel" => st.selected = Some(v),
+                "g" => st.group = Some(v),
                 _ => {}
             }
         }
@@ -191,7 +196,23 @@ impl ViewState {
         if let Some(s) = &self.selected {
             parts.push(format!("sel={}", encode(s)));
         }
+        if let Some(g) = &self.group {
+            parts.push(format!("g={}", encode(g)));
+        }
         parts.join("&")
+    }
+
+    /// State carried to another page (`graphe`, `reseaux`, `hotes`, …): the
+    /// group only means something on the Networks dashboard.
+    pub fn for_page(&self, page: &str) -> ViewState {
+        ViewState {
+            group: if page == "reseaux" {
+                self.group.clone()
+            } else {
+                None
+            },
+            ..self.clone()
+        }
     }
 
     /// Absolute time window for API calls.
@@ -242,6 +263,7 @@ mod tests {
                 proto: Some("dns".into()),
                 port: Some(443),
                 selected: Some("10.0.0.1".into()),
+                group: Some("192.168.1.0/24".into()),
             },
             ViewState {
                 dataset: "a b&c=d".into(),
@@ -249,10 +271,41 @@ mod tests {
                 proto: None,
                 port: Some(0),
                 selected: Some("fe80::1".into()),
+                group: Some("2001:db8::/64".into()),
+            },
+            ViewState {
+                group: Some("Serveurs & Postes".into()),
+                ..ViewState::default()
             },
         ];
         for s in states {
             assert_eq!(ViewState::from_query(&s.to_query()), s);
+        }
+    }
+
+    #[test]
+    fn group_key_roundtrips_slashes_and_colons() {
+        let s = ViewState {
+            group: Some("2001:db8::/64".into()),
+            ..ViewState::default()
+        };
+        let q = s.to_query();
+        assert_eq!(q, "g=2001:db8::%2F64");
+        assert_eq!(ViewState::from_query(&q).group, s.group);
+        assert_eq!(ViewState::from_query("g=").group, None);
+        assert_eq!(ViewState::default().group, None);
+    }
+
+    #[test]
+    fn only_the_networks_page_keeps_the_group() {
+        let s = ViewState {
+            group: Some("internet".into()),
+            ..ViewState::default()
+        };
+        assert_eq!(s.for_page("reseaux").group.as_deref(), Some("internet"));
+        for page in ["graphe", "chemins", "ports", "hotes"] {
+            assert_eq!(s.for_page(page).group, None, "{page}");
+            assert_eq!(s.for_page(page).to_query(), "", "{page}");
         }
     }
 

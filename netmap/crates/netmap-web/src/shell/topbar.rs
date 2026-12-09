@@ -45,7 +45,7 @@ pub fn TopBar() -> impl IntoView {
         if t.is_empty() || t == tab_for_path(&relative_path(&location.pathname.get_untracked())) {
             return;
         }
-        let q = app.state.get_untracked().to_query();
+        let q = app.state.get_untracked().for_page(&t).to_query();
         navigate(
             &if q.is_empty() {
                 format!("/{t}")

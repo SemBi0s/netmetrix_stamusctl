@@ -94,6 +94,66 @@ pub fn GraphPage() -> impl IntoView {
     }
 }
 
+/// "Détail" content of an edge or node: shared with the Networks dashboard.
+/// `link` is the absolute href of the host page.
+pub fn detail_body(d: Detail, link: String, open_host: Callback<String>) -> AnyView {
+    match d {
+        Detail::Edge(e) => view! {
+            <div class="detail__body">
+                <p class="detail__title mono">{e.title}</p>
+                <dl class="detail__list">
+                    <dt>"Services"</dt>
+                    <dd>{e.services}</dd>
+                    <dt>"Volume"</dt>
+                    <dd class="mono">{e.bytes}</dd>
+                    <dt>"Flux"</dt>
+                    <dd class="mono">{e.flows}</dd>
+                </dl>
+            </div>
+        }
+        .into_any(),
+        Detail::Node(n) => {
+            let id = n.id.clone();
+            view! {
+                <div class="detail__body">
+                    <p class="detail__title">{n.label}</p>
+                    <p class="detail__badges">
+                        {n.rank.map(|r| view! {
+                            <span
+                                class="talker__dot"
+                                style=n.step.map(|s| format!("background:{}", ramp_var(s)))
+                                aria-hidden="true"
+                            ></span>
+                            <Badge tone=Tone::Ok>{format!("Rang #{r}")}</Badge>
+                        })}
+                        {n.alerted.then(|| view! { <Badge tone=Tone::Crit dot=true>"Alerte"</Badge> })}
+                        <Badge>{if n.internal { "Interne" } else { "Externe" }}</Badge>
+                    </p>
+                    <dl class="detail__list">
+                        <dt>"Volume"</dt>
+                        <dd class="mono">{n.bytes}</dd>
+                    </dl>
+                    {n.is_host.then(|| view! {
+                        <a
+                            class="detail__link"
+                            href=link
+                            on:click=move |ev| {
+                                if !(ev.ctrl_key() || ev.meta_key() || ev.shift_key() || ev.button() != 0) {
+                                    ev.prevent_default();
+                                    open_host.run(id.clone());
+                                }
+                            }
+                        >
+                            "Ouvrir la page de l'hôte"
+                        </a>
+                    })}
+                </div>
+            }
+            .into_any()
+        }
+    }
+}
+
 /// The page body, fed by signals so the `/_ds` gallery can drive it with a
 /// fixture instead of the network.
 #[component]
@@ -169,62 +229,12 @@ pub fn GraphDashboard(
         };
         match ranked.with(|g| vm::detail_for(&id, g)) {
             None => view! { <p class="detail__hint mono">{id}</p> }.into_any(),
-            Some(Detail::Edge(e)) => view! {
-                <div class="detail__body">
-                    <p class="detail__title mono">{e.title}</p>
-                    <dl class="detail__list">
-                        <dt>"Services"</dt>
-                        <dd>{e.services}</dd>
-                        <dt>"Volume"</dt>
-                        <dd class="mono">{e.bytes}</dd>
-                        <dt>"Flux"</dt>
-                        <dd class="mono">{e.flows}</dd>
-                    </dl>
-                </div>
-            }
-            .into_any(),
-            Some(Detail::Node(n)) => {
+            Some(d) => {
                 let link = format!(
                     "{BASE_PATH}{}",
-                    vm::host_path(&n.id, &app.state.get_untracked())
+                    vm::host_path(&id, &app.state.get_untracked())
                 );
-                let id = n.id.clone();
-                view! {
-                    <div class="detail__body">
-                        <p class="detail__title">{n.label}</p>
-                        <p class="detail__badges">
-                            {n.rank.map(|r| view! {
-                                <span
-                                    class="talker__dot"
-                                    style=n.step.map(|s| format!("background:{}", ramp_var(s)))
-                                    aria-hidden="true"
-                                ></span>
-                                <Badge tone=Tone::Ok>{format!("Rang #{r}")}</Badge>
-                            })}
-                            {n.alerted.then(|| view! { <Badge tone=Tone::Crit dot=true>"Alerte"</Badge> })}
-                            <Badge>{if n.internal { "Interne" } else { "Externe" }}</Badge>
-                        </p>
-                        <dl class="detail__list">
-                            <dt>"Volume"</dt>
-                            <dd class="mono">{n.bytes}</dd>
-                        </dl>
-                        {n.is_host.then(|| view! {
-                        <a
-                            class="detail__link"
-                            href=link
-                            on:click=move |ev| {
-                                if !(ev.ctrl_key() || ev.meta_key() || ev.shift_key() || ev.button() != 0) {
-                                    ev.prevent_default();
-                                    open_host.run(id.clone());
-                                }
-                            }
-                        >
-                            "Ouvrir la page de l'hôte"
-                        </a>
-                        })}
-                    </div>
-                }
-                .into_any()
+                detail_body(d, link, open_host)
             }
         }
     });
