@@ -20,8 +20,6 @@ pub const HEAD: f32 = 30.0;
 const PAD_X: f32 = 12.0;
 const PAD_BOTTOM: f32 = 12.0;
 /// Average advance of a 12 px mono glyph.
-/// Narrower boxes are laid out as if they were this wide.
-const MIN_WIDTH: f32 = 240.0;
 const CHAR_PX: f32 = 7.4;
 
 /// Text shown for a node id: folded nodes get their French name.
@@ -116,6 +114,8 @@ pub enum Focus {
     Path(usize),
     /// A node: column and index.
     Node(u8, usize),
+    /// A link, by index: every path through it.
+    Link(usize),
 }
 
 /// Links and nodes to draw at full strength; everything else is dimmed.
@@ -133,6 +133,7 @@ pub fn highlight(m: &Model, focus: Option<Focus>) -> Option<Highlight> {
         let hit = match focus {
             Focus::Path(i) => r.path == i,
             Focus::Node(c, i) => r.nodes.get(c as usize) == Some(&i),
+            Focus::Link(l) => r.links.contains(&l),
         };
         if hit {
             h.links.extend(r.links);
@@ -142,13 +143,57 @@ pub fn highlight(m: &Model, focus: Option<Focus>) -> Option<Highlight> {
     Some(h)
 }
 
-/// The path a link stands for: the heaviest one through it (ties: first).
-pub fn path_for_link(m: &Model, paths: &[FlowPath], link: usize) -> Option<usize> {
+/// Paths going through a link (indices in the `FlowPath` list).
+pub fn link_paths(m: &Model, link: usize) -> Vec<usize> {
     m.refs
         .iter()
         .filter(|r| r.links.contains(&link))
-        .max_by_key(|r| (paths.get(r.path).map_or(0, |p| p.bytes), Reverse(r.path)))
         .map(|r| r.path)
+        .collect()
+}
+
+/// The path a click on a link selects: only when it is the sole one.
+pub fn link_click_target(m: &Model, link: usize) -> Option<usize> {
+    match link_paths(m, link)[..] {
+        [p] => Some(p),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LinkDetail {
+    /// `src → service` or `service → dst`.
+    pub title: String,
+    pub bytes: String,
+    pub flows: String,
+    /// `3 chemins`.
+    pub paths: String,
+    /// Set when the link carries exactly one path.
+    pub single: Option<usize>,
+}
+
+pub fn link_detail(m: &Model, paths: &[FlowPath], link: usize) -> Option<LinkDetail> {
+    let l = m.layout.links.get(link)?;
+    let ps = link_paths(m, link);
+    let first = paths.get(*ps.first()?)?;
+    let (a, b) = if l.col == 0 {
+        (display_label(&first.src), first.service.as_str())
+    } else {
+        (first.service.as_str(), display_label(&first.dst))
+    };
+    let (bytes, flows) = ps
+        .iter()
+        .filter_map(|&i| paths.get(i))
+        .fold((0u64, 0u64), |(b, f), p| {
+            (b.saturating_add(p.bytes), f.saturating_add(p.flows))
+        });
+    Some(LinkDetail {
+        title: format!("{a} → {b}"),
+        bytes: fmt_bytes(bytes),
+        flows: format!("{} flux", fmt_count(flows)),
+        paths: format!("{} chemin{}", ps.len(), if ps.len() > 1 { "s" } else { "" }),
+        single: (ps.len() == 1).then(|| ps[0]),
+    })
 }
 
 /// Pixel geometry of the three columns for a given width.
@@ -164,7 +209,7 @@ pub fn geom(width: f32) -> Geom {
     } else {
         0.0
     };
-    let right = (width.max(MIN_WIDTH) - PAD_X - NODE_W).max(PAD_X);
+    let right = (width - PAD_X - NODE_W).max(PAD_X + 1.0);
     Geom {
         width,
         xs: [PAD_X, (PAD_X + right) / 2.0, right],
@@ -569,18 +614,45 @@ mod tests {
     }
 
     #[test]
-    fn link_hover_resolves_to_the_heaviest_path() {
+    fn link_highlight_is_the_union_of_its_paths() {
+        let m = build_model(&sample(), 400.0);
+        // HTTPS -> external is shared by paths 1 and 2.
+        let shared = m.refs[1].links[1];
+        assert_eq!(link_paths(&m, shared), vec![1, 2]);
+        let h = highlight(&m, Some(Focus::Link(shared))).unwrap();
+        for i in [1, 2] {
+            assert!(h.links.contains(&m.refs[i].links[0]));
+            assert!(h.nodes.contains(&(0, m.refs[i].nodes[0])));
+        }
+        assert!(!h.links.contains(&m.refs[0].links[0]));
+        assert!(!h.links.contains(&m.refs[3].links[1]));
+        let h = highlight(&m, Some(Focus::Link(999))).unwrap();
+        assert!(h.links.is_empty() && h.nodes.is_empty());
+    }
+
+    #[test]
+    fn link_summary_totals_and_counts_paths() {
         let paths = sample();
         let m = build_model(&paths, 400.0);
-        // The shared HTTPS -> external link carries paths 1 (900k) and 2 (300k).
-        assert_eq!(path_for_link(&m, &paths, m.refs[1].links[1]), Some(1));
-        // A source link of path 2 resolves to path 2.
-        assert_eq!(path_for_link(&m, &paths, m.refs[2].links[0]), Some(2));
-        assert_eq!(path_for_link(&m, &paths, 999), None);
-        // Tie: first path wins.
-        let tie = vec![fp("a", "s", "b", 5), fp("a", "s", "c", 5)];
-        let m = build_model(&tie, 100.0);
-        assert_eq!(path_for_link(&m, &tie, m.refs[0].links[0]), Some(0));
+        let d = link_detail(&m, &paths, m.refs[1].links[1]).unwrap();
+        assert_eq!(d.title, "HTTPS/443 → Autres (externes)");
+        assert_eq!(d.paths, "2 chemins");
+        assert_eq!(d.bytes, fmt_bytes(1_200_000));
+        assert_eq!(d.flows, "1\u{202f}200 flux");
+        assert_eq!(d.single, None);
+        let d = link_detail(&m, &paths, m.refs[1].links[0]).unwrap();
+        assert_eq!(d.title, "10.0.1.42 → HTTPS/443");
+        assert_eq!((d.paths.as_str(), d.single), ("1 chemin", Some(1)));
+        assert!(link_detail(&m, &paths, 999).is_none());
+    }
+
+    #[test]
+    fn click_selects_only_an_unshared_link() {
+        let m = build_model(&sample(), 400.0);
+        assert_eq!(link_click_target(&m, m.refs[1].links[1]), None, "shared");
+        assert_eq!(link_click_target(&m, m.refs[2].links[0]), Some(2));
+        assert_eq!(link_click_target(&m, m.refs[0].links[0]), Some(0));
+        assert_eq!(link_click_target(&m, 999), None);
     }
 
     #[test]
@@ -650,6 +722,10 @@ mod tests {
     fn label_budget_grows_with_width_and_is_never_negative() {
         assert!(label_chars(&geom(1200.0)) > label_chars(&geom(700.0)));
         assert_eq!(label_chars(&geom(0.0)), 0);
+        assert!(
+            label_chars(&geom(200.0)) <= 3,
+            "narrow boxes get short labels"
+        );
         assert_eq!(label_chars(&geom(f32::NAN)), 0);
         assert!(label_chars(&geom(900.0)) >= 20);
     }

@@ -209,6 +209,45 @@ pub fn PathsDashboard(
                 }
                 .into_any(),
             },
+            Some(Focus::Link(l)) => match data.with(|d| model.with(|m| vm::link_detail(m, d, l))) {
+                None => hint("Ce lien n'est plus affiché."),
+                Some(d) => {
+                    if let Some(p) = d.single {
+                        if let Some(pd) = data.with(|d| d.get(p).map(vm::path_detail)) {
+                            return view! {
+                                <div class="detail__body">
+                                    <p class="detail__title mono">{pd.title}</p>
+                                    <dl class="detail__list">
+                                        <dt>"Volume"</dt>
+                                        <dd class="mono">{pd.bytes}</dd>
+                                        <dt>"Flux"</dt>
+                                        <dd class="mono">{pd.flows}</dd>
+                                        <dt>"Première vue"</dt>
+                                        <dd class="mono">{pd.first}</dd>
+                                        <dt>"Dernière vue"</dt>
+                                        <dd class="mono">{pd.last}</dd>
+                                    </dl>
+                                </div>
+                            }
+                            .into_any();
+                        }
+                    }
+                    view! {
+                        <div class="detail__body">
+                            <p class="detail__title mono">{d.title}</p>
+                            <dl class="detail__list">
+                                <dt>"Chemins"</dt>
+                                <dd class="mono">{d.paths}</dd>
+                                <dt>"Volume"</dt>
+                                <dd class="mono">{d.bytes}</dd>
+                                <dt>"Flux"</dt>
+                                <dd class="mono">{d.flows}</dd>
+                            </dl>
+                        </div>
+                    }
+                    .into_any()
+                }
+            },
             Some(Focus::Node(c, i)) => {
                 let st = app.state.get_untracked();
                 match model.with(|m| vm::node_detail(m, &st, c, i)) {
@@ -287,7 +326,6 @@ pub fn PathsDashboard(
                 let w = l.width.max(1.0);
                 let on = move || lit.with(|h| h.as_ref().is_some_and(|h| h.links.contains(&i)));
                 let off = move || lit.with(|h| h.as_ref().is_some_and(|h| !h.links.contains(&i)));
-                let pick = move || data.with(|d| model.with(|m| vm::path_for_link(m, d, i)));
                 view! {
                     <path
                         class="sk-link"
@@ -295,11 +333,11 @@ pub fn PathsDashboard(
                         class:sk-link--dim=off
                         d=d
                         stroke-width=w
-                        on:mouseenter=move |_| hover.set(pick().map(Focus::Path))
+                        on:mouseenter=move |_| hover.set(Some(Focus::Link(i)))
                         on:mouseleave=move |_| hover.set(None)
                         on:click=move |ev| {
                             ev.stop_propagation();
-                            if let Some(p) = pick() {
+                            if let Some(p) = model.with(|m| vm::link_click_target(m, i)) {
                                 select.run(p);
                             }
                         }
