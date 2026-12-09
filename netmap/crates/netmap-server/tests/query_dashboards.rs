@@ -297,6 +297,37 @@ fn paths_top_n_sorted() {
 }
 
 #[test]
+fn paths_merge_same_service_label() {
+    // TCP/53 and UDP/53 between 10.0.2.1 and 10.0.1.53 are both `DNS/53`:
+    // one path, not two (the web keys paths by src|service|dst).
+    let f = fixture_store();
+    let mut p = params();
+    p.port = Some(53);
+    let r = paths(&f.conn(), f.dir.path(), &p, 100).unwrap();
+    let keys: HashSet<_> = r
+        .paths
+        .iter()
+        .map(|p| (&p.src, &p.service, &p.dst))
+        .collect();
+    assert_eq!(keys.len(), r.paths.len(), "{:?}", r.paths);
+    let dns = r
+        .paths
+        .iter()
+        .find(|p| p.src == "10.0.2.1" && p.dst == "10.0.1.53")
+        .unwrap();
+    assert_eq!(dns.service, "DNS/53");
+    assert_eq!(dns.bytes, 200 + 55_000);
+    assert_eq!(dns.flows, 2);
+    assert!(dns.first < dns.last);
+    assert!(r.paths.windows(2).all(|w| w[0].bytes >= w[1].bytes));
+    assert_eq!(r.paths[0].src, "10.0.2.1");
+    // Merging happens before the limit.
+    let r = paths(&f.conn(), f.dir.path(), &p, 1).unwrap();
+    assert_eq!(r.paths.len(), 1);
+    assert_eq!(r.paths[0].bytes, 55_200);
+}
+
+#[test]
 fn top_talkers_ranked() {
     let f = fixture_store();
     let t = top_talkers(&f.conn(), f.dir.path(), &params(), 10).unwrap();

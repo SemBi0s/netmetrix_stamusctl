@@ -22,6 +22,7 @@
 //! | `10.0.2.1..=20` → `198.51.100.7` | TCP →443 tls | 30 000 + 170 000 each | TLS SNI `www.example.com` |
 //! | `10.0.1.42` → `198.51.100.7` | TCP →443 tls | 200 000 + 800 000 | |
 //! | `10.0.2.1..=40` → `10.0.1.53` | UDP →53 dns | 80 + 120 each | |
+//! | `10.0.2.1` → `10.0.1.53` | TCP 45000→53 dns | 5 000 + 50 000 | same `DNS/53` label as UDP |
 //! | `10.0.1.53` → `9.9.9.9` | UDP 53→53 dns | 100 + 300 | well-known src port kept |
 //! | `10.0.2.1..=5` → `10.0.1.5` | TCP →88 krb5, TCP →389 ldap | 2 000 + 3 000 each | domain controller |
 //! | `10.0.2.5` → `10.0.1.1` | ICMP (no ports) | 3 × (98 + 98) | |
@@ -392,6 +393,19 @@ fn live_today() -> Vec<Event> {
         Some("tls"),
         200_000,
         800_000,
+    ));
+    // DNS over TCP next to the UDP queries: same pair, same `DNS/53` label.
+    ev.push(flow(
+        "live",
+        at(9, 32),
+        "10.0.2.1",
+        Some(45000),
+        "10.0.1.53",
+        Some(53),
+        tcp,
+        Some("dns"),
+        5_000,
+        50_000,
     ));
     ev.push(flow(
         "live",

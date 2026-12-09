@@ -462,7 +462,8 @@ pub fn networks(
 }
 
 /// Top `limit` (clamped to 1..=100) source → service → destination paths by
-/// bytes. `first` / `last` are the first and last rollup buckets seen.
+/// bytes. Rows with the same service label (e.g. DNS over TCP and UDP) are
+/// merged. `first` / `last` are the first and last rollup buckets seen.
 pub fn paths(c: &Connection, data_dir: &Path, p: &Params, limit: usize) -> QResult<PathsResponse> {
     let tx = c.unchecked_transaction()?;
     check_params(&tx, p)?;
@@ -478,7 +479,10 @@ pub fn paths(c: &Connection, data_dir: &Path, p: &Params, limit: usize) -> QResu
          FROM s GROUP BY src_ip, dst_ip, proto, dst_port \
          ORDER BY bytes DESC, src_ip, dst_ip, proto, dst_port LIMIT ",
     );
-    q.bind(Value::UBigInt(limit.clamp(1, 100) as u64));
+    // Over-fetch: rows that share a label (TCP/53 and UDP/53 are both
+    // `DNS/53`) are merged below, which can pull later rows into the top.
+    let limit = limit.clamp(1, 100);
+    q.bind(Value::UBigInt((limit * 3).min(300) as u64));
     q.push(
         "), a AS (SELECT t.src_ip, t.dst_ip, t.proto, t.dst_port, \
          arg_max(s.app_proto, s.bytes_ts + s.bytes_tc) AS app \
@@ -491,7 +495,7 @@ pub fn paths(c: &Connection, data_dir: &Path, p: &Params, limit: usize) -> QResu
          AND a.proto = t.proto AND a.dst_port IS NOT DISTINCT FROM t.dst_port \
          ORDER BY t.bytes DESC, t.src_ip, t.dst_ip, t.proto, t.dst_port",
     );
-    let rows = q.rows(&tx, |r| {
+    let rows: Vec<FlowPath> = q.rows(&tx, |r| {
         Ok(FlowPath {
             src: ip_text(r.get(0)?),
             dst: ip_text(r.get(1)?),
@@ -506,7 +510,32 @@ pub fn paths(c: &Connection, data_dir: &Path, p: &Params, limit: usize) -> QResu
             last: from_micros(r.get(8)?),
         })
     })?;
-    Ok(PathsResponse { paths: rows })
+    // Merge by (src, service, dst): the web keys paths by that triple.
+    let mut merged: Vec<FlowPath> = Vec::with_capacity(rows.len());
+    let mut at: HashMap<(String, String, String), usize> = HashMap::new();
+    for r in rows {
+        let key = (r.src.clone(), r.service.clone(), r.dst.clone());
+        match at.get(&key) {
+            Some(&i) => {
+                let m = &mut merged[i];
+                m.bytes += r.bytes;
+                m.flows += r.flows;
+                m.first = m.first.min(r.first);
+                m.last = m.last.max(r.last);
+            }
+            None => {
+                at.insert(key, merged.len());
+                merged.push(r);
+            }
+        }
+    }
+    merged.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| (&a.src, &a.service, &a.dst).cmp(&(&b.src, &b.service, &b.dst)))
+    });
+    merged.truncate(limit);
+    Ok(PathsResponse { paths: merged })
 }
 
 /// Top `limit` (clamped to 1..=100) hosts by bytes in + out, ranked from 1.
