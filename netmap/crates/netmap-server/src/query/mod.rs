@@ -22,6 +22,7 @@ use crate::net::{Networks, ip_text};
 use crate::store::scan_sql;
 
 pub mod dashboards;
+pub mod datasets;
 pub mod host;
 
 /// Id of the node that folds the internal hosts beyond the limit.
