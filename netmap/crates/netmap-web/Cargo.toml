@@ -15,7 +15,6 @@ leptos = { workspace = true, features = ["csr"] }
 leptos_router = { workspace = true }
 gloo-net = { workspace = true }
 gloo-timers = { workspace = true }
-gloo-storage = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 chrono = { workspace = true }

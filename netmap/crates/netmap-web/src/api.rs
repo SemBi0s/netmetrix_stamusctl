@@ -1,21 +1,75 @@
 //! Typed client for `/netmap/api`.
 
 use crate::state::ViewState;
-use gloo_net::http::Request;
+use gloo_net::http::{Request, Response};
 use serde::de::DeserializeOwned;
 
 pub const BASE: &str = "/netmap/api";
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct ApiError {
+pub enum ApiError {
+    /// Session lost (401/403, login redirect, HTML instead of JSON); the browser is being sent to the login page.
+    Unauthenticated,
     /// French message, from the server's `{"error": "..."}` body when present.
-    pub message: String,
+    Message(String),
+}
+
+impl ApiError {
+    pub fn message(&self) -> String {
+        match self {
+            ApiError::Unauthenticated => {
+                "Votre session a expiré. Redirection vers la connexion…".into()
+            }
+            ApiError::Message(m) => m.clone(),
+        }
+    }
 }
 
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
+        f.write_str(&self.message())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    Ok,
+    Unauthenticated,
+    Failed,
+}
+
+/// Pure response classification. `content_type` is `None` when the body type is irrelevant (DELETE).
+pub fn classify(
+    status: u16,
+    redirected: bool,
+    final_url: &str,
+    content_type: Option<&str>,
+) -> Class {
+    if status == 401 || status == 403 || (redirected && final_url.contains("/accounts/login")) {
+        return Class::Unauthenticated;
+    }
+    if (200..300).contains(&status) {
+        if let Some(ct) = content_type
+            && !ct.to_ascii_lowercase().contains("json")
+        {
+            return Class::Unauthenticated;
+        }
+        return Class::Ok;
+    }
+    Class::Failed
+}
+
+/// Sends the browser to the login page, coming back to the current view afterwards.
+fn go_login() {
+    let Some(w) = web_sys::window() else { return };
+    let loc = w.location();
+    let here = format!(
+        "{}{}",
+        loc.pathname().unwrap_or_default(),
+        loc.search().unwrap_or_default()
+    );
+    let next: String = js_sys::encode_uri_component(&here).into();
+    let _ = loc.set_href(&format!("/accounts/login/?next={next}"));
 }
 
 fn now() -> chrono::DateTime<chrono::Utc> {
@@ -23,9 +77,7 @@ fn now() -> chrono::DateTime<chrono::Utc> {
 }
 
 fn net_err(_: gloo_net::Error) -> ApiError {
-    ApiError {
-        message: "Le serveur est injoignable ou sa réponse est illisible.".into(),
-    }
+    ApiError::Message("Le serveur est injoignable ou sa réponse est illisible.".into())
 }
 
 /// Extracts the `error` text of a failed response.
@@ -36,46 +88,50 @@ pub fn error_message(status: u16, body: &str) -> String {
         .unwrap_or_else(|| format!("Erreur du serveur (code {status})."))
 }
 
-async fn send<T: DeserializeOwned>(
-    req: gloo_net::http::RequestBuilder,
-    url: &str,
-) -> Result<T, ApiError> {
-    let _ = url;
-    let resp = req.send().await.map_err(net_err)?;
-    if !resp.ok() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(ApiError {
-            message: error_message(resp.status(), &body),
-        });
+async fn check(resp: &Response, want_json: bool) -> Result<(), ApiError> {
+    let ct = resp.headers().get("content-type").unwrap_or_default();
+    match classify(
+        resp.status(),
+        resp.redirected(),
+        &resp.url(),
+        want_json.then_some(ct.as_str()),
+    ) {
+        Class::Ok => Ok(()),
+        Class::Unauthenticated => {
+            go_login();
+            Err(ApiError::Unauthenticated)
+        }
+        Class::Failed => {
+            let body = resp.text().await.unwrap_or_default();
+            Err(ApiError::Message(error_message(resp.status(), &body)))
+        }
     }
+}
+
+async fn fetch<T: DeserializeOwned>(url: &str) -> Result<T, ApiError> {
+    let resp = Request::get(url).send().await.map_err(net_err)?;
+    check(&resp, true).await?;
     resp.json::<T>().await.map_err(net_err)
 }
 
 /// GET `path` (e.g. `/graph`) with the view's dataset, window and filters appended.
 pub async fn get<T: DeserializeOwned>(path: &str, st: &ViewState) -> Result<T, ApiError> {
     let sep = if path.contains('?') { '&' } else { '?' };
-    let url = format!("{BASE}{path}{sep}{}", st.api_query(now()));
-    send(Request::get(&url), &url).await
+    fetch(&format!("{BASE}{path}{sep}{}", st.api_query(now()))).await
 }
 
 /// GET `path` as is (no view state), e.g. `/datasets`.
 pub async fn get_plain<T: DeserializeOwned>(path: &str) -> Result<T, ApiError> {
-    let url = format!("{BASE}{path}");
-    send(Request::get(&url), &url).await
+    fetch(&format!("{BASE}{path}")).await
 }
 
 /// DELETE `path`; the response body is ignored.
 pub async fn delete(path: &str) -> Result<(), ApiError> {
-    let url = format!("{BASE}{path}");
-    let resp = Request::delete(&url).send().await.map_err(net_err)?;
-    if resp.ok() {
-        Ok(())
-    } else {
-        let body = resp.text().await.unwrap_or_default();
-        Err(ApiError {
-            message: error_message(resp.status(), &body),
-        })
-    }
+    let resp = Request::delete(&format!("{BASE}{path}"))
+        .send()
+        .await
+        .map_err(net_err)?;
+    check(&resp, false).await
 }
 
 #[cfg(test)]
@@ -91,6 +147,33 @@ mod tests {
         assert_eq!(
             error_message(502, "<html>"),
             "Erreur du serveur (code 502)."
+        );
+    }
+
+    #[test]
+    fn classify_detects_auth_loss() {
+        let json = Some("application/json");
+        assert_eq!(classify(200, false, "/netmap/api/graph", json), Class::Ok);
+        assert_eq!(
+            classify(200, false, "", Some("application/json; charset=utf-8")),
+            Class::Ok
+        );
+        assert_eq!(classify(401, false, "", json), Class::Unauthenticated);
+        assert_eq!(classify(403, false, "", None), Class::Unauthenticated);
+        assert_eq!(
+            classify(200, true, "https://h/accounts/login/?next=/netmap/", json),
+            Class::Unauthenticated
+        );
+        assert_eq!(
+            classify(200, false, "", Some("text/html")),
+            Class::Unauthenticated
+        );
+        assert_eq!(classify(204, false, "", None), Class::Ok);
+        assert_eq!(classify(404, false, "", json), Class::Failed);
+        assert_eq!(classify(500, false, "", Some("text/html")), Class::Failed);
+        assert_eq!(
+            classify(200, true, "https://h/netmap/api/x", json),
+            Class::Ok
         );
     }
 }

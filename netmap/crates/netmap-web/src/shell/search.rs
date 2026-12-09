@@ -22,7 +22,7 @@ pub fn SearchBox() -> impl IntoView {
         let q = value.get().trim().to_string();
         async move {
             if q.len() < 2 {
-                return Vec::<SearchHit>::new();
+                return Ok(Vec::<SearchHit>::new());
             }
             TimeoutFuture::new(200).await; // debounce: stale runs are dropped by the resource
             api::get::<Vec<SearchHit>>(
@@ -30,7 +30,6 @@ pub fn SearchBox() -> impl IntoView {
                 &app.state.get_untracked(),
             )
             .await
-            .unwrap_or_default()
         }
     });
 
@@ -57,7 +56,11 @@ pub fn SearchBox() -> impl IntoView {
             let v = value.get_untracked().trim().to_string();
             if let Ok(ip) = v.parse::<IpAddr>() {
                 go.run(ip.to_string());
-            } else if let Some(h) = hits.get().and_then(|h| h.into_iter().next()) {
+            } else if let Some(h) = hits
+                .get()
+                .and_then(|h| h.ok())
+                .and_then(|h| h.into_iter().next())
+            {
                 go.run(h.ip);
             }
         }
@@ -72,10 +75,14 @@ pub fn SearchBox() -> impl IntoView {
                 <ul class="search__list" role="listbox">
                     {move || match hits.get() {
                         None => view! { <li class="search__item search__item--muted">"Recherche…"</li> }.into_any(),
-                        Some(h) if h.is_empty() => {
+                        Some(Err(e)) => {
+                            view! { <li class="search__item search__item--muted" role="alert">{e.message()}</li> }
+                                .into_any()
+                        }
+                        Some(Ok(h)) if h.is_empty() => {
                             view! { <li class="search__item search__item--muted">"Aucun résultat"</li> }.into_any()
                         }
-                        Some(h) => h
+                        Some(Ok(h)) => h
                             .into_iter()
                             .map(|hit| {
                                 let ip = hit.ip.clone();

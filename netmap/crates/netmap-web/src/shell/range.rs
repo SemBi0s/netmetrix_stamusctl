@@ -1,5 +1,5 @@
 use super::use_app;
-use crate::state::{Dur, RangeSel};
+use crate::state::{Dur, RangeSel, custom_range_ok};
 use chrono::{DateTime, Utc};
 use leptos::prelude::*;
 use nmx_ds::{Button, ButtonVariant, Size};
@@ -22,17 +22,22 @@ pub fn RangeChips() -> impl IntoView {
     let open = RwSignal::new(false);
     let from = RwSignal::new(String::new());
     let to = RwSignal::new(String::new());
-    let invalid = RwSignal::new(false);
+    let invalid = RwSignal::new(None::<&'static str>);
 
     let is_custom = move || matches!(app.state.get().range, RangeSel::Custom { .. });
     let apply = move |_| match (parse_local(&from.get()), parse_local(&to.get())) {
-        (Some(f), Some(t)) if f < t => {
-            invalid.set(false);
+        (Some(f), Some(t)) if f < t && custom_range_ok(f, t) => {
+            invalid.set(None);
             app.state
                 .update(|s| s.range = RangeSel::Custom { from: f, to: t });
             open.set(false);
         }
-        _ => invalid.set(true),
+        (Some(f), Some(t)) if f < t => {
+            invalid.set(Some("La période ne peut pas dépasser 365 jours."))
+        }
+        _ => invalid.set(Some(
+            "Indiquez un début et une fin, le début précédant la fin.",
+        )),
     };
 
     view! {
@@ -79,11 +84,11 @@ pub fn RangeChips() -> impl IntoView {
                         <input type="datetime-local" prop:value=move || to.get()
                             on:input=move |ev| to.set(event_target_value(&ev)) />
                     </label>
-                    <Show when=move || invalid.get()>
-                        <p class="popover__error" role="alert">
-                            "Indiquez un début et une fin, le début précédant la fin."
-                        </p>
-                    </Show>
+                    {move || {
+                        invalid
+                            .get()
+                            .map(|m| view! { <p class="popover__error" role="alert">{m}</p> })
+                    }}
                     <Button size=Size::Sm on_click=Callback::new(apply)>"Appliquer"</Button>
                     <Button
                         size=Size::Sm

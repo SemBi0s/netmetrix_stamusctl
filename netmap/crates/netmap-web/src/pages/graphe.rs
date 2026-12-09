@@ -20,7 +20,7 @@ pub fn GraphPage() -> impl IntoView {
         <Placeholder title="Graphe">
             {move || match graph.get() {
                 None => view! { <LoadingBar /> }.into_any(),
-                Some(Err(e)) => view! { <ErrorBanner message=e.message /> }.into_any(),
+                Some(Err(e)) => view! { <ErrorBanner message=e.message() /> }.into_any(),
                 Some(Ok(g)) if g.nodes.is_empty() => view! { <EmptyState /> }.into_any(),
                 Some(Ok(g)) => {
                     view! {

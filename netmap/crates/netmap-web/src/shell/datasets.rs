@@ -18,6 +18,13 @@ pub fn DatasetPicker() -> impl IntoView {
         async move { api::get_plain::<Vec<Dataset>>("/datasets").await }
     });
 
+    Effect::new(move |_| {
+        if let Some(Ok(all)) = list.get() {
+            app.names
+                .set(all.into_iter().map(|d| (d.id, d.name)).collect());
+        }
+    });
+
     let choose = move |ds: Dataset| {
         app.state.update(|s| {
             if ds.kind == DatasetKind::Replay {
@@ -37,7 +44,12 @@ pub fn DatasetPicker() -> impl IntoView {
 
     let remove = move |id: String| {
         leptos::task::spawn_local(async move {
-            match api::delete(&format!("/datasets/{id}")).await {
+            match api::delete(&format!(
+                "/datasets/{}",
+                String::from(js_sys::encode_uri_component(&id))
+            ))
+            .await
+            {
                 Ok(()) => {
                     error.set(None);
                     if app.state.get_untracked().dataset == id {
@@ -48,7 +60,7 @@ pub fn DatasetPicker() -> impl IntoView {
                     }
                     version.update(|v| *v += 1);
                 }
-                Err(e) => error.set(Some(e.message)),
+                Err(e) => error.set(Some(e.message())),
             }
             confirm.set(None);
         });
@@ -56,7 +68,12 @@ pub fn DatasetPicker() -> impl IntoView {
 
     let current = move || {
         let id = app.state.get().dataset;
-        if id == LIVE { "Direct".to_string() } else { id }
+        app.names.track();
+        if id == LIVE {
+            "Direct".to_string()
+        } else {
+            app.dataset_name(&id)
+        }
     };
 
     view! {
@@ -86,7 +103,7 @@ pub fn DatasetPicker() -> impl IntoView {
                     </button>
                     {move || match list.get() {
                         None => view! { <p class="popover__note">"Chargement…"</p> }.into_any(),
-                        Some(Err(e)) => view! { <p class="popover__error" role="alert">{e.message}</p> }.into_any(),
+                        Some(Err(e)) => view! { <p class="popover__error" role="alert">{e.message()}</p> }.into_any(),
                         Some(Ok(all)) => {
                             all.into_iter()
                                 .filter(|d| d.kind == DatasetKind::Replay)

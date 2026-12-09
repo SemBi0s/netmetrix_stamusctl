@@ -67,7 +67,14 @@ pub fn TopBar() -> impl IntoView {
 
     let replay_name = Memo::new(move |_| {
         let ds = app.state.get().dataset;
-        (ds != LIVE).then_some(ds)
+        let names = app.names.get();
+        (ds != LIVE).then(|| {
+            names
+                .iter()
+                .find(|(i, _)| *i == ds)
+                .map(|(_, n)| n.clone())
+                .unwrap_or(ds)
+        })
     });
 
     view! {

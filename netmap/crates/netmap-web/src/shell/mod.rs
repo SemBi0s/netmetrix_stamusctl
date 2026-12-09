@@ -20,6 +20,17 @@ pub struct AppCtx {
     pub state: RwSignal<ViewState>,
     /// Bumped every 30 s while the range is relative; pages refetch on change.
     pub tick: RwSignal<u32>,
+    /// `(id, name)` of known replays, filled by the dataset picker.
+    pub names: RwSignal<Vec<(String, String)>>,
+}
+
+impl AppCtx {
+    /// Display name of a dataset id (falls back to the id).
+    pub fn dataset_name(&self, id: &str) -> String {
+        self.names
+            .with(|n| n.iter().find(|(i, _)| i == id).map(|(_, n)| n.clone()))
+            .unwrap_or_else(|| id.to_string())
+    }
 }
 
 pub fn use_app() -> AppCtx {
@@ -39,7 +50,11 @@ pub fn Shell(children: Children) -> impl IntoView {
     let navigate = use_navigate();
     let state = RwSignal::new(ViewState::from_query(&location.search.get_untracked()));
     let tick = RwSignal::new(0u32);
-    provide_context(AppCtx { state, tick });
+    provide_context(AppCtx {
+        state,
+        tick,
+        names: RwSignal::new(Vec::new()),
+    });
 
     // URL -> state (back/forward, pasted links).
     Effect::new(move |_| {

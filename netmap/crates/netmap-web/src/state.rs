@@ -6,6 +6,13 @@
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 
 pub const LIVE: &str = "live";
+/// Longest custom range accepted (spec 5.6).
+pub const MAX_RANGE_DAYS: i64 = 365;
+
+/// `true` when `from..to` is a valid custom window (ordered, at most 365 days).
+pub fn custom_range_ok(from: DateTime<Utc>, to: DateTime<Utc>) -> bool {
+    from <= to && to - from <= Duration::days(MAX_RANGE_DAYS)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dur {
@@ -81,7 +88,7 @@ impl Default for ViewState {
 }
 
 fn rfc3339(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(SecondsFormat::Secs, true)
+    t.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
 fn encode(s: &str) -> String {
@@ -97,23 +104,26 @@ fn encode(s: &str) -> String {
     out
 }
 
+fn hex(c: u8) -> Option<u8> {
+    (c as char).to_digit(16).map(|d| d as u8)
+}
+
+/// Percent-decoding on bytes; `+` stays a literal plus.
 fn decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        match b[i] {
-            b'+' => out.push(b' '),
-            b'%' if i + 2 < b.len() => match u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                Ok(v) => {
-                    out.push(v);
-                    i += 2;
-                }
-                Err(_) => out.push(b'%'),
-            },
-            c => out.push(c),
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            out.push(h * 16 + l);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
         }
-        i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -140,13 +150,19 @@ impl ViewState {
                 "ds" => ds = DateTime::parse_from_rfc3339(&v).ok().map(|t| t.to_utc()),
                 "de" => de = DateTime::parse_from_rfc3339(&v).ok().map(|t| t.to_utc()),
                 "proto" => st.proto = Some(v),
-                "port" => st.port = v.parse().ok(),
+                "port" => {
+                    st.port = if v.starts_with('+') {
+                        None
+                    } else {
+                        v.parse().ok()
+                    }
+                }
                 "sel" => st.selected = Some(v),
                 _ => {}
             }
         }
         if let (Some(from), Some(to)) = (ds, de)
-            && from <= to
+            && custom_range_ok(from, to)
         {
             st.range = RangeSel::Custom { from, to };
         }
@@ -258,12 +274,47 @@ mod tests {
     }
 
     #[test]
+    fn custom_range_over_365_days_falls_back() {
+        let ok = ViewState::from_query("ds=2025-12-09T00:00:00.000Z&de=2026-12-09T00:00:00.000Z");
+        assert!(matches!(ok.range, RangeSel::Custom { .. }));
+        let too_long =
+            ViewState::from_query("ds=2025-12-08T00:00:00.000Z&de=2026-12-09T00:00:00.000Z");
+        assert_eq!(too_long.range, RangeSel::Last(Dur::H1));
+        let t = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        assert!(!custom_range_ok(t, t + Duration::days(366)));
+        assert!(custom_range_ok(t, t + Duration::days(365)));
+    }
+
+    #[test]
+    fn millisecond_bounds_roundtrip() {
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap() + Duration::milliseconds(123);
+        let t2 = t1 + Duration::milliseconds(877);
+        let s = ViewState {
+            range: RangeSel::Custom { from: t1, to: t2 },
+            ..ViewState::default()
+        };
+        assert!(s.to_query().contains("ds=2026-12-01T08:00:00.123Z"));
+        assert_eq!(ViewState::from_query(&s.to_query()), s);
+        assert!(s.api_query(t2).contains("from=2026-12-01T08:00:00.123Z"));
+    }
+
+    #[test]
+    fn decode_is_byte_safe_and_plus_literal() {
+        assert_eq!(decode("%C3%A9"), "é");
+        assert_eq!(decode("é%4"), "é%4");
+        assert_eq!(decode("%é9"), "%é9");
+        assert_eq!(decode("a+b"), "a+b");
+        assert_eq!(ViewState::from_query("port=%2B80").port, None);
+        assert_eq!(ViewState::from_query("port=+80").port, None);
+    }
+
+    #[test]
     fn api_query_resolves_relative_range() {
         let now = Utc.with_ymd_and_hms(2026, 12, 9, 12, 0, 0).unwrap();
         let q = ViewState::default().api_query(now);
         assert_eq!(
             q,
-            "dataset=live&from=2026-12-09T11:00:00Z&to=2026-12-09T12:00:00Z"
+            "dataset=live&from=2026-12-09T11:00:00.000Z&to=2026-12-09T12:00:00.000Z"
         );
     }
 }
