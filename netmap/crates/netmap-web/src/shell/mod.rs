@@ -1,0 +1,88 @@
+pub mod common;
+pub mod datasets;
+pub mod range;
+pub mod search;
+pub mod theme;
+pub mod topbar;
+
+use crate::state::ViewState;
+use gloo_timers::callback::Interval;
+use leptos::prelude::*;
+use leptos_router::NavigateOptions;
+use leptos_router::hooks::{use_location, use_navigate};
+
+pub const BASE_PATH: &str = "/netmap";
+pub const REFRESH_MS: u32 = 30_000;
+
+/// Shared view state, injected by [`Shell`].
+#[derive(Clone, Copy)]
+pub struct AppCtx {
+    pub state: RwSignal<ViewState>,
+    /// Bumped every 30 s while the range is relative; pages refetch on change.
+    pub tick: RwSignal<u32>,
+}
+
+pub fn use_app() -> AppCtx {
+    expect_context::<AppCtx>()
+}
+
+/// Route path relative to the router base (`/graphe`, `/hotes/10.0.0.1`).
+pub fn relative_path(pathname: &str) -> String {
+    let p = pathname.strip_prefix(BASE_PATH).unwrap_or(pathname);
+    if p.is_empty() { "/".into() } else { p.into() }
+}
+
+/// Top bar + page area; keeps `ViewState` and the URL query in sync.
+#[component]
+pub fn Shell(children: Children) -> impl IntoView {
+    let location = use_location();
+    let navigate = use_navigate();
+    let state = RwSignal::new(ViewState::from_query(&location.search.get_untracked()));
+    let tick = RwSignal::new(0u32);
+    provide_context(AppCtx { state, tick });
+
+    // URL -> state (back/forward, pasted links).
+    Effect::new(move |_| {
+        let from_url = ViewState::from_query(&location.search.get());
+        if from_url != state.get_untracked() {
+            state.set(from_url);
+        }
+    });
+
+    // state -> URL (replace, keeps the current page).
+    {
+        let navigate = navigate.clone();
+        Effect::new(move |_| {
+            let q = state.get().to_query();
+            let current = ViewState::from_query(&location.search.get_untracked()).to_query();
+            if q != current {
+                let path = relative_path(&location.pathname.get_untracked());
+                let url = if q.is_empty() {
+                    path
+                } else {
+                    format!("{path}?{q}")
+                };
+                navigate(
+                    &url,
+                    NavigateOptions {
+                        replace: true,
+                        ..Default::default()
+                    },
+                );
+            }
+        });
+    }
+
+    // 30 s auto-refresh, relative ranges only.
+    Interval::new(REFRESH_MS, move || {
+        if state.get_untracked().auto_refresh() {
+            tick.update(|t| *t = t.wrapping_add(1));
+        }
+    })
+    .forget();
+
+    view! {
+        <topbar::TopBar />
+        <main class="app-main">{children()}</main>
+    }
+}

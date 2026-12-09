@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Netmetrix · Carte réseau</title>
+    <script>
+      try {
+        if (localStorage.getItem("netmap-theme") === "dark")
+          document.documentElement.setAttribute("data-theme", "dark");
+      } catch (e) {}
+    </script>
+    <link data-trunk rel="css" href="../nmx-ds/styles/tokens.css" />
+    <link data-trunk rel="css" href="../nmx-ds/styles/page-base.css" />
+    <link data-trunk rel="css" href="../nmx-ds/styles/components.css" />
+    <link data-trunk rel="css" href="style.css" />
+    <link data-trunk rel="copy-file" href="../nmx-ds/assets/netmetrix-mark.png" data-target-path="assets" />
+    <link data-trunk rel="rust" data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --enable-mutable-globals" />
+  </head>
+  <body></body>
+</html>

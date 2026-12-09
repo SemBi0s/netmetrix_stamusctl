@@ -4,4 +4,23 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Mounts the design-system gallery at /_ds.
+dev-gallery = []
+
 [dependencies]
+netmap-types = { path = "../netmap-types" }
+nmx-ds = { path = "../nmx-ds" }
+leptos = { workspace = true, features = ["csr"] }
+leptos_router = { workspace = true }
+gloo-net = { workspace = true }
+gloo-timers = { workspace = true }
+gloo-storage = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+js-sys = { workspace = true }
+web-sys = { workspace = true }
+console_error_panic_hook = "0.1"

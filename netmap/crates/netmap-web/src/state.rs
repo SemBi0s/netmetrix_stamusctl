@@ -1,0 +1,269 @@
+//! View state shared by every page and mirrored in the URL query. No web-sys here.
+//!
+//! Query keys: `d` dataset, `a` relative range (`15m|1h|24h|7d`), `ds`/`de` custom
+//! range start/end (RFC 3339 UTC), `proto`, `port`, `sel`. Defaults are omitted.
+
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
+
+pub const LIVE: &str = "live";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dur {
+    M15,
+    H1,
+    H24,
+    D7,
+}
+
+impl Dur {
+    pub const ALL: [Dur; 4] = [Dur::M15, Dur::H1, Dur::H24, Dur::D7];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Dur::M15 => "15m",
+            Dur::H1 => "1h",
+            Dur::H24 => "24h",
+            Dur::D7 => "7d",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Dur::M15 => "15 min",
+            Dur::H1 => "1 h",
+            Dur::H24 => "24 h",
+            Dur::D7 => "7 j",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Option<Dur> {
+        Dur::ALL.into_iter().find(|d| d.key() == k)
+    }
+
+    pub fn duration(self) -> Duration {
+        match self {
+            Dur::M15 => Duration::minutes(15),
+            Dur::H1 => Duration::hours(1),
+            Dur::H24 => Duration::hours(24),
+            Dur::D7 => Duration::days(7),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RangeSel {
+    Last(Dur),
+    Custom {
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewState {
+    pub dataset: String,
+    pub range: RangeSel,
+    pub proto: Option<String>,
+    pub port: Option<u16>,
+    pub selected: Option<String>,
+}
+
+impl Default for ViewState {
+    fn default() -> Self {
+        ViewState {
+            dataset: LIVE.into(),
+            range: RangeSel::Last(Dur::H1),
+            proto: None,
+            port: None,
+            selected: None,
+        }
+    }
+}
+
+fn rfc3339(t: DateTime<Utc>) -> String {
+    t.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b':' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => match u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                Ok(v) => {
+                    out.push(v);
+                    i += 2;
+                }
+                Err(_) => out.push(b'%'),
+            },
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+impl ViewState {
+    pub fn from_query(q: &str) -> ViewState {
+        let mut st = ViewState::default();
+        let (mut ds, mut de) = (None, None);
+        for pair in q.trim_start_matches('?').split('&') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            let v = decode(v);
+            if v.is_empty() {
+                continue;
+            }
+            match k {
+                "d" => st.dataset = v,
+                "a" => {
+                    if let Some(d) = Dur::from_key(&v) {
+                        st.range = RangeSel::Last(d);
+                    }
+                }
+                "ds" => ds = DateTime::parse_from_rfc3339(&v).ok().map(|t| t.to_utc()),
+                "de" => de = DateTime::parse_from_rfc3339(&v).ok().map(|t| t.to_utc()),
+                "proto" => st.proto = Some(v),
+                "port" => st.port = v.parse().ok(),
+                "sel" => st.selected = Some(v),
+                _ => {}
+            }
+        }
+        if let (Some(from), Some(to)) = (ds, de)
+            && from <= to
+        {
+            st.range = RangeSel::Custom { from, to };
+        }
+        st
+    }
+
+    pub fn to_query(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.dataset != LIVE {
+            parts.push(format!("d={}", encode(&self.dataset)));
+        }
+        match &self.range {
+            RangeSel::Last(Dur::H1) => {}
+            RangeSel::Last(d) => parts.push(format!("a={}", d.key())),
+            RangeSel::Custom { from, to } => {
+                parts.push(format!("ds={}", encode(&rfc3339(*from))));
+                parts.push(format!("de={}", encode(&rfc3339(*to))));
+            }
+        }
+        if let Some(p) = &self.proto {
+            parts.push(format!("proto={}", encode(p)));
+        }
+        if let Some(p) = self.port {
+            parts.push(format!("port={p}"));
+        }
+        if let Some(s) = &self.selected {
+            parts.push(format!("sel={}", encode(s)));
+        }
+        parts.join("&")
+    }
+
+    /// Absolute time window for API calls.
+    pub fn window(&self, now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+        match &self.range {
+            RangeSel::Last(d) => (now - d.duration(), now),
+            RangeSel::Custom { from, to } => (*from, *to),
+        }
+    }
+
+    /// Query string sent to the server (`dataset`, `from`, `to`, `proto`, `port`).
+    pub fn api_query(&self, now: DateTime<Utc>) -> String {
+        let (from, to) = self.window(now);
+        let mut q = format!(
+            "dataset={}&from={}&to={}",
+            encode(&self.dataset),
+            encode(&rfc3339(from)),
+            encode(&rfc3339(to))
+        );
+        if let Some(p) = &self.proto {
+            q.push_str(&format!("&proto={}", encode(p)));
+        }
+        if let Some(p) = self.port {
+            q.push_str(&format!("&port={p}"));
+        }
+        q
+    }
+
+    pub fn auto_refresh(&self) -> bool {
+        matches!(self.range, RangeSel::Last(_))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn query_roundtrip() {
+        let t1 = Utc.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap();
+        let t2 = Utc.with_ymd_and_hms(2026, 12, 2, 9, 30, 15).unwrap();
+        let states = [
+            ViewState::default(),
+            ViewState {
+                dataset: "sensor-2".into(),
+                range: RangeSel::Last(Dur::D7),
+                proto: Some("dns".into()),
+                port: Some(443),
+                selected: Some("10.0.0.1".into()),
+            },
+            ViewState {
+                dataset: "a b&c=d".into(),
+                range: RangeSel::Custom { from: t1, to: t2 },
+                proto: None,
+                port: Some(0),
+                selected: Some("fe80::1".into()),
+            },
+        ];
+        for s in states {
+            assert_eq!(ViewState::from_query(&s.to_query()), s);
+        }
+    }
+
+    #[test]
+    fn defaults_when_query_empty() {
+        let s = ViewState::from_query("");
+        assert_eq!(s.dataset, "live");
+        assert_eq!(s.range, RangeSel::Last(Dur::H1));
+        assert_eq!((s.proto, s.port, s.selected), (None, None, None));
+        assert_eq!(ViewState::from_query("?"), ViewState::default());
+        assert_eq!(ViewState::default().to_query(), "");
+    }
+
+    #[test]
+    fn invalid_query_values_fall_back() {
+        let s = ViewState::from_query("a=banana&port=99999&ds=2026-13-45&de=x");
+        assert_eq!(s.range, RangeSel::Last(Dur::H1));
+        assert_eq!(s.port, None);
+    }
+
+    #[test]
+    fn api_query_resolves_relative_range() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 9, 12, 0, 0).unwrap();
+        let q = ViewState::default().api_query(now);
+        assert_eq!(
+            q,
+            "dataset=live&from=2026-12-09T11:00:00Z&to=2026-12-09T12:00:00Z"
+        );
+    }
+}
