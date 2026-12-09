@@ -1,8 +1,9 @@
-//! Drawing of one frame (Canvas 2D). Called by `Ctx::draw` once the
+//! Drawing of one frame (Canvas 2D). Called by the engine once the
 //! canvas is cleared and scaled for the device pixel ratio; all coordinates
 //! here are CSS pixels.
 
-use super::{ALERT_WORD, Engine, MAX_LABELS, MAX_LABELS_COMPACT, Target};
+use super::{ALERT_WORD, Graph, MAX_LABELS, MAX_LABELS_COMPACT, Target};
+use crate::canvas::engine::Stage;
 use crate::canvas::labels::{self, Candidate, Priority};
 use crate::canvas::view::size_scale;
 use std::f64::consts::TAU;
@@ -12,18 +13,18 @@ use web_sys::CanvasRenderingContext2d;
 /// Radius of the pinned-node marker, CSS px.
 const PIN_MARK_R: f64 = 3.0;
 
-pub(super) fn scene(e: &mut Engine, g: &CanvasRenderingContext2d) {
+pub(super) fn scene(e: &mut Graph, st: &Stage, g: &CanvasRenderingContext2d) {
     let n = e.model.nodes.len();
-    let view = e.view;
+    let view = st.view;
     let zoom = view.zoom();
     let ss = size_scale(zoom);
-    let (w, h) = (e.w, e.h);
+    let (w, h) = (st.w, st.h);
     let mut screen = std::mem::take(&mut e.screen);
     screen.clear();
     screen
         .extend((0..n).map(|i| view.to_screen(f64::from(e.xy[2 * i]), f64::from(e.xy[2 * i + 1]))));
     let model = &e.model;
-    let pal = &e.palette;
+    let pal = &st.palette;
     let radius = |i: usize| f64::from(model.nodes[i].radius) * ss;
     let visible =
         |(x, y): (f64, f64), r: f64| x + r >= 0.0 && x - r <= w && y + r >= 0.0 && y - r <= h;

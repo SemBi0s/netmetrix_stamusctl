@@ -1,8 +1,10 @@
 //! Graph canvas: pure helpers (view transform, hit-testing, label culling,
 //! colours, saved positions, worker protocol) with native tests, plus the
-//! thin web glue (`graph_view`, `worker_bridge`).
+//! thin web glue (`engine` shared by `graph_view` and `networks_view`,
+//! `worker_bridge`).
 
 pub mod bridge_state;
+pub mod engine;
 pub mod graph_view;
 pub mod hit;
 pub mod labels;
