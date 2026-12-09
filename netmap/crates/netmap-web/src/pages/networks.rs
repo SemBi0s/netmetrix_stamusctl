@@ -130,7 +130,7 @@ pub fn NetworksPage() -> impl IntoView {
         match res {
             Ok(mut t) => {
                 top_err.set(None);
-                t.sort_by_key(|x| x.rank);
+                t.sort_unstable_by_key(|x| x.rank);
                 if top_rows.get_untracked() != t {
                     top_rows.set(t);
                 }

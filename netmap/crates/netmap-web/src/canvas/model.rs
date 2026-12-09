@@ -260,7 +260,7 @@ pub fn demo_graph(n: usize, m: usize, seed: u64) -> GraphResponse {
         .collect();
 
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| bytes[b].cmp(&bytes[a]).then(a.cmp(&b)));
+    order.sort_unstable_by(|&a, &b| bytes[b].cmp(&bytes[a]).then(a.cmp(&b)));
     let mut rank = vec![None; n];
     for (r, &i) in order.iter().take(TOP_RANKS as usize).enumerate() {
         rank[i] = Some(r as u32 + 1);

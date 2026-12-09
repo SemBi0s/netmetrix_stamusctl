@@ -5,7 +5,6 @@ use crate::i18n::{fmt_bytes, fmt_count, fmt_time_local};
 use crate::state::ViewState;
 use netmap_layout::sankey::{self, SLink, SankeyLayout};
 use netmap_types::FlowPath;
-use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 pub use super::graphe_vm::{TOP_LIMIT, eyebrow, fetch_state};

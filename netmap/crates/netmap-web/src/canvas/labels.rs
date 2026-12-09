@@ -57,7 +57,7 @@ pub fn cull(mut cands: Vec<Candidate>, w: f64, h: f64, zoom: f64, max: usize) ->
         let visible = c.x + c.r >= 0.0 && c.x - c.r <= w && c.y + c.r >= 0.0 && c.y - c.r <= h;
         visible && (c.priority > Priority::Normal || c.r >= min_r)
     });
-    cands.sort_by(|a, b| {
+    cands.sort_unstable_by(|a, b| {
         b.priority
             .cmp(&a.priority)
             .then(b.r.total_cmp(&a.r))

@@ -156,7 +156,7 @@ pub fn top_pairs(groups: &[NetGroup], edges: &[GroupEdge], limit: usize) -> Vec<
             flows,
         })
         .collect();
-    pairs.sort_by(|x, y| (Reverse(x.bytes), &x.title).cmp(&(Reverse(y.bytes), &y.title)));
+    pairs.sort_unstable_by(|x, y| (Reverse(x.bytes), &x.title).cmp(&(Reverse(y.bytes), &y.title)));
     pairs.truncate(limit);
     pairs
 }
@@ -243,7 +243,7 @@ pub struct HostRow {
 /// how many were left out.
 pub fn host_rows(hosts: &[GraphNode], max: usize) -> (Vec<HostRow>, usize) {
     let mut v: Vec<&GraphNode> = hosts.iter().collect();
-    v.sort_by(|a, b| (Reverse(a.bytes), &a.id).cmp(&(Reverse(b.bytes), &b.id)));
+    v.sort_unstable_by(|a, b| (Reverse(a.bytes), &a.id).cmp(&(Reverse(b.bytes), &b.id)));
     let hidden = v.len().saturating_sub(max);
     v.truncate(max);
     let rows = v
@@ -369,7 +369,7 @@ pub fn fixture() -> Fixture {
         })
         .collect::<Vec<_>>();
     let mut top = top;
-    top.sort_by_key(|t| t.rank);
+    top.sort_unstable_by_key(|t| t.rank);
     Fixture { overview, top }
 }
 

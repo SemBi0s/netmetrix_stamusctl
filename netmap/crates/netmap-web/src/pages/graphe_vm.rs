@@ -228,7 +228,7 @@ pub fn fixture() -> (GraphResponse, Vec<TopTalker>) {
             })
         })
         .collect();
-    top.sort_by_key(|t| t.rank);
+    top.sort_unstable_by_key(|t| t.rank);
     (g, top)
 }
 

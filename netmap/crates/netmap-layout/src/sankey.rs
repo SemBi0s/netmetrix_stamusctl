@@ -80,7 +80,7 @@ pub fn layout(paths: &[(String, String, String, f64)], height: f32, node_gap: f3
     // sums must not depend on it.
     let links: [Vec<((usize, usize), f64)>; 2] = links.map(|map| {
         let mut list: Vec<_> = map.into_iter().collect();
-        list.sort_by_key(|&(key, _)| key);
+        list.sort_unstable_by_key(|&(key, _)| key);
         list
     });
 
@@ -100,7 +100,7 @@ pub fn layout(paths: &[(String, String, String, f64)], height: f32, node_gap: f3
     for c in 0..3 {
         let value = |i: usize| inflow[c][i].max(outflow[c][i]);
         let mut o: Vec<usize> = (0..ids[c].len()).collect();
-        o.sort_by(|&a, &b| {
+        o.sort_unstable_by(|&a, &b| {
             value(b)
                 .total_cmp(&value(a))
                 .then_with(|| ids[c][a].cmp(ids[c][b]))
@@ -152,7 +152,7 @@ pub fn layout(paths: &[(String, String, String, f64)], height: f32, node_gap: f3
             .iter()
             .map(|&((a, b), v)| (rank[col][a], rank[col + 1][b], v))
             .collect();
-        list.sort_by_key(|x| (x.0, x.1));
+        list.sort_unstable_by_key(|x| (x.0, x.1));
         let mut from_cursor: Vec<f64> = columns[col].iter().map(|n| f64::from(n.y0)).collect();
         let mut to_cursor: Vec<f64> = columns[col + 1].iter().map(|n| f64::from(n.y0)).collect();
         let mut y_from = vec![0.0f64; list.len()];
@@ -161,7 +161,7 @@ pub fn layout(paths: &[(String, String, String, f64)], height: f32, node_gap: f3
             from_cursor[a] += v * scale;
         }
         let mut by_target: Vec<usize> = (0..list.len()).collect();
-        by_target.sort_by_key(|&k| (list[k].1, list[k].0));
+        by_target.sort_unstable_by_key(|&k| (list[k].1, list[k].0));
         let mut y_to = vec![0.0f64; list.len()];
         for k in by_target {
             let (_, b, v) = list[k];

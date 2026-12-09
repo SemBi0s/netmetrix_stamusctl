@@ -61,7 +61,7 @@ pub struct PlacedBox {
 /// Internal groups by bytes desc (ties by id), then the others likewise.
 fn sorted(groups: &[NetGroup], internal: bool) -> Vec<&NetGroup> {
     let mut v: Vec<&NetGroup> = groups.iter().filter(|g| g.internal == internal).collect();
-    v.sort_by(|a, b| (Reverse(a.bytes), &a.id).cmp(&(Reverse(b.bytes), &b.id)));
+    v.sort_unstable_by(|a, b| (Reverse(a.bytes), &a.id).cmp(&(Reverse(b.bytes), &b.id)));
     v
 }
 
