@@ -195,6 +195,18 @@ CREATE TABLE IF NOT EXISTS datasets (
     sealed_at   TIMESTAMPTZ
 );
 
+-- Parquet parts that count (spec §5.2): a part on disk but not listed here is
+-- an unfinished export (its rows are still hot) and is deleted at open.
+-- `file` is relative to the data dir; `dataset` is the original id.
+CREATE TABLE IF NOT EXISTS archive_parts (
+    table_name VARCHAR NOT NULL,
+    dataset    VARCHAR NOT NULL,
+    day        DATE NOT NULL,
+    file       VARCHAR PRIMARY KEY,
+    rows       UBIGINT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS ingest_state (
     path       VARCHAR PRIMARY KEY,
     inode      UBIGINT NOT NULL,

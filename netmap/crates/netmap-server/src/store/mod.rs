@@ -10,6 +10,9 @@ use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use duckdb::types::{TimeUnit, Value};
 use duckdb::{Appender, Config, Connection, OptionalExt, appender_params_from_iter, params};
 
+mod archive;
+pub use archive::{HOST_RETENTION_DAYS, Retention, dataset_dir_name};
+
 use crate::eve::Event;
 pub use crate::rollup::{ConvRow, DatasetUpsert, HostRow, HostUpsert, NameUpsert, RollupDelta};
 
@@ -41,6 +44,8 @@ pub struct Batch {
 
 pub struct Store {
     conn: Connection,
+    /// Holds `netmap.duckdb` and the Parquet archive (see [`archive`]).
+    data_dir: PathBuf,
 }
 
 impl Store {
@@ -63,7 +68,12 @@ impl Store {
         conn.execute_batch("SET GLOBAL TimeZone = 'UTC';")
             .context("setting TimeZone")?;
         conn.execute_batch(SCHEMA).context("applying schema")?;
-        Ok(Store { conn })
+        // Drop parts a crash left unlisted, then point the views at the rest.
+        archive::startup(&conn, &cfg.data_dir).context("checking the Parquet archive")?;
+        Ok(Store {
+            conn,
+            data_dir: cfg.data_dir.clone(),
+        })
     }
 
     /// A new connection to the same database, for queries.
@@ -384,14 +394,27 @@ fn upsert_datasets(conn: &Connection, rows: &[DatasetUpsert], now: DateTime<Utc>
            first_event = least(first_event, EXCLUDED.first_event),
            last_event  = greatest(last_event, EXCLUDED.last_event),
            flows       = flows + EXCLUDED.flows,
-           events      = events + EXCLUDED.events",
+           events      = events + EXCLUDED.events,
+           imported_at = CASE WHEN EXCLUDED.kind = 'live' THEN datasets.imported_at
+                              ELSE EXCLUDED.imported_at END,
+           sealed_at   = NULL",
     )?;
     for d in rows {
+        // `imported_at` is the time of the latest batch for a replay: a
+        // re-import (same file name) restarts its retention and reopens it
+        // (`sealed_at = NULL`) until `seal_idle_replays` archives the new rows.
+        // Live `last_event` is capped at now + 5 min (clock skew); replays
+        // keep their own (possibly future) timestamps.
+        let mut last = d.last_event;
+        if d.kind.as_deref() == Some("live") {
+            last = last.min(now + MAX_FUTURE);
+        }
+        let first = d.first_event.min(last);
         st.execute(params![
             d.id,
             text(&d.kind),
-            ts(d.first_event),
-            ts(d.last_event),
+            ts(first),
+            ts(last),
             ts(now),
             d.flows,
             d.events
