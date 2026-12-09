@@ -218,15 +218,13 @@ pub enum Listing<T> {
 }
 
 impl<T: DeserializeOwned> Listing<T> {
-    /// `{"retained_days": n}` or `{"notice": {"retained_days": n}}` (also next to
-    /// an empty page) is the raw-retention notice; anything else is the data.
+    /// Exactly `{"retained_days": n}` (a `RawNotice`, no other key) is the
+    /// raw-retention notice; anything else is the data.
     pub fn from_value(v: serde_json::Value) -> Result<Listing<T>, ApiError> {
-        let days = v
-            .get("retained_days")
-            .or_else(|| v.get("notice").and_then(|n| n.get("retained_days")))
-            .and_then(|d| d.as_u64());
-        if let Some(d) = days {
-            return Ok(Listing::Raw(d.min(u64::from(u32::MAX)) as u32));
+        if v.as_object().is_some_and(|o| o.len() == 1)
+            && let Ok(n) = serde_json::from_value::<netmap_types::RawNotice>(v.clone())
+        {
+            return Ok(Listing::Raw(n.retained_days));
         }
         serde_json::from_value(v)
             .map(Listing::Data)
@@ -276,12 +274,14 @@ pub fn flows_path(ip: &str, base: &str, cursor: Option<&str>) -> String {
     host_api(ip, &s)
 }
 
-/// Absolute CSV link: same filters, whole list.
+/// Absolute CSV link of a first-page query (`base`): same window, same filters.
+pub fn flows_csv_for(ip: &str, base: &str) -> String {
+    format!("{BASE}{}&format=csv", flows_path(ip, base, None))
+}
+
+/// Same, for a state and a clock (before the table has a window of its own).
 pub fn flows_csv_url(ip: &str, st: &ViewState, now: DateTime<Utc>) -> String {
-    format!(
-        "{BASE}{}&format=csv",
-        flows_path(ip, &flows_query(st, now), None)
-    )
+    flows_csv_for(ip, &flows_query(st, now))
 }
 
 /// Peer filter draft: empty = no filter, an IP in any form = its canonical text.
@@ -309,16 +309,17 @@ pub fn parse_proto_draft(s: &str) -> Option<String> {
 }
 
 /// Identity of a flow row, to never show one twice.
-pub fn flow_key(r: &FlowRow) -> String {
-    format!(
-        "{}|{}|{}|{:?}|{}|{:?}|{}",
+pub type FlowKey = (i64, i64, String, Option<u16>, String, Option<u16>, String);
+
+pub fn flow_key(r: &FlowRow) -> FlowKey {
+    (
         r.ts_start.timestamp_micros(),
         r.ts_end.timestamp_micros(),
-        r.src_ip,
+        r.src_ip.clone(),
         r.src_port,
-        r.dst_ip,
+        r.dst_ip.clone(),
         r.dst_port,
-        r.proto
+        r.proto.clone(),
     )
 }
 
@@ -357,7 +358,7 @@ impl FlowsList {
             return None;
         }
         let prev = self.next_cursor.take();
-        let mut seen: std::collections::HashSet<String> = self.rows.iter().map(flow_key).collect();
+        let mut seen: std::collections::HashSet<FlowKey> = self.rows.iter().map(flow_key).collect();
         let mut added = 0;
         for r in page.rows {
             if seen.insert(flow_key(&r)) {
@@ -679,7 +680,7 @@ mod tests {
     use super::*;
     use crate::state::{FlowDir, FlowFilters, RangeSel};
     use chrono::{Duration, TimeZone};
-    use netmap_types::{AlertSeen, NameSeen, RawNotice};
+    use netmap_types::{AlertSeen, HostServices, Peer};
 
     fn t(h: u32, m: u32, s: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 9, h, m, s).unwrap()
@@ -926,11 +927,21 @@ mod tests {
             Listing::<FlowPage>::from_value(v).unwrap(),
             Listing::Raw(30)
         );
-        let v = serde_json::json!({"rows": [], "next_cursor": null, "total": 0, "notice": {"retained_days": 7}});
-        assert_eq!(Listing::<FlowPage>::from_value(v).unwrap(), Listing::Raw(7));
-        let v = serde_json::json!({"notice": RawNotice { retained_days: 30 }});
+        // Only the exact notice counts: other shapes are data (or unreadable).
+        for v in [
+            serde_json::json!({"notice": {"retained_days": 30}}),
+            serde_json::json!({"retained_days": 30, "rows": []}),
+            serde_json::json!({"retained_days": "30"}),
+        ] {
+            assert!(Listing::<FlowPage>::from_value(v).is_err());
+        }
+        let v = serde_json::json!({"retained_days": 30});
         assert_eq!(
-            Listing::<Vec<NameSeen>>::from_value(v).unwrap(),
+            Listing::<HostServices>::from_value(v.clone()).unwrap(),
+            Listing::Raw(30)
+        );
+        assert_eq!(
+            Listing::<Vec<Peer>>::from_value(v).unwrap(),
             Listing::Raw(30)
         );
         assert_eq!(raw_text(30), "Détail conservé 30 jours");
@@ -1012,6 +1023,11 @@ mod tests {
         assert_eq!(
             flows_csv_url("fe80::1", &st, now),
             format!("{BASE}/hosts/fe80%3A%3A1/flows?{WIN}&dir=out&port=22&format=csv")
+        );
+        // The link of a loaded table reuses the table's own window, not a new clock.
+        assert_eq!(
+            flows_csv_for("10.0.0.1", "dataset=live&from=A&to=B&port=22"),
+            format!("{BASE}/hosts/10.0.0.1/flows?dataset=live&from=A&to=B&port=22&format=csv")
         );
         let csv = flows_csv_url("10.0.0.1", &st_with(FlowFilters::default()), now);
         assert!(!csv.contains("cursor"));

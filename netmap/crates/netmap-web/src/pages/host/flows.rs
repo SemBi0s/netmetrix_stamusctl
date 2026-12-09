@@ -106,11 +106,19 @@ pub fn FlowsCard(
         }
     };
 
+    // The export covers the window the table shows (its own first-page query).
     let csv = {
         let ip = ip.clone();
         move || {
             app.tick.track();
-            vm::flows_csv_url(&ip, &app.state.get(), api::now())
+            let base = flows.with(|l| match l {
+                Load::Ready(l) if !l.base.is_empty() => Some(l.base.clone()),
+                _ => None,
+            });
+            match base {
+                Some(b) => vm::flows_csv_for(&ip, &b),
+                None => vm::flows_csv_url(&ip, &app.state.get(), api::now()),
+            }
         }
     };
 

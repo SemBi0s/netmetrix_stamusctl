@@ -1,18 +1,22 @@
 //! "Principaux pairs" and the two services tables.
 
-use super::{HostLink, Res, loaded, none_line};
+use super::{HostLink, Res, loaded, none_line, raw_line};
 use crate::i18n::{fmt_bytes, fmt_count};
-use crate::pages::host_vm::{self as vm, Load};
+use crate::pages::host_vm::{self as vm, Listing, Load};
 use leptos::prelude::*;
 use netmap_types::{HostServices, Peer, ServiceUse};
 
 #[component]
 pub fn PeersCard(
-    #[prop(into)] peers: Signal<Load<Vec<Peer>>>,
+    #[prop(into)] peers: Signal<Load<Listing<Vec<Peer>>>>,
     retry: Callback<Res>,
 ) -> impl IntoView {
     view! {
-        {move || loaded(peers.get(), Res::Peers, retry, |rows| {
+        {move || loaded(peers.get(), Res::Peers, retry, |l| {
+            let rows = match l {
+                Listing::Raw(d) => return raw_line(d),
+                Listing::Data(rows) => rows,
+            };
             if rows.is_empty() {
                 return none_line("Aucun pair sur cette période.");
             }
@@ -62,12 +66,16 @@ fn peer_row(p: Peer) -> impl IntoView {
 /// `client`: services the host uses; otherwise the ones it answers.
 #[component]
 pub fn ServicesCard(
-    #[prop(into)] services: Signal<Load<HostServices>>,
+    #[prop(into)] services: Signal<Load<Listing<HostServices>>>,
     client: bool,
     retry: Callback<Res>,
 ) -> impl IntoView {
     view! {
-        {move || loaded(services.get(), Res::Services, retry, |s| {
+        {move || loaded(services.get(), Res::Services, retry, |l| {
+            let s = match l {
+                Listing::Raw(d) => return raw_line(d),
+                Listing::Data(s) => s,
+            };
             let rows = if client { s.as_client } else { s.as_server };
             if rows.is_empty() {
                 return none_line(if client { "Aucun service utilisé." } else { "Aucun service rendu." });

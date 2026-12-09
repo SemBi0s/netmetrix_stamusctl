@@ -59,8 +59,8 @@ pub struct HostData {
     pub summary: Signal<Load<HostSummary>>,
     pub timeline: Signal<Load<TimelineResponse>>,
     pub neighbours: Signal<Load<GraphResponse>>,
-    pub peers: Signal<Load<Vec<Peer>>>,
-    pub services: Signal<Load<HostServices>>,
+    pub peers: Signal<Load<Listing<Vec<Peer>>>>,
+    pub services: Signal<Load<Listing<HostServices>>>,
     pub names: Signal<Load<Listing<Vec<NameSeen>>>>,
     pub alerts: Signal<Load<Listing<Vec<AlertSeen>>>>,
     pub files: Signal<Load<Listing<Vec<FileSeen>>>>,
@@ -98,13 +98,27 @@ pub fn HostPage() -> impl IntoView {
 type Raw = Load<serde_json::Value>;
 
 /// A refresh that fails keeps the data on screen; only a first failure shows.
-fn use_raw(app: AppCtx, fetch: Memo<ViewState>, retry: RwSignal<u32>, path: String) -> Signal<Raw> {
+///
+/// `skip` holds a card back (unknown host: nothing else is worth asking).
+fn use_raw(
+    app: AppCtx,
+    fetch: Memo<ViewState>,
+    retry: RwSignal<u32>,
+    skip: Signal<bool>,
+    path: String,
+) -> Signal<Raw> {
     let res = LocalResource::new(move || {
         app.tick.track();
         retry.track();
+        let skip = skip.get();
         let st = fetch.get();
         let path = path.clone();
-        async move { api::get::<serde_json::Value>(&path, &st).await }
+        async move {
+            if skip {
+                return Ok(serde_json::Value::Null);
+            }
+            api::get::<serde_json::Value>(&path, &st).await
+        }
     });
     let out = RwSignal::new(Load::Loading);
     Effect::new(move |_| {
@@ -143,25 +157,51 @@ fn HostLoader(ip: String) -> impl IntoView {
     let retries: [RwSignal<u32>; RES_COUNT] = std::array::from_fn(|_| RwSignal::new(0));
     let r = move |res: Res| retries[res as usize];
 
-    let raw = |res: Res, suffix: &str| use_raw(app, fetch, r(res), vm::host_api(&ip, suffix));
-    let summary = typed::<HostSummary>(raw(Res::Summary, ""));
+    let sum_raw = use_raw(
+        app,
+        fetch,
+        r(Res::Summary),
+        Signal::stored(false),
+        vm::host_api(&ip, ""),
+    );
+    let summary = typed::<HostSummary>(sum_raw);
+    // 404 on the summary: the other cards are never asked.
+    let unknown = Memo::new(move |_| sum_raw.with(|s| matches!(s, Load::NotFound)));
+    let raw = |res: Res, suffix: &str| {
+        use_raw(
+            app,
+            fetch,
+            r(res),
+            unknown.into(),
+            vm::host_api(&ip, suffix),
+        )
+    };
     let timeline = typed::<TimelineResponse>(raw(Res::Timeline, "/timeline?step=auto"));
     let neighbours = typed::<GraphResponse>(raw(
         Res::Neighbours,
         &format!("/neighbours?limit={}", vm::NEIGHBOURS_LIMIT),
     ));
-    let peers = typed::<Vec<Peer>>(raw(
+    let peers = typed_list::<Vec<Peer>>(raw(
         Res::Peers,
         &format!("/peers?limit={}", vm::PEERS_LIMIT),
     ));
-    let services = typed::<HostServices>(raw(Res::Services, "/services"));
+    let services = typed_list::<HostServices>(raw(Res::Services, "/services"));
     let names = typed_list::<Vec<NameSeen>>(raw(Res::Names, "/names"));
     let alerts = typed_list::<Vec<AlertSeen>>(raw(Res::Alerts, "/alerts"));
     let files = typed_list::<Vec<FileSeen>>(raw(Res::Files, "/files"));
 
     // Flows: first page on a key change (window or filters), then keyset pages
     // on demand. No 30 s refresh: it would drop the pages already appended.
-    let flows_key = Memo::new(move |_| (fetch.get(), app.state.with(|s| s.flows.clone())));
+    // The key is the window and the flow filters only: the global proto/port
+    // are not sent to this table, so changing them must not reset the pages.
+    let flows_key = Memo::new(move |_| {
+        let st = ViewState {
+            proto: None,
+            port: None,
+            ..fetch.get()
+        };
+        (st, app.state.with(|s| s.flows.clone()))
+    });
     let flows = RwSignal::new(Load::<FlowsList>::Loading);
     let more = RwSignal::new(More::Idle);
     let flows_res = LocalResource::new({
@@ -169,6 +209,7 @@ fn HostLoader(ip: String) -> impl IntoView {
         move || {
             retries[Res::Flows as usize].track();
             let key = flows_key.get();
+            let skip = unknown.get();
             let st = ViewState {
                 flows: key.1.clone(),
                 ..key.0.clone()
@@ -176,6 +217,9 @@ fn HostLoader(ip: String) -> impl IntoView {
             let base = vm::flows_query(&st, api::now());
             let path = vm::flows_path(&ip, &base, None);
             async move {
+                if skip {
+                    return (key, Ok(FlowsList::default()));
+                }
                 let res = api::get_plain::<serde_json::Value>(&path)
                     .await
                     .and_then(Listing::<FlowPage>::from_value)
@@ -186,6 +230,7 @@ fn HostLoader(ip: String) -> impl IntoView {
     });
     Effect::new(move |_| {
         flows_key.track();
+        retries[Res::Flows as usize].track();
         flows.set(Load::Loading);
         more.set(More::Idle);
     });
@@ -224,6 +269,10 @@ fn HostLoader(ip: String) -> impl IntoView {
                     let base = base.clone();
                     move || flows.with_untracked(|l| matches!(l, Load::Ready(l) if l.base == base))
                 };
+                // The filters may have changed meanwhile: a late answer is dropped.
+                if !same() {
+                    return;
+                }
                 match res {
                     Ok(Listing::Data(page)) => {
                         flows.update(|l| {
@@ -234,8 +283,7 @@ fn HostLoader(ip: String) -> impl IntoView {
                         more.set(More::Idle);
                     }
                     Ok(Listing::Raw(_)) => more.set(More::Idle),
-                    Err(e) if same() => more.set(More::Error(e.message())),
-                    Err(_) => {}
+                    Err(e) => more.set(More::Error(e.message())),
                 }
             });
         }

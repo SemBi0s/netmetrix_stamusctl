@@ -34,6 +34,8 @@ fn Chart(timeline: Signal<Load<TimelineResponse>>) -> impl IntoView {
     });
     let geom = Memo::new(move |_| tl.with(|t| vm::timeline_geom(&t.points, t.step_secs)));
     let active = RwSignal::new(None::<usize>);
+    // The tip is announced only when the keyboard moves it, not on pointer hover.
+    let kbd = RwSignal::new(false);
     let len = move || tl.with(|t| t.points.len());
     let tip = move || {
         active
@@ -69,7 +71,10 @@ fn Chart(timeline: Signal<Load<TimelineResponse>>) -> impl IntoView {
                 let on = move || active.get() == Some(i);
                 view! {
                     <g
-                        on:mouseenter=move |_| active.set(Some(i))
+                        on:mouseenter=move |_| {
+                            kbd.set(false);
+                            active.set(Some(i));
+                        }
                         on:mouseleave=move |_| active.set(None)
                     >
                         <rect class="tl__slot" class:tl__slot--on=on x=b.sx y="0" width=b.sw height=vm::TL_H />
@@ -85,12 +90,13 @@ fn Chart(timeline: Signal<Load<TimelineResponse>>) -> impl IntoView {
             class="tl"
             tabindex="0"
             role="group"
-            aria-label="Trafic dans le temps. Flèches gauche et droite pour parcourir les intervalles, Origine et Fin pour les extrémités, Échap pour quitter."
+            aria-label="Trafic dans le temps. Flèches gauche et droite pour parcourir les intervalles, Début et Fin pour les extrémités, Échap pour quitter."
             on:keydown=move |ev| {
                 let k = ev.key();
                 if matches!(k.as_str(), "ArrowLeft" | "ArrowRight" | "Home" | "End") {
                     ev.prevent_default();
                 }
+                kbd.set(true);
                 let cur = active.get_untracked();
                 let next = vm::step_index(cur, &k, len());
                 if next != cur {
@@ -108,7 +114,7 @@ fn Chart(timeline: Signal<Load<TimelineResponse>>) -> impl IntoView {
                 <line class="tl__axis" x1="0" x2=vm::TL_W y1=vm::TL_H / 2.0 y2=vm::TL_H / 2.0 />
                 {slots}
             </svg>
-            <div class="tl__tip" style=tip_left role="status" aria-live="polite">
+            <div class="tl__tip" style=tip_left role="status" aria-live=move || if kbd.get() { "polite" } else { "off" }>
                 {tip}
             </div>
             <div class="tl__labels">

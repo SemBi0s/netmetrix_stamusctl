@@ -122,6 +122,7 @@
 .host-head__meta { margin-left: auto; text-align: right; font-size: 13px; color: var(--text-muted); }
 .host-head__meta p { margin: 0 0 2px; }
 .host-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 14px; }
+.host-kpis > .loading-bar, .host-kpis > .host-err { grid-column: 1 / -1; }
 .host-kpis .nmx-metric__delta--ok, .host-kpis .nmx-metric__delta--crit { color: var(--text-muted); }
 .host-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 14px; }
 .host-panel { min-width: 0; }
@@ -131,7 +132,7 @@
 @media (max-width: 1000px) { .host-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } .span-3, .span-4, .span-6, .span-8 { grid-column: span 12; } .host-head__meta { margin-left: 0; text-align: left; } }
 .host-err { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .host-none { margin: 0; font-size: 13px; color: var(--text-muted); }
-.host-link { color: var(--accent-strong, var(--text-strong)); }
+.host-link { color: var(--accent); text-decoration: underline; }
 .flow-self { color: var(--text-strong); font-weight: 600; }
 .host-panel .graph-view--compact { height: 240px; }
 
@@ -152,7 +153,7 @@
 .tl__slot--on { fill: var(--accent-soft); }
 .tl__up { fill: var(--text-strong); }
 .tl__down { fill: var(--nmx-green-600); }
-.tl__tip { position: absolute; top: 0; transform: translateX(-50%); padding: 3px 8px; border-radius: 6px; font-size: 12px; white-space: nowrap; background: var(--surface-raised); border: 1px solid var(--border-default); color: var(--text-strong); box-shadow: 0 4px 12px rgba(0,0,0,.14); pointer-events: none; font-family: var(--font-mono); }
+.tl__tip { position: absolute; top: 0; transform: translateX(-50%); padding: var(--space-1) var(--space-2); border-radius: var(--radius-md); font-size: 12px; white-space: nowrap; background: var(--surface-raised); border: 1px solid var(--border-default); color: var(--text-strong); box-shadow: var(--shadow-md); pointer-events: none; font-family: var(--font-mono); }
 .tl__tip:empty { display: none; }
 .tl__labels { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: 4px; font-size: 12px; color: var(--text-muted); }
 .tl__legend { display: inline-flex; align-items: center; gap: 6px; }
