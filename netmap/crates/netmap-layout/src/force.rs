@@ -265,9 +265,16 @@ impl Layout {
         }
 
         // FA2 adaptive speed (Jacomy et al. 2014, Gephi implementation).
+        // Fixed nodes never move, so they must not steer the speed: their
+        // forces can be huge (held far from equilibrium) and constant.
         let mut total_swing = 0.0f64;
         let mut total_traction = 0.0f64;
+        let mut free = 0usize;
         for i in 0..n {
+            if self.fixed[i] {
+                continue;
+            }
+            free += 1;
             let (f, p) = (self.force[i], self.prev_force[i]);
             let m = self.mass[i] as f64;
             total_swing += m * (((f.0 - p.0).powi(2) + (f.1 - p.1).powi(2)) as f64).sqrt();
@@ -275,8 +282,8 @@ impl Layout {
         }
         // Without a previous force, swing/traction is always exactly 2 and
         // would collapse the speed: adapt only from the second iteration.
-        if self.warm {
-            self.adapt_speed(n, total_swing, total_traction);
+        if self.warm && free > 0 {
+            self.adapt_speed(free, total_swing, total_traction);
         }
         self.warm = true;
 

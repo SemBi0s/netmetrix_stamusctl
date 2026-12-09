@@ -171,6 +171,31 @@ fn all_fixed_means_zero_energy() {
 }
 
 #[test]
+fn fixed_nodes_do_not_drive_the_speed() {
+    // One free node tied to 60 fixed nodes packed on a tiny ring: the fixed
+    // nodes feel huge, constant repulsion. Only free nodes may steer FA2's
+    // adaptive speed, so the free node must still settle smoothly.
+    let n = 61;
+    let nodes: Vec<(String, f32)> = (0..n).map(|i| (format!("n{i}"), 1.0)).collect();
+    let edges: Vec<(usize, usize, f32)> = (1..n).map(|i| (0, i, 1.0)).collect();
+    let mut layout = Layout::new(&nodes, &edges, 4, &HashMap::new());
+    for i in 1..n {
+        let a = i as f32 * 0.1;
+        layout.set_fixed(i, Some((500.0 + 0.5 * a.cos(), 0.5 * a.sin())));
+    }
+    layout.step(60);
+    // Settled within ~25 iterations once fixed nodes are left out of the
+    // speed adaptation; with them it kept jumping by 1–4 units here.
+    let worst = (0..40).map(|_| layout.step(1)).fold(0.0f32, f32::max);
+    let p = layout.positions()[0];
+    assert!(p.0.is_finite() && p.1.is_finite());
+    assert!(
+        worst < 0.01,
+        "free node still jumping by {worst} after 60 steps"
+    );
+}
+
+#[test]
 fn group_bias_clusters() {
     let (nodes, edges) = random_graph(120, 200, 21);
     let groups: Vec<usize> = (0..nodes.len()).map(|i| i % 4).collect();
