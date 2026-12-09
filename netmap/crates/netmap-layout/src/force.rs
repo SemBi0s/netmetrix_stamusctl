@@ -44,6 +44,9 @@ pub struct Layout {
     /// Group index per node (`NONE` = no group); empty when no bias is set.
     groups: Vec<u32>,
     group_count: usize,
+    /// Nodes held in place (e.g. dragged by the user): they exert forces but
+    /// never move.
+    fixed: Vec<bool>,
     prev_force: Vec<(f32, f32)>,
     force: Vec<(f32, f32)>,
     speed: f64,
@@ -144,6 +147,7 @@ impl Layout {
             edges: kept,
             groups: Vec::new(),
             group_count: 0,
+            fixed: vec![false; n],
             prev_force: vec![(0.0, 0.0); n],
             force: vec![(0.0, 0.0); n],
             // FA2 starts at speed 1 and ramps up by 50 % per iteration; seed
@@ -172,6 +176,30 @@ impl Layout {
     /// Current positions, in node order.
     pub fn positions(&self) -> &[(f32, f32)] {
         &self.pos
+    }
+
+    /// Holds node `idx` at `pos` (`Some`) or releases it (`None`). A fixed
+    /// node is moved there immediately, still exerts forces on the others and
+    /// is never displaced by [`Layout::step`]. Out-of-range indices and
+    /// non-finite positions are ignored. Pinned start positions given to
+    /// [`Layout::new`] are only initial: use this to keep a node in place.
+    pub fn set_fixed(&mut self, idx: usize, pos: Option<(f32, f32)>) {
+        let Some(slot) = self.fixed.get_mut(idx) else {
+            return;
+        };
+        match pos {
+            Some((x, y)) if x.is_finite() && y.is_finite() => {
+                *slot = true;
+                self.pos[idx] = (x, y);
+            }
+            Some(_) => {}
+            None => *slot = false,
+        }
+    }
+
+    /// Whether node `idx` is held in place by [`Layout::set_fixed`].
+    pub fn is_fixed(&self, idx: usize) -> bool {
+        self.fixed.get(idx).copied().unwrap_or(false)
     }
 
     /// Assigns a group index to each node (missing entries and `usize::MAX`
@@ -254,6 +282,9 @@ impl Layout {
 
         let mut moved = 0.0f64;
         for i in 0..n {
+            if self.fixed[i] {
+                continue;
+            }
             let (f, p) = (self.force[i], self.prev_force[i]);
             let swing =
                 self.mass[i] as f64 * (((f.0 - p.0).powi(2) + (f.1 - p.1).powi(2)) as f64).sqrt();

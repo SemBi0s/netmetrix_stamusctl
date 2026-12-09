@@ -133,6 +133,44 @@ fn pinned_start_positions_respected() {
 }
 
 #[test]
+fn fixed_nodes_do_not_move() {
+    let (nodes, edges) = random_graph(200, 400, 13);
+    let mut layout = Layout::new(&nodes, &edges, 3, &HashMap::new());
+    layout.step(5);
+    layout.set_fixed(0, Some((123.5, -42.0)));
+    layout.set_fixed(17, Some((0.0, 0.0)));
+    layout.set_fixed(9999, Some((1.0, 1.0))); // out of range: ignored
+    assert_eq!(layout.positions()[0], (123.5, -42.0), "applied immediately");
+    let before: Vec<(f32, f32)> = layout.positions().to_vec();
+    let moved = layout.step(50);
+    assert!(moved > 0.0, "free nodes still move");
+    assert_eq!(layout.positions()[0], (123.5, -42.0));
+    assert_eq!(layout.positions()[17], (0.0, 0.0));
+    assert!(layout.is_fixed(0) && layout.is_fixed(17) && !layout.is_fixed(1));
+    assert_ne!(layout.positions()[1], before[1]);
+
+    // Releasing lets the node move again.
+    layout.set_fixed(0, None);
+    assert!(!layout.is_fixed(0));
+    layout.group_bias(&[]); // reheat
+    layout.step(20);
+    assert_ne!(layout.positions()[0], (123.5, -42.0));
+}
+
+#[test]
+fn all_fixed_means_zero_energy() {
+    // Every node fixed: nothing moves, energy is zero.
+    let (nodes, edges) = random_graph(30, 40, 2);
+    let mut layout = Layout::new(&nodes, &edges, 3, &HashMap::new());
+    let start: Vec<(f32, f32)> = layout.positions().to_vec();
+    for (i, &p) in start.iter().enumerate() {
+        layout.set_fixed(i, Some(p));
+    }
+    assert_eq!(layout.step(10), 0.0);
+    assert_eq!(layout.positions(), &start[..]);
+}
+
+#[test]
 fn group_bias_clusters() {
     let (nodes, edges) = random_graph(120, 200, 21);
     let groups: Vec<usize> = (0..nodes.len()).map(|i| i % 4).collect();
