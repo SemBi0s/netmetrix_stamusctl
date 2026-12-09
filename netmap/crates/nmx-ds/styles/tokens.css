@@ -1,0 +1,265 @@
+/* Netmetrix — generated from tokens.json */
+:root, [data-theme="light"] {
+  --nmx-charcoal: #343536; /* Charbon de marque : wordmark, fonds sombres de marque, bouton secondaire. */
+  --nmx-black: #000000; /* Noir de marque : marque compacte, texte très fort sur fond clair. */
+  --nmx-white: #ffffff; /* Blanc de marque : surface du thème clair, logo blanc sur charbon. */
+  --nmx-green: #84bd46; /* Vert signature : accent principal, CTA, indicateurs actifs. Jamais en texte sur blanc (2,2:1). */
+  --nmx-olive: #729946; /* Vert olive secondaire : survol de l'accent, liens, eyebrows. */
+  --nmx-ink-950: #0f1011; /* Rampe neutre charbon. Fond de page du thème sombre. */
+  --nmx-ink-900: #18191a; /* Rampe neutre charbon. Texte fort (clair) ; fond enfoncé (sombre). */
+  --nmx-ink-800: #202122; /* Rampe neutre charbon. Surface de carte (sombre). */
+  --nmx-ink-700: #2a2b2c; /* Rampe neutre charbon. Texte courant (clair) ; surface surélevée (sombre). */
+  --nmx-ink-600: #343536; /* Rampe neutre charbon. = charbon de marque. Surface inverse, bouton secondaire. */
+  --nmx-ink-500: #4a4c4e; /* Rampe neutre charbon. Texte des badges neutres. */
+  --nmx-ink-400: #6c6f72; /* Rampe neutre charbon. Texte atténué (clair) ; texte discret (sombre). */
+  --nmx-ink-300: #9a9d9f; /* Rampe neutre charbon. Texte discret (clair), bordure forte, point de statut inactif. */
+  --nmx-ink-200: #c8cacc; /* Rampe neutre charbon. Séparateurs appuyés, piste de l'interrupteur éteint. */
+  --nmx-ink-150: #dcdee0; /* Rampe neutre charbon. Bordure par défaut (clair) ; texte courant (sombre). */
+  --nmx-ink-100: #e9eaec; /* Rampe neutre charbon. Bordure subtile (clair), fond des badges neutres. */
+  --nmx-ink-50: #f4f5f6; /* Rampe neutre charbon. Surface enfoncée (clair). */
+  --nmx-ink-25: #fafbfb; /* Rampe neutre charbon. Fond de page (clair). */
+  --nmx-green-800: #455c2a; /* Rampe verte. Vert le plus profond, texte vert sur teinte claire. */
+  --nmx-green-700: #5c7d38; /* Rampe verte. Accent pressé (clair) ; texte des badges accent et des compteurs d'onglet actifs. */
+  --nmx-green-600: #729946; /* Rampe verte. = olive. Survol de l'accent (clair), liens. */
+  --nmx-green-500: #84bd46; /* Rampe verte. = vert signature. Accent. */
+  --nmx-green-400: #9bca67; /* Rampe verte. Survol de l'accent (sombre). */
+  --nmx-green-300: #b7d990; /* Rampe verte. Teinte décorative. */
+  --nmx-green-200: #d4e8bd; /* Rampe verte. Teinte décorative. */
+  --nmx-green-100: #eaf4dc; /* Rampe verte. Accent doux (clair) : fonds de badge, sélection. */
+  --nmx-green-50: #f5faee; /* Rampe verte. Fond vert très léger. */
+  --nmx-success-600: #4f9a2f; /* Statut (observabilité). Texte des badges « ok ». */
+  --nmx-success-500: #62b23c; /* Statut (observabilité). Statut opérationnel (point, delta positif). */
+  --nmx-success-100: #e6f3da; /* Statut (observabilité). Fond des badges « ok ». */
+  --nmx-warning-600: #c9892a; /* Statut (observabilité). Texte des badges « warn ». */
+  --nmx-warning-500: #e5a93c; /* Statut (observabilité). Statut dégradé. */
+  --nmx-warning-100: #fbf0d6; /* Statut (observabilité). Fond des badges « warn ». */
+  --nmx-danger-600: #cf3a3f; /* Statut (observabilité). Texte des badges « crit ». */
+  --nmx-danger-500: #e5484d; /* Statut (observabilité). Statut critique, bouton danger, delta négatif. */
+  --nmx-danger-100: #fbe0e1; /* Statut (observabilité). Fond des badges « crit ». */
+  --surface-page: var(--nmx-ink-25); /* Fond de page. */
+  --surface-card: #ffffff; /* Cartes, panneaux, champs. */
+  --surface-raised: #ffffff; /* Éléments surélevés (menus, popovers). */
+  --surface-sunken: var(--nmx-ink-50); /* Zones enfoncées, pistes, compteurs inactifs. */
+  --surface-inverse: var(--nmx-ink-600); /* Bandeaux inversés (charbon en clair). */
+  --text-strong: var(--nmx-ink-900); /* Titres et valeurs, sur surface-page, surface-card, surface-raised. */
+  --text-body: var(--nmx-ink-700); /* Texte courant sur surface-page et surface-card. */
+  --text-muted: var(--nmx-ink-400); /* Libellés, métadonnées sur surface-card et surface-page (≥ 4,5:1 en clair). */
+  --text-faint: var(--nmx-ink-300); /* Placeholders et texte décoratif uniquement : sous 4,5:1 dans les deux thèmes. */
+  --text-inverse: #ffffff; /* Texte sur surface-inverse. */
+  --text-on-accent: #ffffff; /* Texte sur fond accent. En clair, blanc sur #84bd46 n'atteint que 2,2:1 (valeur source conservée) : réserver aux libellés gras ≥ 14px et préférer accent-contrast. */
+  --border-subtle: var(--nmx-ink-100); /* Séparateurs internes discrets. */
+  --border-default: var(--nmx-ink-150); /* Bordure des cartes et champs. */
+  --border-strong: var(--nmx-ink-300); /* Bouton outline, contours appuyés. */
+  --accent: var(--nmx-green-500); /* Couleur d'action : bouton primaire, onglet actif, interrupteur allumé. */
+  --accent-hover: var(--nmx-green-600); /* Survol de l'accent ; liens et eyebrows. */
+  --accent-pressed: var(--nmx-green-700); /* Accent pressé ; survol des liens. */
+  --accent-soft: var(--nmx-green-100); /* Fonds teintés accent : badges, sélection, compteur d'onglet actif. */
+  --accent-contrast: var(--nmx-ink-900); /* Texte lisible sur fond accent (≥ 7:1). */
+  --focus-ring: rgba(132, 189, 70, 0.55); /* Halo de focus des champs (source : color-mix 55 % / 60 % du vert). Le contour :focus-visible utilise accent, 2px, décalé de 2px. */
+  --status-ok: var(--nmx-success-500); /* Opérationnel : points de statut, deltas favorables. Toujours accompagné d'un libellé. */
+  --status-warn: var(--nmx-warning-500); /* Dégradé. Toujours accompagné d'un libellé. */
+  --status-crit: var(--nmx-danger-500); /* Critique, erreurs de champ, bouton danger. Toujours accompagné d'un libellé. */
+  --shadow-xs: 0 1px 2px rgba(16, 17, 18, 0.06); /* Relief minimal. */
+  --shadow-sm: 0 1px 3px rgba(16, 17, 18, 0.08), 0 1px 2px rgba(16, 17, 18, 0.05); /* Cartes par défaut, boutons secondaires. */
+  --shadow-md: 0 4px 12px rgba(16, 17, 18, 0.08), 0 2px 4px rgba(16, 17, 18, 0.05); /* Cartes mises en avant. */
+  --shadow-lg: 0 12px 28px rgba(16, 17, 18, 0.12), 0 4px 8px rgba(16, 17, 18, 0.06); /* Survol des cartes interactives, menus. */
+  --shadow-xl: 0 24px 56px rgba(16, 17, 18, 0.16); /* Modales. */
+  --shadow-accent: 0 8px 24px rgba(132, 189, 70, 0.30); /* Lueur verte du bouton primaire. */
+  --shadow-inset: inset 0 1px 2px rgba(16, 17, 18, 0.08); /* Champs enfoncés. */
+}
+[data-theme="dark"] {
+  --surface-page: var(--nmx-ink-950);
+  --surface-card: var(--nmx-ink-800);
+  --surface-raised: var(--nmx-ink-700);
+  --surface-sunken: var(--nmx-ink-900);
+  --surface-inverse: var(--nmx-white);
+  --text-strong: #ffffff;
+  --text-body: var(--nmx-ink-150);
+  --text-muted: var(--nmx-ink-300);
+  --text-faint: var(--nmx-ink-400);
+  --text-inverse: var(--nmx-ink-900);
+  --text-on-accent: var(--nmx-ink-950);
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-default: rgba(255, 255, 255, 0.12);
+  --border-strong: rgba(255, 255, 255, 0.24);
+  --accent: var(--nmx-green-500);
+  --accent-hover: var(--nmx-green-400);
+  --accent-pressed: var(--nmx-green-600);
+  --accent-soft: rgba(132, 189, 70, 0.16);
+  --accent-contrast: var(--nmx-ink-950);
+  --focus-ring: rgba(132, 189, 70, 0.6);
+  --status-ok: var(--nmx-success-500);
+  --status-warn: var(--nmx-warning-500);
+  --status-crit: var(--nmx-danger-500);
+}
+:root {
+  --space-0: 0; /* Aucun espacement. */
+  --space-1: 4px; /* Écart icône–texte serré. */
+  --space-2: 8px; /* Écart entre badges, petits groupes. */
+  --space-3: 12px; /* Écart entre lignes de formulaire. */
+  --space-4: 16px; /* Padding de carte compacte. */
+  --space-5: 20px; /* Padding horizontal du bouton md. */
+  --space-6: 24px; /* Padding de carte par défaut, gouttière. */
+  --space-8: 32px; /* Écart entre blocs. */
+  --space-10: 40px; /* Écart entre groupes. */
+  --space-12: 48px; /* Marge de section. */
+  --space-16: 64px; /* Section. */
+  --space-20: 80px; /* Grande section. */
+  --space-24: 96px; /* Héros. */
+  --space-32: 128px; /* Héros large. */
+  --radius-xs: 4px; /* Barres, petits repères. */
+  --radius-sm: 6px; /* Bouton sm. */
+  --radius-md: 10px; /* Boutons md/lg, champs. */
+  --radius-lg: 14px; /* Cartes. */
+  --radius-xl: 20px; /* Grands panneaux. */
+  --radius-2xl: 28px; /* Héros, médias. */
+  --radius-pill: 999px; /* Badges, compteurs, interrupteurs. */
+  --fs-display-xl: 76px; /* display-xl */
+  --fs-display-lg: 60px; /* display-lg */
+  --fs-display-md: 48px; /* display-md */
+  --fs-h1: 38px; /* h1 */
+  --fs-h2: 30px; /* h2 */
+  --fs-h3: 24px; /* h3 */
+  --fs-h4: 20px; /* h4 */
+  --fs-body-lg: 18px; /* body-lg */
+  --fs-body: 16px; /* body */
+  --fs-body-sm: 14px; /* body-sm */
+  --fs-caption: 13px; /* caption, eyebrow */
+  --fs-micro: 11px; /* micro */
+  --fw-regular: 400; /* Texte courant. */
+  --fw-medium: 500; /* Légendes. */
+  --fw-semibold: 600; /* Libellés, métriques. */
+  --fw-bold: 700; /* Titres, boutons. */
+  --fw-extra: 800; /* Display XL/LG. */
+  --lh-tight: 1.08; /* Display et h1. */
+  --lh-snug: 1.25; /* h2–h4. */
+  --lh-normal: 1.5; /* Texte courant. */
+  --lh-relaxed: 1.65; /* Longs textes éditoriaux. */
+  --ls-tight: -0.02em; /* Display et h1. */
+  --ls-snug: -0.01em; /* h2–h4. */
+  --ls-normal: 0; /* Texte courant. */
+  --ls-wide: 0.04em; /* Libellés en capitales courts. */
+  --ls-eyebrow: 0.16em; /* Eyebrows. */
+  --border-width: 1px; /* Bordures par défaut. */
+  --border-width-thick: 2px; /* Contour de focus, accent appuyé. */
+  --dur-fast: 120ms; /* Survols, couleurs. */
+  --dur-base: 200ms; /* Élévation des cartes, interrupteurs. */
+  --dur-slow: 320ms; /* Entrées de panneaux. */
+  --ease-standard: cubic-bezier(0.4, 0, 0.2, 1); /* Transitions par défaut. */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1); /* Entrées, interrupteur. */
+  --ease-in: cubic-bezier(0.4, 0, 1, 1); /* Sorties. */
+  --container-max: 1200px; /* Largeur max du contenu. */
+  --container-wide: 1320px; /* Largeur max des tableaux de bord. */
+  --gutter: 24px; /* Gouttière de grille (= space-6). */
+  --z-base: 0; /* Contenu. */
+  --z-sticky: 100; /* En-têtes collants. */
+  --z-overlay: 1000; /* Voiles. */
+  --z-modal: 1100; /* Modales. */
+  --z-toast: 1200; /* Notifications. */
+  --font-display: 'Aptos Display', 'Aptos', 'Segoe UI', system-ui, sans-serif;
+  --font-body: 'Aptos', 'Segoe UI', system-ui, sans-serif;
+  --font-mono: 'Aptos Mono', 'JetBrains Mono', 'SF Mono', ui-monospace, monospace;
+  --text-display-xl: 800 76px/1.08 var(--font-display); /* Héros de page d'accueil. */
+  --text-display-lg: 800 60px/1.08 var(--font-display); /* Héros secondaires. */
+  --text-display-md: 700 48px/1.08 var(--font-display); /* Ouvertures de section. */
+  --text-h1: 700 38px/1.08 var(--font-display); /* Titre de page. */
+  --text-h2: 700 30px/1.25 var(--font-display); /* Titre de section. */
+  --text-h3: 700 24px/1.25 var(--font-display); /* Titre de bloc, de carte. */
+  --text-h4: 700 20px/1.25 var(--font-display); /* Sous-titre. */
+  --text-body-lg: 400 18px/1.5 var(--font-body); /* Chapeaux, introductions. */
+  --text-body-sm: 400 14px/1.5 var(--font-body); /* Texte d'interface, descriptions. */
+  --text-caption: 500 13px/1.5 var(--font-body); /* Légendes, libellés de métriques. */
+  --text-eyebrow: 700 13px/1.5 var(--font-body); /* Sur-titre en capitales (text-transform: uppercase) couleur accent-hover ; classe .nmx-eyebrow. */
+  --text-micro: 600 11px/1.5 var(--font-body); /* Micro-libellés, compteurs. */
+}
+.display-xl {
+  font-family: var(--font-display);
+  font-size: 76px;
+  line-height: 1.08;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+.display-lg {
+  font-family: var(--font-display);
+  font-size: 60px;
+  line-height: 1.08;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+.display-md {
+  font-family: var(--font-display);
+  font-size: 48px;
+  line-height: 1.08;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.h1 {
+  font-family: var(--font-display);
+  font-size: 38px;
+  line-height: 1.08;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.h2 {
+  font-family: var(--font-display);
+  font-size: 30px;
+  line-height: 1.25;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.h3 {
+  font-family: var(--font-display);
+  font-size: 24px;
+  line-height: 1.25;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.h4 {
+  font-family: var(--font-display);
+  font-size: 20px;
+  line-height: 1.25;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.body-lg {
+  font-family: var(--font-body);
+  font-size: 18px;
+  line-height: 1.5;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.body {
+  font-family: var(--font-body);
+  font-size: 16px;
+  line-height: 1.5;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.body-sm {
+  font-family: var(--font-body);
+  font-size: 14px;
+  line-height: 1.5;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.caption {
+  font-family: var(--font-body);
+  font-size: 13px;
+  line-height: 1.5;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+.eyebrow {
+  font-family: var(--font-body);
+  font-size: 13px;
+  line-height: 1.5;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+}
+.micro {
+  font-family: var(--font-body);
+  font-size: 11px;
+  line-height: 1.5;
+  font-weight: 600;
+  letter-spacing: 0;
+}

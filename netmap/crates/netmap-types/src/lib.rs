@@ -266,6 +266,64 @@ pub struct RawNotice {
     pub retained_days: u32,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct PortStat {
+    /// `None` is the grouped "éphémère" source-port row.
+    pub port: Option<u16>,
+    pub proto: String,
+    pub service: String,
+    pub flows: u64,
+    pub bytes: u64,
+    pub clients: u64,
+    pub servers: u64,
+    pub is_new: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct ProtoStat {
+    pub name: String,
+    /// `transport` or `application`.
+    pub layer: String,
+    pub flows: u64,
+    pub bytes: u64,
+    pub hosts: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct PortTalker {
+    pub client: String,
+    pub client_label: String,
+    pub server: String,
+    pub server_label: String,
+    pub bytes: u64,
+    pub flows: u64,
+    pub first: DateTime<Utc>,
+    pub last: DateTime<Utc>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct PortHeatmap {
+    pub step_secs: u32,
+    /// Service labels, one per row of `flows`.
+    pub ports: Vec<String>,
+    pub buckets: Vec<DateTime<Utc>>,
+    /// `[port][bucket]`.
+    pub flows: Vec<Vec<u64>>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub struct PortsKpis {
+    pub dst_ports: u64,
+    pub app_protocols: u64,
+    pub new_ports: u64,
+    pub tls_share_pct: f64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,6 +355,32 @@ mod tests {
         let s = serde_json::to_string(&h).unwrap();
         let back: HostSummary = serde_json::from_str(&s).unwrap();
         assert_eq!(h, back);
+    }
+
+    #[test]
+    fn port_types_roundtrip_json() {
+        let t = Utc.with_ymd_and_hms(2026, 12, 9, 10, 0, 0).unwrap();
+        let p = PortStat {
+            port: None,
+            proto: "TCP".into(),
+            service: "éphémère".into(),
+            flows: 3,
+            bytes: 4,
+            clients: 1,
+            servers: 2,
+            is_new: false,
+        };
+        let s = serde_json::to_string(&p).unwrap();
+        assert!(s.contains("\"port\":null") && s.contains("\"is_new\":false"));
+        assert_eq!(p, serde_json::from_str::<PortStat>(&s).unwrap());
+        let h = PortHeatmap {
+            step_secs: 60,
+            ports: vec!["SMB".into()],
+            buckets: vec![t],
+            flows: vec![vec![7]],
+        };
+        let s = serde_json::to_string(&h).unwrap();
+        assert_eq!(h, serde_json::from_str::<PortHeatmap>(&s).unwrap());
     }
 
     #[test]

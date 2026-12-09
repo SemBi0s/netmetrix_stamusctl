@@ -1,0 +1,3 @@
+# Smaller wasm: Leptos type erasure (boxes views instead of monomorphising deep tuple types).
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", "erase_components"]
