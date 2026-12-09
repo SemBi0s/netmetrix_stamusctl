@@ -399,7 +399,7 @@ fn req_ip(s: &S<'_>, name: &'static str) -> Result<u128, ParseError> {
     parse_ip(s).ok_or_else(|| ParseError::Ip(s.to_owned()))
 }
 
-fn req<'a, T>(v: Option<T>, name: &'static str) -> Result<T, ParseError> {
+fn req<T>(v: Option<T>, name: &'static str) -> Result<T, ParseError> {
     v.ok_or(ParseError::Missing(name))
 }
 
@@ -500,7 +500,11 @@ fn from_envelope(e: Envelope<'_>, live_sensor: &str) -> Result<Option<Event>, Pa
                     answers.push(r.to_owned());
                 }
             }
-            if let Some(g) = &d.grouped {
+            // Suricata 7/8 (DNS v2) write the same records in `answers` and
+            // `grouped` by default: read `grouped` only without `answers`.
+            if d.answers.is_empty()
+                && let Some(g) = &d.grouped
+            {
                 answers.extend(
                     g.a.iter()
                         .chain(&g.aaaa)

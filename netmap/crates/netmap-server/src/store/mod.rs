@@ -395,13 +395,18 @@ fn upsert_hosts(conn: &Connection, rows: &[HostUpsert], now: DateTime<Utc>) -> R
         }),
     )
     .context("staging hosts")?;
+    // MAC and vendor come from ONE row (the latest with a MAC): two
+    // `arg_max` would skip a NULL vendor and pair one row's MAC with
+    // another's vendor.
     conn.execute_batch(
         "INSERT INTO hosts (dataset, ip, first_seen, last_seen, mac, mac_vendor, internal)
-         SELECT dataset, ip, min(first_seen), max(last_seen),
-                arg_max(mac, last_seen) FILTER (WHERE mac IS NOT NULL),
-                arg_max(mac_vendor, last_seen) FILTER (WHERE mac IS NOT NULL),
-                arg_max(internal, last_seen)
-         FROM temp.stage_hosts GROUP BY dataset, ip
+         SELECT dataset, ip, first_seen, last_seen, m.m, m.v, internal
+         FROM (SELECT dataset, ip, min(first_seen) AS first_seen,
+                      max(last_seen) AS last_seen,
+                      arg_max({'m': mac, 'v': mac_vendor}, last_seen)
+                        FILTER (WHERE mac IS NOT NULL) AS m,
+                      arg_max(internal, last_seen) AS internal
+               FROM temp.stage_hosts GROUP BY dataset, ip)
          ON CONFLICT (dataset, ip) DO UPDATE SET
            first_seen = least(first_seen, EXCLUDED.first_seen),
            last_seen  = greatest(last_seen, EXCLUDED.last_seen),

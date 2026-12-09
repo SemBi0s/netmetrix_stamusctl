@@ -400,16 +400,19 @@ fn host_graph(
     }
     let mut edges: Vec<GraphEdge> = edges
         .into_values()
-        .map(|(mut e, mut svc)| {
-            svc.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            for (_, label) in svc {
-                if e.services.len() == EDGE_SERVICES {
-                    break;
-                }
-                if !e.services.contains(&label) {
-                    e.services.push(label);
-                }
+        .map(|(mut e, svc)| {
+            // Sum by label first: TCP/53 and UDP/53 are one `DNS/53`.
+            let mut by_label: HashMap<String, u64> = HashMap::new();
+            for (b, label) in svc {
+                *by_label.entry(label).or_default() += b;
             }
+            let mut svc: Vec<(u64, String)> = by_label.into_iter().map(|(l, b)| (b, l)).collect();
+            svc.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            e.services = svc
+                .into_iter()
+                .take(EDGE_SERVICES)
+                .map(|(_, l)| l)
+                .collect();
             e
         })
         .collect();
@@ -520,7 +523,15 @@ pub fn networks(
 
 /// Top `limit` (clamped to 1..=100) source → service → destination paths by
 /// bytes. Rows with the same service label (e.g. DNS over TCP and UDP) are
-/// merged. `first` / `last` are the first and last rollup buckets seen:
+/// merged.
+///
+/// Approximation at the over-fetch boundary: SQL ranks the unmerged
+/// `(src, dst, proto, dst_port)` rows and keeps `3 × limit` (at most 300)
+/// before the merge. A path whose label is split over several rows that
+/// each fall below that cut is missed, or its merged total is too low when
+/// only some of its rows made the cut, so the last few paths of the list
+/// can be slightly off. The first paths, which stand far above the cut,
+/// are exact. `first` / `last` are the first and last rollup buckets seen:
 /// minute precision at the edges of the range, hour precision in its whole
 /// hours (see [`Params::reads`](super::Params)).
 pub fn paths(c: &Connection, data_dir: &Path, p: &Params, limit: usize) -> QResult<PathsResponse> {

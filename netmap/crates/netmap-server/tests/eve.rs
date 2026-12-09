@@ -242,3 +242,17 @@ fn escaped_strings_parse() {
     };
     assert_eq!(e.url.as_deref(), Some("/\"x\""));
 }
+
+/// Suricata 7 (DNS v2 default) writes both `answers` and `grouped` for one
+/// response: each rdata must be kept once, from `answers`.
+#[test]
+fn dns_answers_and_grouped_not_doubled() {
+    let line = br#"{"timestamp":"2026-12-09T09:12:01.402116+0000","flow_id":1754389215718283,"in_iface":"eth0","event_type":"dns","src_ip":"10.0.1.53","src_port":53,"dest_ip":"10.0.2.14","dest_port":58233,"proto":"UDP","pkt_src":"wire/pcap","dns":{"version":2,"type":"answer","id":40211,"flags":"8180","qr":true,"rd":true,"ra":true,"opcode":0,"rrname":"www.example.com","rrtype":"A","rcode":"NOERROR","answers":[{"rrname":"www.example.com","rrtype":"CNAME","ttl":300,"rdata":"edge.example.net"},{"rrname":"edge.example.net","rrtype":"A","ttl":60,"rdata":"198.51.100.7"},{"rrname":"edge.example.net","rrtype":"A","ttl":60,"rdata":"198.51.100.8"}],"grouped":{"CNAME":["edge.example.net"],"A":["198.51.100.7","198.51.100.8"]}},"host":"suricata"}"#;
+    let Some(Event::Dns(d)) = parse_line(line, "suricata").unwrap() else {
+        panic!("not a dns event")
+    };
+    assert_eq!(
+        d.answers,
+        vec!["edge.example.net", "198.51.100.7", "198.51.100.8"]
+    );
+}

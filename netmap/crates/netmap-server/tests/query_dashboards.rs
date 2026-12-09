@@ -932,3 +932,41 @@ fn graph_24h_realistic_under_300ms() {
 fn parse(s: &str) -> u128 {
     netmap_server::net::parse_ip(s).unwrap()
 }
+
+/// An edge's top 3 services are ranked on their summed bytes per label: two
+/// `DNS/53` rows (TCP and UDP) that are each smaller than `SSH/22` still
+/// outrank it together.
+#[test]
+fn graph_edge_services_summed_by_label() {
+    let mut f = fixture_store();
+    let at = t("2026-12-09T11:30:00Z");
+    let ev = |proto: &str, port: u16, app: Option<&str>, b: u64| {
+        flow(
+            "live",
+            at,
+            "10.0.1.42",
+            Some(40000),
+            "10.0.1.10",
+            Some(port),
+            proto,
+            app,
+            b,
+            0,
+        )
+    };
+    let events = vec![
+        ev("TCP", 53, Some("dns"), 15_000_000),
+        ev("UDP", 53, Some("dns"), 15_000_000),
+        ev("TCP", 80, Some("http"), 20_000_000),
+        ev("TCP", 22, None, 18_000_000),
+    ];
+    let nets = f.nets.clone();
+    write(&mut f.store, &nets, events, 100);
+    let g = graph(&f.conn(), f.dir.path(), &params(), &f.nets, 300).unwrap();
+    let e = g
+        .edges
+        .iter()
+        .find(|e| e.src == "10.0.1.42" && e.dst == "10.0.1.10")
+        .unwrap();
+    assert_eq!(e.services, vec!["SMB/445", "DNS/53", "HTTP/80"]);
+}

@@ -150,7 +150,7 @@ impl Networks {
             let cidr = Cidr::parse(cidr).with_context(|| format!("in entry {part:?}"))?;
             named.push((cidr, name.to_string()));
         }
-        named.sort_by(|a, b| b.0.prefix_v6.cmp(&a.0.prefix_v6));
+        named.sort_by_key(|a| std::cmp::Reverse(a.0.prefix_v6));
         let always = ["127.0.0.0/8", "::1/128", "169.254.0.0/16", "fe80::/10"]
             .iter()
             .map(|c| Cidr::parse(c).expect("static CIDR"))

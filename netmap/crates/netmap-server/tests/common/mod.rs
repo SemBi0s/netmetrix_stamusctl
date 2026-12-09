@@ -257,7 +257,9 @@ fn alert(ts: DateTime<Utc>, src: &str, dst: &str) -> Event {
     })
 }
 
-fn write(store: &mut Store, nets: &Networks, events: Vec<Event>, offset: u64) {
+/// Ingests `events` as one batch through the real path (aggregator, then
+/// `write_batch`); `offset` is the batch checkpoint.
+pub fn write(store: &mut Store, nets: &Networks, events: Vec<Event>, offset: u64) {
     let mut a = Aggregator::new(Arc::new(nets.clone()));
     for e in &events {
         a.add(e);
@@ -665,11 +667,21 @@ fn template() -> &'static Path {
                 let _ = std::fs::remove_dir_all(&tmp);
             }
         }
-        // Best effort: drop the copies of older builds of this binary.
+        // Best effort: drop the copies of older builds of this binary, and
+        // the half-built `fixture-*.tmp-*` dirs of any test binary left by a
+        // killed run (older than 1 h: a live build never takes that long).
         if let Ok(rd) = std::fs::read_dir(base) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().into_owned();
-                if n.starts_with(&prefix) && !n.contains(".tmp-") && e.path() != dir {
+                let stale_tmp = n.starts_with("fixture-")
+                    && n.contains(".tmp-")
+                    && e.metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|m| m.elapsed().ok())
+                        .is_some_and(|age| age > std::time::Duration::from_secs(3600));
+                let old_build = n.starts_with(&prefix) && !n.contains(".tmp-") && e.path() != dir;
+                if stale_tmp || old_build {
                     let _ = std::fs::remove_dir_all(e.path());
                 }
             }
