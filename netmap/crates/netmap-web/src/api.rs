@@ -12,6 +12,9 @@ pub enum ApiError {
     Unauthenticated,
     /// French message, from the server's `{"error": "..."}` body when present.
     Message(String),
+    /// 404 with the server's `{"error": "..."}` body (e.g. unknown host); a 404
+    /// from a proxy (no JSON `error`) stays a [`ApiError::Message`].
+    NotFound(String),
 }
 
 impl ApiError {
@@ -20,7 +23,7 @@ impl ApiError {
             ApiError::Unauthenticated => {
                 "Votre session a expiré. Redirection vers la connexion…".into()
             }
-            ApiError::Message(m) => m.clone(),
+            ApiError::Message(m) | ApiError::NotFound(m) => m.clone(),
         }
     }
 }
@@ -72,7 +75,7 @@ fn go_login() {
     let _ = loc.set_href(&format!("/accounts/login/?next={next}"));
 }
 
-fn now() -> chrono::DateTime<chrono::Utc> {
+pub fn now() -> chrono::DateTime<chrono::Utc> {
     chrono::Utc::now()
 }
 
@@ -86,6 +89,17 @@ pub fn error_message(status: u16, body: &str) -> String {
         .ok()
         .and_then(|v| v.get("error").and_then(|e| e.as_str().map(str::to_owned)))
         .unwrap_or_else(|| format!("Erreur du serveur (code {status})."))
+}
+
+/// Pure classification of a failed (non-2xx, non-auth) response.
+pub fn failure(status: u16, body: &str) -> ApiError {
+    let json_error = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(|e| e.as_str().map(str::to_owned)));
+    match (status, json_error) {
+        (404, Some(m)) => ApiError::NotFound(m),
+        _ => ApiError::Message(error_message(status, body)),
+    }
 }
 
 async fn check(resp: &Response, want_json: bool) -> Result<(), ApiError> {
@@ -103,7 +117,7 @@ async fn check(resp: &Response, want_json: bool) -> Result<(), ApiError> {
         }
         Class::Failed => {
             let body = resp.text().await.unwrap_or_default();
-            Err(ApiError::Message(error_message(resp.status(), &body)))
+            Err(failure(resp.status(), &body))
         }
     }
 }
@@ -174,6 +188,31 @@ mod tests {
         assert_eq!(
             classify(200, true, "https://h/netmap/api/x", json),
             Class::Ok
+        );
+    }
+
+    #[test]
+    fn failure_tells_unknown_host_from_other_errors() {
+        assert_eq!(
+            failure(404, r#"{"error":"Hôte inconnu"}"#),
+            ApiError::NotFound("Hôte inconnu".into())
+        );
+        // A proxy's HTML 404 or a JSON body without `error` is not "unknown host".
+        assert_eq!(
+            failure(404, "<html>nginx</html>"),
+            ApiError::Message("Erreur du serveur (code 404).".into())
+        );
+        assert_eq!(
+            failure(404, r#"{"detail":"x"}"#),
+            ApiError::Message("Erreur du serveur (code 404).".into())
+        );
+        assert_eq!(
+            failure(500, r#"{"error":"Base indisponible"}"#),
+            ApiError::Message("Base indisponible".into())
+        );
+        assert_eq!(
+            failure(400, r#"{"error":"Période invalide"}"#),
+            ApiError::Message("Période invalide".into())
         );
     }
 }

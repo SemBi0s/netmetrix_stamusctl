@@ -18,6 +18,7 @@ pub fn fetch_state(st: &ViewState) -> ViewState {
         selected: None,
         group: None,
         paths: crate::state::DEFAULT_PATHS,
+        flows: crate::state::FlowFilters::default(),
         ..st.clone()
     }
 }
@@ -235,7 +236,7 @@ pub fn fixture() -> (GraphResponse, Vec<TopTalker>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::Dur;
+    use crate::state::{Dur, FlowFilters};
     use chrono::{TimeZone, Utc};
 
     fn node(id: &str, rank: Option<u32>, alerted: bool) -> GraphNode {
@@ -335,6 +336,7 @@ mod tests {
             selected: Some("10.0.0.1→10.0.0.2".into()),
             group: Some("192.168.1.0/24".into()),
             paths: 50,
+            flows: FlowFilters::default(),
         };
         let p = host_path("fe80::1", &st);
         let (path, q) = p.split_once('?').unwrap();

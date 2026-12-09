@@ -2,7 +2,9 @@
 //!
 //! Query keys: `d` dataset, `a` relative range (`15m|1h|24h|7d`), `ds`/`de` custom
 //! range start/end (RFC 3339 UTC), `proto`, `port`, `sel`, `g` (network group
-//! opened on `/reseaux`), `n` number of paths on `/chemins` (`10|20|50`). Defaults
+//! opened on `/reseaux`), `n` number of paths on `/chemins` (`10|20|50`), and the
+//! flow-table filters of `/hotes/:ip`: `fd` direction (`out|in`), `fp` peer,
+//! `fo` port, `fr` protocol (distinct from the global `proto`/`port`). Defaults
 //! are omitted.
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
@@ -72,6 +74,43 @@ pub enum RangeSel {
     },
 }
 
+/// Direction chip of the host flow table (`fd`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FlowDir {
+    #[default]
+    All,
+    Out,
+    In,
+}
+
+impl FlowDir {
+    /// Value of `fd` and of the API `dir` parameter; `None` for "all".
+    pub fn key(self) -> Option<&'static str> {
+        match self {
+            FlowDir::All => None,
+            FlowDir::Out => Some("out"),
+            FlowDir::In => Some("in"),
+        }
+    }
+
+    fn from_key(k: &str) -> FlowDir {
+        match k {
+            "out" => FlowDir::Out,
+            "in" => FlowDir::In,
+            _ => FlowDir::All,
+        }
+    }
+}
+
+/// Filters of the host page flow table. Only meaningful on `/hotes/:ip`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlowFilters {
+    pub dir: FlowDir,
+    pub peer: Option<String>,
+    pub port: Option<u16>,
+    pub proto: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewState {
     pub dataset: String,
@@ -83,6 +122,8 @@ pub struct ViewState {
     pub group: Option<String>,
     /// Number of paths on `/chemins` (`n`): one of [`PATHS_CHOICES`].
     pub paths: u32,
+    /// Flow-table filters of the host page (`fd`, `fp`, `fo`, `fr`).
+    pub flows: FlowFilters,
 }
 
 impl Default for ViewState {
@@ -95,6 +136,7 @@ impl Default for ViewState {
             selected: None,
             group: None,
             paths: DEFAULT_PATHS,
+            flows: FlowFilters::default(),
         }
     }
 }
@@ -103,7 +145,7 @@ fn rfc3339(t: DateTime<Utc>) -> String {
     t.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-fn encode(s: &str) -> String {
+pub(crate) fn encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
@@ -121,7 +163,7 @@ fn hex(c: u8) -> Option<u8> {
 }
 
 /// Percent-decoding on bytes; `+` stays a literal plus.
-fn decode(s: &str) -> String {
+pub(crate) fn decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -176,6 +218,10 @@ impl ViewState {
                         st.paths = n;
                     }
                 }
+                "fd" => st.flows.dir = FlowDir::from_key(&v),
+                "fp" => st.flows.peer = Some(v),
+                "fo" => st.flows.port = v.parse().ok(),
+                "fr" => st.flows.proto = Some(v),
                 _ => {}
             }
         }
@@ -215,6 +261,18 @@ impl ViewState {
         if self.paths != DEFAULT_PATHS {
             parts.push(format!("n={}", self.paths));
         }
+        if let Some(d) = self.flows.dir.key() {
+            parts.push(format!("fd={d}"));
+        }
+        if let Some(p) = &self.flows.peer {
+            parts.push(format!("fp={}", encode(p)));
+        }
+        if let Some(p) = self.flows.port {
+            parts.push(format!("fo={p}"));
+        }
+        if let Some(p) = &self.flows.proto {
+            parts.push(format!("fr={}", encode(p)));
+        }
         parts.join("&")
     }
 
@@ -231,6 +289,11 @@ impl ViewState {
                 self.paths
             } else {
                 DEFAULT_PATHS
+            },
+            flows: if page == "hotes" {
+                self.flows.clone()
+            } else {
+                FlowFilters::default()
             },
             ..self.clone()
         }
@@ -286,6 +349,12 @@ mod tests {
                 selected: Some("10.0.0.1".into()),
                 group: Some("192.168.1.0/24".into()),
                 paths: 10,
+                flows: FlowFilters {
+                    dir: FlowDir::Out,
+                    peer: Some("fe80::1".into()),
+                    port: Some(443),
+                    proto: Some("TCP".into()),
+                },
             },
             ViewState {
                 dataset: "a b&c=d".into(),
@@ -295,6 +364,12 @@ mod tests {
                 selected: Some("fe80::1".into()),
                 group: Some("2001:db8::/64".into()),
                 paths: 50,
+                flows: FlowFilters {
+                    dir: FlowDir::In,
+                    peer: Some("a b&c=d".into()),
+                    port: Some(0),
+                    proto: None,
+                },
             },
             ViewState {
                 group: Some("Serveurs & Postes".into()),
@@ -447,5 +522,72 @@ mod tests {
             q,
             "dataset=live&from=2026-12-09T11:00:00.000Z&to=2026-12-09T12:00:00.000Z"
         );
+    }
+
+    fn ff(dir: FlowDir, peer: Option<&str>, port: Option<u16>, proto: Option<&str>) -> ViewState {
+        ViewState {
+            flows: FlowFilters {
+                dir,
+                peer: peer.map(Into::into),
+                port,
+                proto: proto.map(Into::into),
+            },
+            ..ViewState::default()
+        }
+    }
+
+    #[test]
+    fn flow_filter_keys_roundtrip_and_defaults_are_omitted() {
+        assert_eq!(ViewState::default().to_query(), "");
+        let all = ff(FlowDir::Out, Some("10.0.0.2"), Some(443), Some("TCP"));
+        assert_eq!(all.to_query(), "fd=out&fp=10.0.0.2&fo=443&fr=TCP");
+        for s in [
+            all,
+            ff(FlowDir::In, None, None, None),
+            ff(FlowDir::All, Some("fe80::1"), None, None),
+            ff(FlowDir::All, None, Some(0), Some("ICMP")),
+            ff(FlowDir::All, Some("a b&c=d"), None, Some("x/y")),
+        ] {
+            assert_eq!(ViewState::from_query(&s.to_query()), s);
+        }
+        assert_eq!(ff(FlowDir::In, None, None, None).to_query(), "fd=in");
+    }
+
+    #[test]
+    fn flow_filter_keys_do_not_clash_with_global_filters() {
+        let s = ViewState::from_query("proto=UDP&port=53&fr=TCP&fo=443");
+        assert_eq!((s.proto.as_deref(), s.port), (Some("UDP"), Some(53)));
+        assert_eq!(
+            (s.flows.proto.as_deref(), s.flows.port),
+            (Some("TCP"), Some(443))
+        );
+        let g = ViewState {
+            proto: Some("UDP".into()),
+            port: Some(53),
+            ..ff(FlowDir::Out, None, Some(443), Some("TCP"))
+        };
+        assert_eq!(ViewState::from_query(&g.to_query()), g);
+    }
+
+    #[test]
+    fn flow_filter_keys_reject_bad_values() {
+        let s = ViewState::from_query("fd=sideways&fo=99999&fp=&fr=");
+        assert_eq!(s, ViewState::default());
+        assert_eq!(ViewState::from_query("fo=-1").flows.port, None);
+        assert_eq!(ViewState::from_query("fd=OUT").flows.dir, FlowDir::All);
+    }
+
+    #[test]
+    fn only_the_host_page_keeps_flow_filters() {
+        let s = ff(FlowDir::In, Some("10.0.0.2"), Some(22), Some("TCP"));
+        assert_eq!(s.for_page("hotes").flows, s.flows);
+        assert_eq!(
+            s.for_page("hotes").to_query(),
+            "fd=in&fp=10.0.0.2&fo=22&fr=TCP"
+        );
+        for page in ["graphe", "reseaux", "chemins", "ports"] {
+            assert_eq!(s.for_page(page).flows, FlowFilters::default(), "{page}");
+            assert_eq!(s.for_page(page).to_query(), "", "{page}");
+        }
     }
 }

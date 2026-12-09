@@ -1,13 +1,425 @@
-use super::Placeholder;
+//! Host page (`/hotes/:ip`). Every card fetches on its own: a slow list never
+//! holds the header or the KPIs back. `HostLoader` owns the requests,
+//! `HostDashboard` only draws what the signals hold (so the `/_ds` gallery can
+//! feed it a fixture).
+
+mod extras;
+mod flows;
+mod header;
+mod neighbours;
+mod peers;
+mod timeline;
+
+use super::graphe::Phase;
+use super::host_vm::{self as vm, FlowsList, Listing, Load};
+use crate::api;
+use crate::shell::{
+    AppCtx, BASE_PATH,
+    common::{EmptyState, ErrorBanner, LoadingBar},
+    use_app,
+};
+use crate::state::ViewState;
 use leptos::prelude::*;
-use leptos_router::hooks::use_params_map;
+use leptos::task::spawn_local;
+use leptos_router::hooks::{use_navigate, use_params_map};
+use netmap_types::{
+    AlertSeen, FileSeen, FlowPage, GraphResponse, HostServices, HostSummary, NameSeen, Peer,
+    TimelineResponse,
+};
+use nmx_ds::{Button, ButtonVariant, Card, Size};
+use serde::de::DeserializeOwned;
+
+/// One independently loaded resource (index into the retry counters).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Res {
+    Summary,
+    Timeline,
+    Neighbours,
+    Peers,
+    Services,
+    Names,
+    Alerts,
+    Files,
+    Flows,
+}
+
+const RES_COUNT: usize = 9;
+
+/// State of the "Charger plus" button.
+#[derive(Clone, Debug, PartialEq)]
+pub enum More {
+    Idle,
+    Busy,
+    Error(String),
+}
+
+/// Everything the page draws, one signal per card.
+#[derive(Clone, Copy)]
+pub struct HostData {
+    pub summary: Signal<Load<HostSummary>>,
+    pub timeline: Signal<Load<TimelineResponse>>,
+    pub neighbours: Signal<Load<GraphResponse>>,
+    pub peers: Signal<Load<Vec<Peer>>>,
+    pub services: Signal<Load<HostServices>>,
+    pub names: Signal<Load<Listing<Vec<NameSeen>>>>,
+    pub alerts: Signal<Load<Listing<Vec<AlertSeen>>>>,
+    pub files: Signal<Load<Listing<Vec<FileSeen>>>>,
+    pub flows: Signal<Load<FlowsList>>,
+    pub more: Signal<More>,
+    pub retry: Callback<Res>,
+    pub load_more: Callback<()>,
+}
 
 #[component]
 pub fn HostPage() -> impl IntoView {
     let params = use_params_map();
-    view! {
-        <Placeholder title="Hôte">
-            <span class="mono">{move || params.get().get("ip").unwrap_or_default()}</span>
-        </Placeholder>
+    // The remount on a new IP (neighbour click, search) resets every card.
+    let ip = Memo::new(move |_| {
+        params
+            .with(|p| p.get("ip"))
+            .and_then(|raw| vm::parse_host_param(&raw))
+    });
+    move || match ip.get() {
+        Some(ip) => view! { <HostLoader ip=ip /> }.into_any(),
+        None => view! {
+            <section class="page host">
+                <EmptyState
+                    title="Adresse IP invalide"
+                    text="Utilisez la recherche pour retrouver l'hôte."
+                />
+            </section>
+        }
+        .into_any(),
     }
+}
+
+/// One non-generic fetch path for every card (a single set of reactive and
+/// request instances in the wasm); the typed views decode from it below.
+type Raw = Load<serde_json::Value>;
+
+/// A refresh that fails keeps the data on screen; only a first failure shows.
+fn use_raw(app: AppCtx, fetch: Memo<ViewState>, retry: RwSignal<u32>, path: String) -> Signal<Raw> {
+    let res = LocalResource::new(move || {
+        app.tick.track();
+        retry.track();
+        let st = fetch.get();
+        let path = path.clone();
+        async move { api::get::<serde_json::Value>(&path, &st).await }
+    });
+    let out = RwSignal::new(Load::Loading);
+    Effect::new(move |_| {
+        let Some(r) = res.get() else { return };
+        let next = Load::from_result(r);
+        let keep =
+            matches!(next, Load::Error(_)) && out.with_untracked(|o| matches!(o, Load::Ready(_)));
+        if !keep && out.with_untracked(|o| *o != next) {
+            out.set(next);
+        }
+    });
+    out.into()
+}
+
+/// Typed view of a raw card; an unreadable body is that card's error.
+fn typed<T>(raw: Signal<Raw>) -> Signal<Load<T>>
+where
+    T: DeserializeOwned + Clone + PartialEq + Send + Sync + 'static,
+{
+    Memo::new(move |_| raw.get().and_then(vm::decode::<T>)).into()
+}
+
+/// Same, for the lists that may answer "raw detail no longer kept".
+fn typed_list<T>(raw: Signal<Raw>) -> Signal<Load<Listing<T>>>
+where
+    T: DeserializeOwned + Clone + PartialEq + Send + Sync + 'static,
+{
+    Memo::new(move |_| raw.get().and_then(vm::decode_list::<T>)).into()
+}
+
+#[component]
+fn HostLoader(ip: String) -> impl IntoView {
+    let app = use_app();
+    // Dataset, range and global filters: neither the selection nor the flow filters.
+    let fetch = Memo::new(move |_| vm::fetch_state(&app.state.get()));
+    let retries: [RwSignal<u32>; RES_COUNT] = std::array::from_fn(|_| RwSignal::new(0));
+    let r = move |res: Res| retries[res as usize];
+
+    let raw = |res: Res, suffix: &str| use_raw(app, fetch, r(res), vm::host_api(&ip, suffix));
+    let summary = typed::<HostSummary>(raw(Res::Summary, ""));
+    let timeline = typed::<TimelineResponse>(raw(Res::Timeline, "/timeline?step=auto"));
+    let neighbours = typed::<GraphResponse>(raw(
+        Res::Neighbours,
+        &format!("/neighbours?limit={}", vm::NEIGHBOURS_LIMIT),
+    ));
+    let peers = typed::<Vec<Peer>>(raw(
+        Res::Peers,
+        &format!("/peers?limit={}", vm::PEERS_LIMIT),
+    ));
+    let services = typed::<HostServices>(raw(Res::Services, "/services"));
+    let names = typed_list::<Vec<NameSeen>>(raw(Res::Names, "/names"));
+    let alerts = typed_list::<Vec<AlertSeen>>(raw(Res::Alerts, "/alerts"));
+    let files = typed_list::<Vec<FileSeen>>(raw(Res::Files, "/files"));
+
+    // Flows: first page on a key change (window or filters), then keyset pages
+    // on demand. No 30 s refresh: it would drop the pages already appended.
+    let flows_key = Memo::new(move |_| (fetch.get(), app.state.with(|s| s.flows.clone())));
+    let flows = RwSignal::new(Load::<FlowsList>::Loading);
+    let more = RwSignal::new(More::Idle);
+    let flows_res = LocalResource::new({
+        let ip = ip.clone();
+        move || {
+            retries[Res::Flows as usize].track();
+            let key = flows_key.get();
+            let st = ViewState {
+                flows: key.1.clone(),
+                ..key.0.clone()
+            };
+            let base = vm::flows_query(&st, api::now());
+            let path = vm::flows_path(&ip, &base, None);
+            async move {
+                let res = api::get_plain::<serde_json::Value>(&path)
+                    .await
+                    .and_then(Listing::<FlowPage>::from_value)
+                    .map(|l| FlowsList::first(base, l));
+                (key, res)
+            }
+        }
+    });
+    Effect::new(move |_| {
+        flows_key.track();
+        flows.set(Load::Loading);
+        more.set(More::Idle);
+    });
+    Effect::new(move |_| {
+        let Some((key, res)) = flows_res.get() else {
+            return;
+        };
+        // The resource keeps its previous value while it reloads: only the
+        // answer to the current filters counts.
+        if key != flows_key.get_untracked() {
+            return;
+        }
+        flows.set(Load::from_result(res));
+        more.set(More::Idle);
+    });
+
+    let load_more = Callback::new({
+        let ip = ip.clone();
+        move |_: ()| {
+            if more.get_untracked() == More::Busy {
+                return;
+            }
+            let Some((base, cursor)) = flows.with_untracked(|l| match l {
+                Load::Ready(l) => l.next_cursor.clone().map(|c| (l.base.clone(), c)),
+                _ => None,
+            }) else {
+                return;
+            };
+            more.set(More::Busy);
+            let path = vm::flows_path(&ip, &base, Some(&cursor));
+            spawn_local(async move {
+                let res = api::get_plain::<serde_json::Value>(&path)
+                    .await
+                    .and_then(Listing::<FlowPage>::from_value);
+                let same = {
+                    let base = base.clone();
+                    move || flows.with_untracked(|l| matches!(l, Load::Ready(l) if l.base == base))
+                };
+                match res {
+                    Ok(Listing::Data(page)) => {
+                        flows.update(|l| {
+                            if let Load::Ready(l) = l {
+                                l.append(&base, page);
+                            }
+                        });
+                        more.set(More::Idle);
+                    }
+                    Ok(Listing::Raw(_)) => more.set(More::Idle),
+                    Err(e) if same() => more.set(More::Error(e.message())),
+                    Err(_) => {}
+                }
+            });
+        }
+    });
+
+    let retry = Callback::new(move |res: Res| retries[res as usize].update(|n| *n += 1));
+    let data = HostData {
+        summary,
+        timeline,
+        neighbours,
+        peers,
+        services,
+        names,
+        alerts,
+        files,
+        flows: flows.into(),
+        more: more.into(),
+        retry,
+        load_more,
+    };
+    view! { <HostDashboard ip=ip data=data /> }
+}
+
+/// The page body, fed by signals so the `/_ds` gallery can drive it with a
+/// fixture instead of the network.
+#[component]
+pub fn HostDashboard(ip: String, data: HostData) -> impl IntoView {
+    // A Memo: the cards are rebuilt only when this flips, not on every load.
+    let unknown = Memo::new(move |_| data.summary.with(|s| matches!(s, Load::NotFound)));
+    let ip_title = ip.clone();
+    view! {
+        <section class="page host">
+            <header::HostHeader ip=ip_title summary=data.summary />
+            {move || {
+                if unknown.get() {
+                    view! {
+                        <EmptyState
+                            title="Hôte jamais vu dans ce jeu de données"
+                            text="Vérifiez l'adresse, la période ou le jeu de données sélectionné."
+                        />
+                    }
+                        .into_any()
+                } else {
+                    view! { <HostCards ip=ip.clone() data=data /> }.into_any()
+                }
+            }}
+        </section>
+    }
+}
+
+#[component]
+fn HostCards(ip: String, data: HostData) -> impl IntoView {
+    let retry = data.retry;
+    let ip_n = ip.clone();
+    view! {
+        <header::Kpis summary=data.summary retry=retry />
+        <div class="host-grid">
+            <Panel title="Trafic dans le temps" class="span-8">
+                <timeline::TimelineCard timeline=data.timeline retry=retry />
+            </Panel>
+            <Panel title="Voisins" class="span-4">
+                <neighbours::NeighboursCard ip=ip_n neighbours=data.neighbours retry=retry />
+            </Panel>
+            <Panel title="Principaux pairs" class="span-6">
+                <peers::PeersCard peers=data.peers retry=retry />
+            </Panel>
+            <Panel title="Services utilisés (client)" class="span-3">
+                <peers::ServicesCard services=data.services client=true retry=retry />
+            </Panel>
+            <Panel title="Services rendus (serveur)" class="span-3">
+                <peers::ServicesCard services=data.services client=false retry=retry />
+            </Panel>
+            <Panel title="Noms contactés" class="span-4">
+                <extras::NamesCard names=data.names retry=retry />
+            </Panel>
+            <Panel title="Alertes impliquant cet hôte" class="span-4">
+                <extras::AlertsCard alerts=data.alerts retry=retry />
+            </Panel>
+            <Panel title="Fichiers transférés" class="span-4">
+                <extras::FilesCard files=data.files retry=retry />
+            </Panel>
+            <Panel title="Tous les flux de ou vers cet hôte" class="span-12">
+                <flows::FlowsCard
+                    ip=ip
+                    flows=data.flows
+                    more=data.more
+                    retry=retry
+                    load_more=data.load_more
+                />
+            </Panel>
+        </div>
+    }
+}
+
+/// A titled card of the grid (`span-N` picks its width).
+#[component]
+pub fn Panel(title: &'static str, class: &'static str, children: Children) -> impl IntoView {
+    view! {
+        <section class=format!("host-panel {class}") aria-label=title>
+            <Card padding="14px">
+                <h2 class="eyebrow">{title}</h2>
+                {children()}
+            </Card>
+        </section>
+    }
+}
+
+/// Body of a card by load state: bar, error with its own retry, or the data.
+pub fn loaded<T>(
+    l: Load<T>,
+    res: Res,
+    retry: Callback<Res>,
+    ready: impl FnOnce(T) -> AnyView,
+) -> AnyView {
+    match l {
+        Load::Loading => view! { <LoadingBar /> }.into_any(),
+        Load::Error(m) => view! {
+            <div class="host-err">
+                <ErrorBanner message=m />
+                <Button
+                    variant=ButtonVariant::Outline
+                    size=Size::Sm
+                    on_click=Callback::new(move |_| retry.run(res))
+                >
+                    "Réessayer"
+                </Button>
+            </div>
+        }
+        .into_any(),
+        Load::NotFound => ().into_any(),
+        Load::Ready(v) => ready(v),
+    }
+}
+
+/// Coarse phase of a card. Cards remount their body only when it changes, so a
+/// refresh never resets a canvas, a hover or the keyboard focus.
+pub fn phase_of<T>(l: &Load<T>, is_empty: impl Fn(&T) -> bool) -> Phase {
+    match l {
+        Load::Loading => Phase::Loading,
+        Load::Error(_) | Load::NotFound => Phase::Error,
+        Load::Ready(v) if is_empty(v) => Phase::Empty,
+        Load::Ready(_) => Phase::Ready,
+    }
+}
+
+/// Link to another host's page (plain text when `ip` is not an address).
+#[component]
+pub fn HostLink(
+    #[prop(into)] ip: String,
+    #[prop(optional, into)] text: Option<String>,
+) -> impl IntoView {
+    let label = text.unwrap_or_else(|| ip.clone());
+    if vm::parse_host_param(&ip).is_none() {
+        return view! { <span class="mono">{label}</span> }.into_any();
+    }
+    let app = use_app();
+    let navigate = use_navigate();
+    let href = format!(
+        "{BASE_PATH}{}",
+        vm::host_path(&ip, &app.state.get_untracked())
+    );
+    view! {
+        <a
+            class="host-link mono"
+            href=href
+            on:click=move |ev| {
+                if !(ev.ctrl_key() || ev.meta_key() || ev.shift_key() || ev.button() != 0) {
+                    ev.prevent_default();
+                    navigate(&vm::host_path(&ip, &app.state.get_untracked()), Default::default());
+                }
+            }
+        >
+            {label}
+        </a>
+    }
+    .into_any()
+}
+
+/// Empty-list line shared by the table cards.
+pub fn none_line(text: &'static str) -> AnyView {
+    view! { <p class="host-none">{text}</p> }.into_any()
+}
+
+/// Notice shown instead of a list beyond the raw retention.
+pub fn raw_line(days: u32) -> AnyView {
+    view! { <p class="host-none">{vm::raw_text(days)}</p> }.into_any()
 }

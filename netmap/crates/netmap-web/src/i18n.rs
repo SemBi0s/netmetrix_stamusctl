@@ -54,6 +54,27 @@ pub fn fmt_time_local(t: DateTime<Utc>) -> String {
     }
 }
 
+/// Browser-local `dd/mm HH:MM:SS`, for flow rows (UTC when not in a browser).
+pub fn fmt_time_local_secs(t: DateTime<Utc>) -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use chrono::{Datelike, Local, Timelike};
+        let l = t.with_timezone(&Local);
+        format!(
+            "{:02}/{:02} {:02}:{:02}:{:02}",
+            l.day(),
+            l.month(),
+            l.hour(),
+            l.minute(),
+            l.second()
+        )
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        t.format("%d/%m %H:%M:%S").to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,5 +90,12 @@ mod tests {
     fn fmt_count_groups() {
         assert_eq!(fmt_count(18420), "18\u{202f}420");
         assert_eq!(fmt_count(7), "7");
+    }
+
+    #[test]
+    fn secs_time_has_seconds() {
+        use chrono::TimeZone;
+        let t = Utc.with_ymd_and_hms(2026, 12, 9, 10, 5, 7).unwrap();
+        assert_eq!(fmt_time_local_secs(t), "09/12 10:05:07");
     }
 }

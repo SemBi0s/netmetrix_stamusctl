@@ -3,6 +3,7 @@ pub mod ds_gallery;
 pub mod graphe;
 pub mod graphe_vm;
 pub mod host;
+pub mod host_vm;
 pub mod networks;
 pub mod networks_vm;
 pub mod paths_vm;

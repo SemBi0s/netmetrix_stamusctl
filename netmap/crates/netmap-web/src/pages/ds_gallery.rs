@@ -82,6 +82,7 @@ pub fn DsGallery() -> impl IntoView {
             <GraphFixture />
             <NetworksFixture />
             <PathsFixture />
+            <HostFixture />
             <TestGraph />
         </section>
     }
@@ -223,5 +224,60 @@ fn PathsFixture() -> impl IntoView {
             phase=Signal::stored(Phase::Ready)
             error=Signal::stored(None::<String>)
         />
+    }
+}
+
+/// The full Host page fed by a fixture (no network): every card filled, the
+/// raw-retention variant, and the unknown-host state.
+#[cfg(feature = "dev-gallery")]
+#[component]
+fn HostFixture() -> impl IntoView {
+    use super::host::{HostDashboard, HostData, More};
+    use super::host_vm::{FIXTURE_IP, FlowsList, Listing, Load, fixture};
+    let noop = Callback::new(|_: super::host::Res| {});
+    fn list<T>(raw: bool, v: T) -> Signal<Load<Listing<T>>>
+    where
+        T: Clone + PartialEq + Send + Sync + 'static,
+    {
+        Signal::stored(Load::Ready(if raw {
+            Listing::Raw(30)
+        } else {
+            Listing::Data(v)
+        }))
+    }
+    let build = |raw: bool, unknown: bool| {
+        let f = fixture();
+        let flows = if raw {
+            FlowsList::first("raw".into(), Listing::Raw(30))
+        } else {
+            f.flows
+        };
+        let summary = if unknown {
+            Load::NotFound
+        } else {
+            Load::Ready(f.summary)
+        };
+        HostData {
+            summary: Signal::stored(summary),
+            timeline: Signal::stored(Load::Ready(f.timeline)),
+            neighbours: Signal::stored(Load::Ready(f.neighbours)),
+            peers: Signal::stored(Load::Ready(f.peers)),
+            services: Signal::stored(Load::Ready(f.services)),
+            names: list(raw, f.names),
+            alerts: list(raw, f.alerts),
+            files: list(raw, f.files),
+            flows: Signal::stored(Load::Ready(flows)),
+            more: Signal::stored(More::Idle),
+            retry: noop,
+            load_more: Callback::new(|_| {}),
+        }
+    };
+    view! {
+        <h2>"Page Hôte (jeu de test)"</h2>
+        <HostDashboard ip=FIXTURE_IP.to_string() data=build(false, false) />
+        <h2>"Page Hôte : détail non conservé"</h2>
+        <HostDashboard ip=FIXTURE_IP.to_string() data=build(true, false) />
+        <h2>"Page Hôte : hôte inconnu"</h2>
+        <HostDashboard ip="203.0.113.9".to_string() data=build(false, true) />
     }
 }
