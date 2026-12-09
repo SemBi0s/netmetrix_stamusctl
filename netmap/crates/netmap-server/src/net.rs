@@ -143,6 +143,10 @@ impl Networks {
             if name.is_empty() {
                 bail!("invalid network entry {part:?}: empty name");
             }
+            // `internet` is the id of the Internet group (`GroupKey::Internet`).
+            if name.eq_ignore_ascii_case("internet") {
+                bail!("invalid network entry {part:?}: \"internet\" is a reserved name");
+            }
             let cidr = Cidr::parse(cidr).with_context(|| format!("in entry {part:?}"))?;
             named.push((cidr, name.to_string()));
         }

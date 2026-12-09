@@ -89,3 +89,14 @@ fn cidr_basics() {
     assert!(!c.contains(ip("11.0.0.0")));
     assert!(Cidr::parse("::/0").unwrap().contains(ip("1.1.1.1")));
 }
+
+#[test]
+fn internet_is_a_reserved_network_name() {
+    // `internet` is the id of the Internet group: a named network must not
+    // shadow it.
+    for names in ["10.0.1.0/24=internet", "10.0.1.0/24= Internet "] {
+        let err = Networks::parse("10.0.0.0/8", names).unwrap_err();
+        assert!(format!("{err:#}").contains("reserved"), "{err:#}");
+    }
+    assert!(Networks::parse("10.0.0.0/8", "10.0.1.0/24=Internet-Box").is_ok());
+}

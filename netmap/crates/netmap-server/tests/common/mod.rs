@@ -20,6 +20,7 @@
 //! | `10.0.1.42` → `10.0.1.10` | TCP 49152→445 smb | 10 × (4 000 000 + 100 000) | path #1; one flow alerted |
 //! | `10.0.2.1..=40` → `10.0.1.10` | TCP 50000+i→445 smb | 200 000 + 800 000 each | |
 //! | `10.0.2.1..=20` → `198.51.100.7` | TCP →443 tls | 30 000 + 170 000 each | TLS SNI `www.example.com` |
+//! | `10.0.2.4` → `198.51.100.7` | UDP 53000→443 quic | 10 000 + 20 000 | label `QUIC/443` |
 //! | `10.0.1.42` → `198.51.100.7` | TCP →443 tls | 200 000 + 800 000 | |
 //! | `10.0.2.1..=40` → `10.0.1.53` | UDP →53 dns | 80 + 120 each | |
 //! | `10.0.2.1` → `10.0.1.53` | TCP 45000→53 dns | 5 000 + 50 000 | same `DNS/53` label as UDP |
@@ -37,13 +38,14 @@
 //! Yesterday 2026-12-08 20:00 UTC (archived to Parquet by `roll_over`):
 //! `10.0.2.1..=10` → `10.0.1.10` TCP →445 smb, 200 000 + 800 000 each.
 //!
-//! Other events: an alert `10.0.1.42` → `10.0.1.10` (sid 2_100_001,
+//! Other events: a fileinfo `rapport.pdf` (120 000 bytes, smb) from
+//! `10.0.1.10` to `10.0.2.3` at 10:05; an alert `10.0.1.42` → `10.0.1.10` (sid 2_100_001,
 //! severity 2) at 10:00; DNS answers `fileserver.corp.lan` → `10.0.1.10` (3×)
 //! and `www.example.com` → `198.51.100.7`; ARP `10.0.1.10` =
 //! `00:50:56:aa:bb:cc`, `10.0.1.42` = `3c:22:fb:12:34:56`.
 //!
 //! Resulting ranking over `-24h` (bytes in + out): #1 `10.0.1.10`
-//! (91 000 000), #2 `10.0.1.42` (42 000 000), #3 `198.51.100.7`.
+//! (91 000 000), #2 `10.0.1.42` (42 000 000), #3 `198.51.100.7` (5 030 000).
 //!
 //! **Replay dataset `capture.pcap`** (sealed to Parquet), 2025-06-01 10:00:
 //! `10.66.66.66` → `10.0.1.10` TCP →445 smb (1e12 + 0) and `10.66.66.66` →
@@ -506,6 +508,35 @@ fn live_today() -> Vec<Event> {
         ev.push(dns_answer(at(9, k), "fileserver.corp.lan", "10.0.1.10"));
     }
     ev.push(dns_answer(at(9, 5), "www.example.com", "198.51.100.7"));
+    // QUIC (UDP/443) next to the TLS traffic to the same server.
+    ev.push(flow(
+        "live",
+        at(10, 45),
+        "10.0.2.4",
+        Some(53000),
+        "198.51.100.7",
+        Some(443),
+        udp,
+        Some("quic"),
+        10_000,
+        20_000,
+    ));
+    ev.push(Event::File(FileEv {
+        dataset: "live".into(),
+        ts: at(10, 5),
+        src_ip: ip("10.0.1.10"),
+        dst_ip: ip("10.0.2.3"),
+        flow_id: Some(6),
+        src_port: Some(445),
+        dst_port: Some(50003),
+        app_proto: Some("smb".into()),
+        filename: Some("rapport.pdf".into()),
+        size: Some(120_000),
+        magic: Some("PDF document".into()),
+        md5: None,
+        sha256: None,
+        state: Some("CLOSED".into()),
+    }));
     ev.push(arp(at(8, 0), "10.0.1.10", "00:50:56:aa:bb:cc"));
     ev.push(arp(at(8, 0), "10.0.1.42", "3c:22:fb:12:34:56"));
     ev.push(alert(at(10, 0), "10.0.1.42", "10.0.1.10"));
@@ -604,25 +635,59 @@ fn config(dir: &Path) -> StoreConfig {
     }
 }
 
-/// The fixture is built once per test binary (in `CARGO_TARGET_TMPDIR`,
-/// replaced at each run) and copied for every test.
+/// The fixture is built once per test binary build (in
+/// `CARGO_TARGET_TMPDIR`, keyed by the binary's name and mtime) and copied
+/// for every test. Safe with one process per test (nextest): each process
+/// builds into its own temporary directory and renames it into place; the
+/// first rename wins and the others use the winner's copy.
 fn template() -> &'static Path {
     static TEMPLATE: OnceLock<PathBuf> = OnceLock::new();
     TEMPLATE.get_or_init(|| {
         let exe = std::env::current_exe().unwrap();
         let name = exe.file_stem().unwrap().to_string_lossy().into_owned();
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fixture-{name}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        build(&dir);
+        let built = std::fs::metadata(&exe)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let prefix = format!("fixture-{name}-");
+        let dir = base.join(format!("{prefix}{built}"));
+        if !dir.join(READY).exists() {
+            let tmp = base.join(format!("{prefix}{built}.tmp-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            std::fs::create_dir_all(&tmp).unwrap();
+            build(&tmp);
+            std::fs::write(tmp.join(READY), b"").unwrap();
+            if std::fs::rename(&tmp, &dir).is_err() {
+                // Another process won the race.
+                assert!(dir.join(READY).exists(), "{}", dir.display());
+                let _ = std::fs::remove_dir_all(&tmp);
+            }
+        }
+        // Best effort: drop the copies of older builds of this binary.
+        if let Ok(rd) = std::fs::read_dir(base) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if n.starts_with(&prefix) && !n.contains(".tmp-") && e.path() != dir {
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+            }
+        }
         dir
     })
 }
+
+/// Marks a complete fixture template.
+const READY: &str = "fixture.ready";
 
 fn copy_dir(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
         let e = e.unwrap();
+        if e.file_name() == READY {
+            continue;
+        }
         let target = to.join(e.file_name());
         if e.file_type().unwrap().is_dir() {
             copy_dir(&e.path(), &target);

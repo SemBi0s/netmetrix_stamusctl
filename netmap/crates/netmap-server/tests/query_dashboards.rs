@@ -164,6 +164,31 @@ fn graph_filters_proto_and_port() {
     ));
 }
 
+/// Fixture content used by Tasks 8 and 21: QUIC (UDP/443) and a file.
+#[test]
+fn fixture_has_quic_and_files() {
+    let f = fixture_store();
+    let mut p = params();
+    p.proto = Some("udp".into());
+    p.port = Some(443);
+    let g = graph(&f.conn(), f.dir.path(), &p, &f.nets, 300).unwrap();
+    let e = g
+        .edges
+        .iter()
+        .find(|e| e.src == "10.0.2.4" && e.dst == "198.51.100.7")
+        .unwrap();
+    assert_eq!(e.services, vec!["QUIC/443".to_string()]);
+    let files: i64 = f
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM v_files WHERE dataset = 'live' AND filename = 'rapport.pdf'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(files, 1);
+}
+
 #[test]
 fn service_label_fallbacks() {
     assert_eq!(service_label("TCP", Some(445), Some("smb")), "SMB/445");

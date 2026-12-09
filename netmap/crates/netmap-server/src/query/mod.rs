@@ -97,7 +97,9 @@ impl Params {
 
     /// [`grain_for`] the range, except that live minute rollups only cover
     /// the last `minute_days`: a range starting earlier reads hours.
-    /// (Replays keep their minute rollups for their whole life.)
+    /// (Replays keep their minute rollups for their whole life.) With
+    /// [`Grain::Hour`], `from` is truncated to the hour: the first hour's
+    /// flows are counted whole (see [`Params::reads`]).
     pub fn grain(&self) -> Grain {
         match grain_for(self.from, self.to) {
             Grain::Minute

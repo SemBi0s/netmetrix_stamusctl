@@ -185,9 +185,9 @@ fn group_ranges(nets: &Networks, g: GroupSel) -> Option<Vec<(u128, u128)>> {
     }
 }
 
-/// `s`: the conversation rollups of the range pre-aggregated over buckets,
-/// keyed by `(src_ip, dst_ip, proto, dst_port, app_proto)`, with
-/// `b` = bytes both ways and `flows`. With `group` (drill-down), only rows
+/// `s`: the conversation rollup rows of the range (`src_ip, dst_ip, proto,
+/// dst_port, app_proto`, `b` = bytes both ways, `flows`). Not pre-aggregated
+/// over buckets: with few repeated conversations that doubles the cost. With `group` (drill-down), only rows
 /// with an end inside the group's ranges.
 fn conv_bytes(
     c: &Connection,
