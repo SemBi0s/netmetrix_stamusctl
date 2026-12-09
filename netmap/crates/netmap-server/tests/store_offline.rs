@@ -50,6 +50,16 @@ fn no_extension_is_fetched_or_installed() {
     .unwrap();
 
     let c = s.reader().unwrap();
+    // Autoload and autoinstall are both off: a missing extension fails loudly
+    // instead of being fetched.
+    for setting in ["autoload_known_extensions", "autoinstall_known_extensions"] {
+        let on: bool = c
+            .query_row(&format!("SELECT current_setting('{setting}')"), [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(!on, "{setting} must be false");
+    }
     // Parquet and time zones (ICU) work from the statically linked build.
     let pq = data.path().join("t.parquet");
     c.execute_batch(&format!(
