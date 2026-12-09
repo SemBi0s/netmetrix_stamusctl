@@ -11,7 +11,7 @@ use crate::shell::{
     common::{EmptyState, ErrorBanner, LoadingBar},
     use_app,
 };
-use crate::state::parse_port_detail;
+use crate::state::{ViewState, parse_port_detail};
 use leptos::prelude::*;
 use netmap_types::{PortHeatmap, PortStat, PortTalker, PortsKpis, ProtoStat};
 use nmx_ds::{Card, MetricStat, TabItem, Tabs};
@@ -141,21 +141,18 @@ pub fn PortsDashboard(
     };
     let state = Memo::new(move |_| gvm::fetch_state(&app.state.get()));
 
-    // Tabs <-> `ps`, each side guarded so they never ping-pong.
-    let tab = RwSignal::new(String::new());
+    // The URL state is the only source of truth: the tab follows `ps`, and a
+    // later tab click writes it back (never the initial value).
+    let tab = RwSignal::new(vm::tab_id(app.state.with_untracked(|s| s.port_src)).to_string());
     Effect::new(move |_| {
-        let want = if app.state.with(|s| s.port_src) {
-            "src"
-        } else {
-            "dst"
-        };
+        let want = vm::tab_id(app.state.with(|s| s.port_src));
         if tab.get_untracked() != want {
             tab.set(want.into());
         }
     });
-    Effect::new(move |_| {
-        let src = tab.get() == "src";
-        if app.state.with_untracked(|s| s.port_src) != src {
+    Effect::new(move |first: Option<()>| {
+        let src = vm::tab_is_src(&tab.get());
+        if first.is_some() && app.state.with_untracked(|s| s.port_src) != src {
             app.state.update(|s| s.port_src = src);
         }
     });
@@ -212,12 +209,47 @@ pub fn PortsDashboard(
         view! { <div><p class="eyebrow">{title}</p>{list}</div> }
     };
 
+    // Services seen on either side, so a port opened from the other side's
+    // list (deep link, tab switch) keeps its name.
+    let known = RwSignal::new(Vec::<((String, u16), String)>::new());
+    Effect::new(move |_| {
+        let Some(p) = ports.get() else { return };
+        known.update(|k| {
+            for s in p.iter().filter(|s| !s.service.is_empty()) {
+                if let Some(n) = s.port {
+                    let key = (s.proto.to_ascii_lowercase(), n);
+                    k.retain(|(x, _)| *x != key);
+                    k.push((key, s.service.clone()));
+                }
+            }
+        });
+    });
+    let wrap = NodeRef::<leptos::html::Div>::new();
+    Effect::new(move |_| {
+        let (Some(el), sel) = (wrap.get(), opened.get()) else {
+            return;
+        };
+        ports.track();
+        let want = sel.map(|(p, n)| vm::pick_key(&p, n));
+        if let Ok(list) = el.query_selector_all("[data-pd]") {
+            for i in 0..list.length() {
+                if let Some(b) = list
+                    .item(i)
+                    .and_then(|n| n.dyn_into::<web_sys::Element>().ok())
+                {
+                    let on = b.get_attribute("data-pd") == want;
+                    let _ = b.set_attribute("aria-pressed", if on { "true" } else { "false" });
+                }
+            }
+        }
+    });
     let port_table = move || {
         ports.get().map(|p| {
-            let sel = opened.get();
-            let rows = vm::port_rows(&p, sel.as_ref());
-            let html = html_table("tbl", vm::PORT_COLS, &rows, &state.get());
-            view! { <div class="tbl-wrap tbl-wrap--ports" inner_html=html on:click=pick></div> }
+            // Independent of the opened port: selecting only flips aria-pressed
+            // (below), so focus and scroll stay where they are.
+            let rows = vm::port_rows(&p, None);
+            let html = html_table("tbl", vm::PORT_COLS, &rows, &ViewState::default());
+            view! { <div class="tbl-wrap tbl-wrap--ports" node_ref=wrap inner_html=html on:click=pick></div> }
         })
     };
 
@@ -232,7 +264,18 @@ pub fn PortsDashboard(
         let title = vm::port_title(
             &proto,
             port,
-            stat.as_ref().map_or("", |s| s.service.as_str()),
+            &stat
+                .as_ref()
+                .map(|s| s.service.clone())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    known.with(|k| {
+                        k.iter()
+                            .find(|(x, _)| *x == (proto.to_ascii_lowercase(), port))
+                            .map(|(_, v)| v.clone())
+                    })
+                })
+                .unwrap_or_default(),
         );
         let rows = talkers.with(|t| match t {
             Some((k, rows)) if *k == Some((proto.clone(), port)) => Some(vm::talker_rows(rows)),

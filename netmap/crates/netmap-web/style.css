@@ -194,7 +194,7 @@
 .hm__rows { list-style: none; margin: 0; padding: 0; font-size: 12px; color: var(--text-muted); }
 .hm__rows li { height: 22px; line-height: 22px; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hm__plot { position: relative; }
-.hm__svg { display: block; width: 100%; height: calc(var(--rows) * 22px); background: var(--hm0); border: 1px solid var(--border-subtle); shape-rendering: crispEdges; }
+.hm__svg { display: block; width: 100%; height: calc(var(--rows) * 22px); background: var(--hm0); box-shadow: 0 0 0 1px var(--border-subtle); shape-rendering: crispEdges; }
 .hm__svg path { fill: var(--c); }
 .hm__cur { fill: none; stroke: var(--text-strong); stroke-width: 2; vector-effect: non-scaling-stroke; }
 .hm__legend { display: inline-flex; align-items: center; gap: 4px; }

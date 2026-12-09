@@ -6,6 +6,9 @@ use serde::de::DeserializeOwned;
 
 pub const BASE: &str = "/netmap/api";
 
+/// Shown when the server cannot be reached or its body cannot be decoded.
+const UNREADABLE: &str = "Le serveur est injoignable ou sa réponse est illisible.";
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ApiError {
     /// Session lost (401/403, login redirect, HTML instead of JSON); the browser is being sent to the login page.
@@ -80,7 +83,7 @@ pub fn now() -> chrono::DateTime<chrono::Utc> {
 }
 
 fn net_err(_: gloo_net::Error) -> ApiError {
-    ApiError::Message("Le serveur est injoignable ou sa réponse est illisible.".into())
+    ApiError::Message(UNREADABLE.into())
 }
 
 /// Extracts the `error` text of a failed response.
@@ -130,9 +133,7 @@ async fn fetch_text(url: &str) -> Result<String, ApiError> {
 
 /// Decoding is the only generic part, so each endpoint type adds little code.
 pub fn parse<T: DeserializeOwned>(text: &str) -> Result<T, ApiError> {
-    serde_json::from_str(text).map_err(|_| {
-        ApiError::Message("Le serveur est injoignable ou sa réponse est illisible.".into())
-    })
+    serde_json::from_str(text).map_err(|_| ApiError::Message(UNREADABLE.into()))
 }
 
 async fn fetch<T: DeserializeOwned>(url: &str) -> Result<T, ApiError> {

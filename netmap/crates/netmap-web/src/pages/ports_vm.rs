@@ -34,6 +34,15 @@ pub fn talkers_path(proto: &str, port: u16) -> String {
     )
 }
 
+/// Tabs id of the port side, and back.
+pub fn tab_id(src: bool) -> &'static str {
+    if src { "src" } else { "dst" }
+}
+
+pub fn tab_is_src(id: &str) -> bool {
+    id == "src"
+}
+
 /// `pd` value of a port: lower-case protocol, slash, port.
 pub fn pick_key(proto: &str, port: u16) -> String {
     format!("{}/{port}", proto.to_ascii_lowercase())
@@ -283,7 +292,10 @@ pub fn tip_text(h: &PortHeatmap, row: usize, col: usize) -> Option<String> {
 }
 
 pub fn legend_max(h: &PortHeatmap) -> String {
-    format!("{} flux par intervalle", fmt_count(heat_max(h)))
+    format!(
+        "{} flux par intervalle · échelle racine carrée",
+        fmt_count(heat_max(h))
+    )
 }
 
 fn fmt_step(s: u32) -> String {
@@ -429,6 +441,20 @@ mod tests {
             "never a raw separator in the path"
         );
         assert_eq!(HEATMAP_PATH, "/ports/heatmap?limit=12");
+    }
+
+    #[test]
+    fn deep_link_side_and_tab_agree() {
+        use crate::state::ViewState;
+        for (q, tab) in [
+            ("ps=src", "src"),
+            ("", "dst"),
+            ("ps=src&pd=tcp%2F445", "src"),
+        ] {
+            let st = ViewState::from_query(q);
+            assert_eq!(tab_id(st.port_src), tab, "{q}");
+            assert_eq!(tab_is_src(tab_id(st.port_src)), st.port_src);
+        }
     }
 
     #[test]
@@ -723,7 +749,10 @@ mod tests {
         assert!(tip_text(&h, 0, 0).unwrap().ends_with(" · 0 flux"));
         assert_eq!(tip_text(&h, 2, 0), None);
         assert_eq!(tip_text(&h, 0, 5), None);
-        assert_eq!(legend_max(&h), "9 flux par intervalle");
+        assert_eq!(
+            legend_max(&h),
+            "9 flux par intervalle · échelle racine carrée"
+        );
         assert_eq!(
             heat_label(&h),
             "Activité par port : 2 ports sur 5 intervalles de 1 min."
