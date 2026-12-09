@@ -2,6 +2,7 @@ pub mod common;
 pub mod datasets;
 pub mod range;
 pub mod search;
+pub mod side_panel;
 pub mod theme;
 pub mod topbar;
 

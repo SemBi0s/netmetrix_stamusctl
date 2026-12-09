@@ -79,6 +79,7 @@ pub fn DsGallery() -> impl IntoView {
                 <h2>"Tabs"</h2>
                 <Tabs items=tabs value=tab />
             </Card>
+            <GraphFixture />
             <TestGraph />
         </section>
     }
@@ -153,5 +154,24 @@ fn TestGraph() -> impl IntoView {
                 <span class="mono">{move || selected.get().unwrap_or_else(|| "aucune".into())}</span>
             </p>
         </Card>
+    }
+}
+
+/// The full Graph page fed by a fixture (no network), to eyeball layout,
+/// ranks, alert word, detail and keyboard path.
+#[cfg(feature = "dev-gallery")]
+#[component]
+fn GraphFixture() -> impl IntoView {
+    use super::graphe::{GraphDashboard, Phase};
+    use super::graphe_vm::fixture;
+    let (g, top) = fixture();
+    view! {
+        <h2>"Page Graphe (jeu de test)"</h2>
+        <GraphDashboard
+            data=Signal::stored(g)
+            top=Signal::stored(top)
+            phase=Signal::stored(Phase::Ready)
+            error=Signal::stored(None::<String>)
+        />
     }
 }

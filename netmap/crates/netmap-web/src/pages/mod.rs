@@ -1,6 +1,7 @@
 pub mod chemins;
 pub mod ds_gallery;
 pub mod graphe;
+pub mod graphe_vm;
 pub mod host;
 pub mod ports;
 pub mod reseaux;
