@@ -1,6 +1,6 @@
 //! "Voisins": the compact graph of the host and its peers; a click opens that host.
 
-use super::{Res, loaded, none_line, phase_of};
+use super::{Raw, Res, loaded, none_line, phase_raw};
 use crate::canvas::GraphView;
 use crate::pages::graphe::Phase;
 use crate::pages::graphe_vm::{Pick, classify_pick};
@@ -11,11 +11,7 @@ use leptos_router::hooks::use_navigate;
 use netmap_types::GraphResponse;
 
 #[component]
-pub fn NeighboursCard(
-    ip: String,
-    #[prop(into)] neighbours: Signal<Load<GraphResponse>>,
-    retry: Callback<Res>,
-) -> impl IntoView {
+pub fn NeighboursCard(ip: String, neighbours: Signal<Raw>, retry: Callback<Res>) -> impl IntoView {
     let app = use_app();
     let navigate = use_navigate();
     let here = ip.clone();
@@ -29,16 +25,19 @@ pub fn NeighboursCard(
             );
         }
     });
-    let data = Memo::new(move |_| match neighbours.get() {
-        Load::Ready(g) => g,
-        _ => GraphResponse {
-            nodes: vec![],
-            edges: vec![],
+    let data = Memo::new(
+        move |_| match neighbours.get().and_then(vm::decode::<GraphResponse>) {
+            Load::Ready(g) => g,
+            _ => GraphResponse {
+                nodes: vec![],
+                edges: vec![],
+            },
         },
-    });
+    );
     let key = Memo::new(move |_| vm::neighbours_cache_key(&ip, &app.state.get()));
     // The host alone is not a graph: need at least one neighbour.
-    let phase = Memo::new(move |_| phase_of(&neighbours.get(), |g| g.nodes.len() < 2));
+    let phase =
+        Memo::new(move |_| phase_raw(&neighbours.get(), |g: &GraphResponse| g.nodes.len() < 2));
     view! {
         {move || match phase.get() {
             Phase::Ready => {

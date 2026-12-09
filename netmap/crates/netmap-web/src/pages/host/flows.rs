@@ -1,15 +1,14 @@
 //! "Tous les flux de ou vers cet hôte": filters kept in the URL (`fd fp fo fr`),
 //! keyset pagination ("Charger plus"), CSV export of the same filters.
 
-use super::{HostLink, More, Res, loaded, raw_line};
+use super::{More, Res, host_click, loaded, raw_line};
 use crate::api;
-use crate::i18n::{fmt_bytes, fmt_count, fmt_time_local_secs};
+use crate::i18n::fmt_count;
 use crate::pages::host_vm::{self as vm, FlowsList, Load};
 use crate::shell::use_app;
 use crate::state::FlowDir;
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
-use netmap_types::FlowRow;
 use nmx_ds::{Button, ButtonVariant, Input, Size};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -33,35 +32,32 @@ pub fn FlowsCard(
     let peer = RwSignal::new(f0.peer.unwrap_or_default());
     let port = RwSignal::new(f0.port.map(|p| p.to_string()).unwrap_or_default());
     let proto = RwSignal::new(f0.proto.unwrap_or_default());
+    let parsed = Memo::new(move |_| {
+        (
+            vm::parse_peer_draft(&peer.get()),
+            vm::parse_port_draft(&port.get()),
+            vm::parse_proto_draft(&proto.get()),
+        )
+    });
     let peer_err = Signal::derive(move || {
-        vm::parse_peer_draft(&peer.get())
-            .is_err()
+        parsed
+            .with(|p| p.0.is_err())
             .then(|| "Adresse IP invalide.".to_string())
     });
     let port_err = Signal::derive(move || {
-        vm::parse_port_draft(&port.get())
-            .is_err()
+        parsed
+            .with(|p| p.1.is_err())
             .then(|| "Port invalide (0 à 65535).".to_string())
     });
-    let drafts = move |untracked: bool| {
-        let (a, b, c) = if untracked {
-            (
-                peer.get_untracked(),
-                port.get_untracked(),
-                proto.get_untracked(),
-            )
-        } else {
-            (peer.get(), port.get(), proto.get())
-        };
-        Some((
-            vm::parse_peer_draft(&a).ok()?,
-            vm::parse_port_draft(&b).ok()?,
-            vm::parse_proto_draft(&c),
-        ))
-    };
+    // The valid drafts as a filter triple; `None` while one of them is invalid.
+    let valid = move |p: &(
+        Result<Option<String>, ()>,
+        Result<Option<u16>, ()>,
+        Option<String>,
+    )| { Some((p.0.clone().ok()?, p.1.ok()?, p.2.clone())) };
     let pending: Rc<RefCell<Option<Timeout>>> = Rc::new(RefCell::new(None));
     Effect::new(move |_| {
-        let Some((np, nport, nproto)) = drafts(false) else {
+        let Some((np, nport, nproto)) = parsed.with(valid) else {
             return;
         };
         let commit = move || {
@@ -80,7 +76,10 @@ pub fn FlowsCard(
     });
     Effect::new(move |_| {
         let f = app.state.with(|s| s.flows.clone());
-        if drafts(true).is_some_and(|d| d != (f.peer.clone(), f.port, f.proto.clone())) {
+        if parsed
+            .with_untracked(valid)
+            .is_some_and(|d| d != (f.peer.clone(), f.port, f.proto.clone()))
+        {
             peer.set(f.peer.unwrap_or_default());
             port.set(f.port.map(|p| p.to_string()).unwrap_or_default());
             proto.set(f.proto.unwrap_or_default());
@@ -122,16 +121,30 @@ pub fn FlowsCard(
         }
     };
 
-    let rows = move || {
-        flows.with(|l| match l {
-            Load::Ready(l) => l.rows.clone(),
-            _ => Vec::new(),
-        })
-    };
     let has_rows = move || {
         flows.with(|l| matches!(l, Load::Ready(l) if l.raw.is_none() && !l.rows.is_empty()))
     };
-    let ip_row = StoredValue::new(ip);
+    const FLOW_COLS: &[(&str, bool)] = &[
+        ("Début", false),
+        ("Durée", false),
+        ("Source", false),
+        ("Destination", false),
+        ("Proto", false),
+        ("App", false),
+        ("Paquets →/←", true),
+        ("Octets →/←", true),
+        ("État", false),
+    ];
+    let html = Signal::derive(move || {
+        let st = app.state.get_untracked();
+        flows.with(|l| match l {
+            Load::Ready(l) => {
+                let rows: Vec<_> = l.rows.iter().map(|r| vm::flow_cells(r, &ip)).collect();
+                vm::html_table("tbl tbl--flows", FLOW_COLS, &rows, &st)
+            }
+            _ => String::new(),
+        })
+    });
     let total = move || {
         flows.with(|l| match l {
             Load::Ready(l) if l.raw.is_none() => Some((l.rows.len() as u64, l.total)),
@@ -174,28 +187,7 @@ pub fn FlowsCard(
             })
         }}
         <Show when=has_rows>
-            <div class="tbl-wrap tbl-wrap--flows">
-                <table class="tbl tbl--flows">
-                    <thead>
-                        <tr>
-                            <th scope="col">"Début"</th>
-                            <th scope="col">"Durée"</th>
-                            <th scope="col">"Source"</th>
-                            <th scope="col">"Destination"</th>
-                            <th scope="col">"Proto"</th>
-                            <th scope="col">"App"</th>
-                            <th scope="col" class="r">"Paquets →/←"</th>
-                            <th scope="col" class="r">"Octets →/←"</th>
-                            <th scope="col">"État"</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <For each=rows key=vm::flow_key let:r>
-                            {flow_row(r, ip_row.get_value())}
-                        </For>
-                    </tbody>
-                </table>
-            </div>
+            <div class="tbl-wrap tbl-wrap--flows" inner_html=move || html.get() on:click=host_click()></div>
         </Show>
         <div class="flows-more">
             <Show when=has_more>
@@ -213,32 +205,5 @@ pub fn FlowsCard(
                 _ => ().into_any(),
             }}
         </div>
-    }
-}
-
-/// The host's own side is plain text, the other one links to its page.
-fn endpoint(host: &str, ip: String, port: Option<u16>) -> AnyView {
-    let text = vm::fmt_endpoint(&ip, port);
-    if ip == host {
-        view! { <span class="mono flow-self">{text}</span> }.into_any()
-    } else {
-        view! { <HostLink ip=ip text=text /> }.into_any()
-    }
-}
-
-fn flow_row(r: FlowRow, host: String) -> impl IntoView {
-    let dur = vm::fmt_duration(r.ts_start, r.ts_end);
-    view! {
-        <tr>
-            <td class="mono">{fmt_time_local_secs(r.ts_start)}</td>
-            <td class="mono">{dur}</td>
-            <td>{endpoint(&host, r.src_ip.clone(), r.src_port)}</td>
-            <td>{endpoint(&host, r.dst_ip.clone(), r.dst_port)}</td>
-            <td>{r.proto}</td>
-            <td>{r.app_proto.unwrap_or_default()}</td>
-            <td class="r mono">{format!("{} / {}", fmt_count(r.pkts_ts), fmt_count(r.pkts_tc))}</td>
-            <td class="r mono">{format!("{} / {}", fmt_bytes(r.bytes_ts), fmt_bytes(r.bytes_tc))}</td>
-            <td>{r.state.unwrap_or_default()}</td>
-        </tr>
     }
 }

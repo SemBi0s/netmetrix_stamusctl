@@ -235,19 +235,19 @@ fn HostFixture() -> impl IntoView {
     use super::host::{HostDashboard, HostData, More};
     use super::host_vm::{FIXTURE_IP, FlowsList, Listing, Load, fixture};
     let noop = Callback::new(|_: super::host::Res| {});
-    fn list<T>(raw: bool, v: T) -> Signal<Load<Listing<T>>>
-    where
-        T: Clone + PartialEq + Send + Sync + 'static,
-    {
-        Signal::stored(Load::Ready(if raw {
-            Listing::Raw(30)
-        } else {
-            Listing::Data(v)
-        }))
+    fn raw<T: serde::Serialize>(v: T) -> Signal<Load<serde_json::Value>> {
+        Signal::stored(Load::Ready(serde_json::to_value(v).unwrap()))
     }
-    let build = |raw: bool, unknown: bool| {
+    fn lst<T: serde::Serialize>(notice: bool, v: T) -> Signal<Load<serde_json::Value>> {
+        raw(if notice {
+            serde_json::json!({"retained_days": 30})
+        } else {
+            serde_json::to_value(v).unwrap()
+        })
+    }
+    let build = |notice: bool, unknown: bool| {
         let f = fixture();
-        let flows = if raw {
+        let flows = if notice {
             FlowsList::first("raw".into(), Listing::Raw(30))
         } else {
             f.flows
@@ -259,13 +259,13 @@ fn HostFixture() -> impl IntoView {
         };
         HostData {
             summary: Signal::stored(summary),
-            timeline: Signal::stored(Load::Ready(f.timeline)),
-            neighbours: Signal::stored(Load::Ready(f.neighbours)),
-            peers: list(raw, f.peers),
-            services: list(raw, f.services),
-            names: list(raw, f.names),
-            alerts: list(raw, f.alerts),
-            files: list(raw, f.files),
+            timeline: raw(f.timeline),
+            neighbours: raw(f.neighbours),
+            peers: lst(notice, f.peers),
+            services: lst(notice, f.services),
+            names: lst(notice, f.names),
+            alerts: lst(notice, f.alerts),
+            files: lst(notice, f.files),
             flows: Signal::stored(Load::Ready(flows)),
             more: Signal::stored(More::Idle),
             retry: noop,

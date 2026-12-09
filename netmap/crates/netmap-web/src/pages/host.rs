@@ -14,7 +14,7 @@ use super::graphe::Phase;
 use super::host_vm::{self as vm, FlowsList, Listing, Load};
 use crate::api;
 use crate::shell::{
-    AppCtx, BASE_PATH,
+    AppCtx,
     common::{EmptyState, ErrorBanner, LoadingBar},
     use_app,
 };
@@ -22,12 +22,10 @@ use crate::state::ViewState;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use leptos_router::hooks::{use_navigate, use_params_map};
-use netmap_types::{
-    AlertSeen, FileSeen, FlowPage, GraphResponse, HostServices, HostSummary, NameSeen, Peer,
-    TimelineResponse,
-};
+use netmap_types::{FlowPage, HostSummary};
 use nmx_ds::{Button, ButtonVariant, Card, Size};
 use serde::de::DeserializeOwned;
+use wasm_bindgen::JsCast;
 
 /// One independently loaded resource (index into the retry counters).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,13 +55,15 @@ pub enum More {
 #[derive(Clone, Copy)]
 pub struct HostData {
     pub summary: Signal<Load<HostSummary>>,
-    pub timeline: Signal<Load<TimelineResponse>>,
-    pub neighbours: Signal<Load<GraphResponse>>,
-    pub peers: Signal<Load<Listing<Vec<Peer>>>>,
-    pub services: Signal<Load<Listing<HostServices>>>,
-    pub names: Signal<Load<Listing<Vec<NameSeen>>>>,
-    pub alerts: Signal<Load<Listing<Vec<AlertSeen>>>>,
-    pub files: Signal<Load<Listing<Vec<FileSeen>>>>,
+    // Raw bodies: each card decodes its own type where it draws, so no
+    // per-type reactive machinery is instantiated for them.
+    pub timeline: Signal<Raw>,
+    pub neighbours: Signal<Raw>,
+    pub peers: Signal<Raw>,
+    pub services: Signal<Raw>,
+    pub names: Signal<Raw>,
+    pub alerts: Signal<Raw>,
+    pub files: Signal<Raw>,
     pub flows: Signal<Load<FlowsList>>,
     pub more: Signal<More>,
     pub retry: Callback<Res>,
@@ -95,7 +95,7 @@ pub fn HostPage() -> impl IntoView {
 
 /// One non-generic fetch path for every card (a single set of reactive and
 /// request instances in the wasm); the typed views decode from it below.
-type Raw = Load<serde_json::Value>;
+pub type Raw = Load<serde_json::Value>;
 
 /// A refresh that fails keeps the data on screen; only a first failure shows.
 ///
@@ -141,12 +141,32 @@ where
     Memo::new(move |_| raw.get().and_then(vm::decode::<T>)).into()
 }
 
-/// Same, for the lists that may answer "raw detail no longer kept".
-fn typed_list<T>(raw: Signal<Raw>) -> Signal<Load<Listing<T>>>
-where
-    T: DeserializeOwned + Clone + PartialEq + Send + Sync + 'static,
-{
-    Memo::new(move |_| raw.get().and_then(vm::decode_list::<T>)).into()
+/// Body of a card from its raw answer; an unreadable body is that card's error.
+pub fn card<T: DeserializeOwned>(
+    raw: Raw,
+    res: Res,
+    retry: Callback<Res>,
+    ready: impl FnOnce(T) -> AnyView,
+) -> AnyView {
+    loaded(raw.and_then(vm::decode::<T>), res, retry, ready)
+}
+
+/// Same, for lists that may answer the raw-retention notice.
+pub fn list_card<T: DeserializeOwned>(
+    raw: Raw,
+    res: Res,
+    retry: Callback<Res>,
+    ready: impl FnOnce(T) -> AnyView,
+) -> AnyView {
+    loaded(
+        raw.and_then(vm::decode_list::<T>),
+        res,
+        retry,
+        |l| match l {
+            Listing::Raw(d) => raw_line(d),
+            Listing::Data(v) => ready(v),
+        },
+    )
 }
 
 #[component]
@@ -176,19 +196,16 @@ fn HostLoader(ip: String) -> impl IntoView {
             vm::host_api(&ip, suffix),
         )
     };
-    let timeline = typed::<TimelineResponse>(raw(Res::Timeline, "/timeline?step=auto"));
-    let neighbours = typed::<GraphResponse>(raw(
+    let timeline = raw(Res::Timeline, "/timeline?step=auto");
+    let neighbours = raw(
         Res::Neighbours,
         &format!("/neighbours?limit={}", vm::NEIGHBOURS_LIMIT),
-    ));
-    let peers = typed_list::<Vec<Peer>>(raw(
-        Res::Peers,
-        &format!("/peers?limit={}", vm::PEERS_LIMIT),
-    ));
-    let services = typed_list::<HostServices>(raw(Res::Services, "/services"));
-    let names = typed_list::<Vec<NameSeen>>(raw(Res::Names, "/names"));
-    let alerts = typed_list::<Vec<AlertSeen>>(raw(Res::Alerts, "/alerts"));
-    let files = typed_list::<Vec<FileSeen>>(raw(Res::Files, "/files"));
+    );
+    let peers = raw(Res::Peers, &format!("/peers?limit={}", vm::PEERS_LIMIT));
+    let services = raw(Res::Services, "/services");
+    let names = raw(Res::Names, "/names");
+    let alerts = raw(Res::Alerts, "/alerts");
+    let files = raw(Res::Files, "/files");
 
     // Flows: first page on a key change (window or filters), then keyset pages
     // on demand. No 30 s refresh: it would drop the pages already appended.
@@ -348,22 +365,22 @@ fn HostCards(ip: String, data: HostData) -> impl IntoView {
                 <neighbours::NeighboursCard ip=ip_n neighbours=data.neighbours retry=retry />
             </Panel>
             <Panel title="Principaux pairs" class="span-6">
-                <peers::PeersCard peers=data.peers retry=retry />
+                {peers::peers_card(data.peers, retry)}
             </Panel>
             <Panel title="Services utilisés (client)" class="span-3">
-                <peers::ServicesCard services=data.services client=true retry=retry />
+                {peers::services_card(data.services, true, retry)}
             </Panel>
             <Panel title="Services rendus (serveur)" class="span-3">
-                <peers::ServicesCard services=data.services client=false retry=retry />
+                {peers::services_card(data.services, false, retry)}
             </Panel>
             <Panel title="Noms contactés" class="span-4">
-                <extras::NamesCard names=data.names retry=retry />
+                {extras::names_card(data.names, retry)}
             </Panel>
             <Panel title="Alertes impliquant cet hôte" class="span-4">
-                <extras::AlertsCard alerts=data.alerts retry=retry />
+                {extras::alerts_card(data.alerts, retry)}
             </Panel>
             <Panel title="Fichiers transférés" class="span-4">
-                <extras::FilesCard files=data.files retry=retry />
+                {extras::files_card(data.files, retry)}
             </Panel>
             <Panel title="Tous les flux de ou vers cet hôte" class="span-12">
                 <flows::FlowsCard
@@ -418,48 +435,55 @@ pub fn loaded<T>(
     }
 }
 
-/// Coarse phase of a card. Cards remount their body only when it changes, so a
-/// refresh never resets a canvas, a hover or the keyboard focus.
-pub fn phase_of<T>(l: &Load<T>, is_empty: impl Fn(&T) -> bool) -> Phase {
-    match l {
+/// Phase of a card whose raw body decodes to `T`; undecodable counts as an error.
+pub fn phase_raw<T: DeserializeOwned>(raw: &Raw, is_empty: impl Fn(&T) -> bool) -> Phase {
+    match raw {
+        Load::Ready(v) => match vm::decode::<T>(v.clone()) {
+            Ok(t) if is_empty(&t) => Phase::Empty,
+            Ok(_) => Phase::Ready,
+            Err(_) => Phase::Error,
+        },
         Load::Loading => Phase::Loading,
-        Load::Error(_) | Load::NotFound => Phase::Error,
-        Load::Ready(v) if is_empty(v) => Phase::Empty,
-        Load::Ready(_) => Phase::Ready,
+        _ => Phase::Error,
     }
 }
 
-/// Link to another host's page (plain text when `ip` is not an address).
-#[component]
-pub fn HostLink(
-    #[prop(into)] ip: String,
-    #[prop(optional, into)] text: Option<String>,
-) -> impl IntoView {
-    let label = text.unwrap_or_else(|| ip.clone());
-    if vm::parse_host_param(&ip).is_none() {
-        return view! { <span class="mono">{label}</span> }.into_any();
-    }
+/// One delegated click handler for every host link of a table built by
+/// [`vm::html_table`]: plain clicks navigate in the app, modified ones keep
+/// the browser's behaviour (the `href` is real).
+pub fn host_click() -> impl Fn(leptos::ev::MouseEvent) + 'static {
     let app = use_app();
     let navigate = use_navigate();
-    let href = format!(
-        "{BASE_PATH}{}",
-        vm::host_path(&ip, &app.state.get_untracked())
-    );
-    view! {
-        <a
-            class="host-link mono"
-            href=href
-            on:click=move |ev| {
-                if !(ev.ctrl_key() || ev.meta_key() || ev.shift_key() || ev.button() != 0) {
-                    ev.prevent_default();
-                    navigate(&vm::host_path(&ip, &app.state.get_untracked()), Default::default());
-                }
-            }
-        >
-            {label}
-        </a>
+    move |ev| {
+        if ev.ctrl_key() || ev.meta_key() || ev.shift_key() || ev.button() != 0 {
+            return;
+        }
+        let ip = ev
+            .target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .and_then(|e| e.closest("a[data-ip]").ok().flatten())
+            .and_then(|a| a.get_attribute("data-ip"));
+        if let Some(ip) = ip {
+            ev.prevent_default();
+            navigate(
+                &vm::host_path(&ip, &app.state.get_untracked()),
+                Default::default(),
+            );
+        }
     }
-    .into_any()
+}
+
+/// A scrolling table, or the empty line.
+pub fn table(
+    cols: &'static [(&'static str, bool)],
+    rows: Vec<Vec<vm::Cell>>,
+    empty: &'static str,
+) -> AnyView {
+    if rows.is_empty() {
+        return none_line(empty);
+    }
+    let html = vm::html_table("tbl", cols, &rows, &use_app().state.get_untracked());
+    view! { <div class="tbl-wrap" inner_html=html on:click=host_click()></div> }.into_any()
 }
 
 /// Empty-list line shared by the table cards.

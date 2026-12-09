@@ -173,6 +173,39 @@ pub fn timeline_geom(points: &[TimelinePoint], step_secs: u32) -> TlGeom {
     }
 }
 
+/// SVG path of one series: sent (`up`, above the baseline) or received.
+pub fn bars_path(g: &TlGeom, up: bool) -> String {
+    use std::fmt::Write;
+    let mut d = String::new();
+    for b in &g.bars {
+        let (y, h) = if up {
+            (g.mid - b.up, b.up)
+        } else {
+            (g.mid, b.down)
+        };
+        if h > 0.0 {
+            let _ = write!(d, "M{:.1} {:.1}h{:.1}v{:.1}h-{:.1}z", b.x, y, b.w, h, b.w);
+        }
+    }
+    d
+}
+
+/// The bar under a pointer at `frac` (0..1) of the chart width: the nearest one.
+pub fn slot_at(g: &TlGeom, frac: f32) -> Option<usize> {
+    if frac.is_nan() || g.bars.is_empty() {
+        return None;
+    }
+    let x = frac.clamp(0.0, 1.0) * TL_W;
+    let centre = |i: usize| g.bars[i].sx + g.bars[i].sw / 2.0;
+    let i = g.bars.partition_point(|b| b.sx + b.sw / 2.0 < x);
+    let prev = i.checked_sub(1);
+    let next = (i < g.bars.len()).then_some(i);
+    match (prev, next) {
+        (Some(p), Some(n)) => Some(if x - centre(p) <= centre(n) - x { p } else { n }),
+        (p, n) => p.or(n),
+    }
+}
+
 /// Arrow-key navigation of the timeline: next active point, `None` to clear.
 pub fn step_index(cur: Option<usize>, key: &str, len: usize) -> Option<usize> {
     if len == 0 {
@@ -306,6 +339,167 @@ pub fn parse_port_draft(s: &str) -> Result<Option<u16>, ()> {
 pub fn parse_proto_draft(s: &str) -> Option<String> {
     let s = s.trim();
     (!s.is_empty()).then(|| s.to_string())
+}
+
+/// A table cell. Tables are built as one escaped HTML string (a single DOM
+/// write, no per-row view code); host links are caught by one delegated click.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cell {
+    Text(String),
+    Mono(String),
+    /// The host's own side of a flow.
+    Strong(String),
+    /// Right-aligned number.
+    Num(String),
+    /// Link to a host: `(ip, shown text, optional second line)`.
+    Host(String, String, Option<String>),
+    Badge(Tone, String),
+    /// Direction glyph with its spoken word.
+    Dir(&'static str, &'static str),
+    /// `PROTO ← peer`.
+    Exchange(String, (&'static str, &'static str), String),
+}
+
+/// HTML-escapes text for element content and double-quoted attributes.
+pub fn esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            '\'' => o.push_str("&#39;"),
+            c => o.push(c),
+        }
+    }
+    o
+}
+
+/// `cols` are `(title, right-aligned)`. Host links point at the host page
+/// (`href`, so a new tab works) and carry `data-ip` for the delegated click.
+pub fn html_table(
+    class: &str,
+    cols: &[(&str, bool)],
+    rows: &[Vec<Cell>],
+    st: &ViewState,
+) -> String {
+    use std::fmt::Write;
+    let mut h = format!("<table class=\"{}\"><thead><tr>", esc(class));
+    for (t, right) in cols {
+        let c = if *right { " class=\"r\"" } else { "" };
+        let _ = write!(h, "<th scope=\"col\"{c}>{}</th>", esc(t));
+    }
+    h.push_str("</tr></thead><tbody>");
+    let host = |h: &mut String, ip: &str, text: &str| {
+        if parse_host_param(ip).is_some() {
+            let _ = write!(
+                h,
+                "<a class=\"host-link mono\" href=\"{}{}\" data-ip=\"{}\">{}</a>",
+                crate::shell::BASE_PATH,
+                esc(&host_path(ip, st)),
+                esc(ip),
+                esc(text)
+            );
+        } else {
+            let _ = write!(h, "<span class=\"mono\">{}</span>", esc(text));
+        }
+    };
+    let dir = |h: &mut String, (g, w): (&str, &str)| {
+        let _ = write!(
+            h,
+            "<span aria-hidden=\"true\">{g}</span><span class=\"sr-only\">{w}</span>"
+        );
+    };
+    for row in rows {
+        h.push_str("<tr>");
+        for c in row {
+            match c {
+                Cell::Text(t) => {
+                    let _ = write!(h, "<td>{}</td>", esc(t));
+                }
+                Cell::Mono(t) => {
+                    let _ = write!(h, "<td class=\"mono\">{}</td>", esc(t));
+                }
+                Cell::Strong(t) => {
+                    let _ = write!(h, "<td class=\"mono flow-self\">{}</td>", esc(t));
+                }
+                Cell::Num(t) => {
+                    let _ = write!(h, "<td class=\"r mono\">{}</td>", esc(t));
+                }
+                Cell::Host(ip, text, sub) => {
+                    h.push_str("<td>");
+                    host(&mut h, ip, text);
+                    if let Some(n) = sub {
+                        let _ = write!(h, "<span class=\"tbl__sub\">{}</span>", esc(n));
+                    }
+                    h.push_str("</td>");
+                }
+                Cell::Badge(tone, t) => {
+                    let tone = match tone {
+                        Tone::Accent => "accent",
+                        Tone::Ok => "ok",
+                        Tone::Warn => "warn",
+                        Tone::Crit => "crit",
+                        Tone::Info => "info",
+                        Tone::Neutral => "neutral",
+                    };
+                    let _ = write!(
+                        h,
+                        "<td><span class=\"nmx-badge nmx-badge--{tone} nmx-badge--soft\">{}</span></td>",
+                        esc(t)
+                    );
+                }
+                Cell::Dir(g, w) => {
+                    h.push_str("<td>");
+                    dir(&mut h, (g, w));
+                    h.push_str("</td>");
+                }
+                Cell::Exchange(proto, d, ip) => {
+                    let _ = write!(h, "<td>{} ", esc(proto));
+                    dir(&mut h, *d);
+                    h.push(' ');
+                    host(&mut h, ip, ip);
+                    h.push_str("</td>");
+                }
+            }
+        }
+        h.push_str("</tr>");
+    }
+    h.push_str("</tbody></table>");
+    h
+}
+
+/// One flow row as table cells; the host's own side is plain text, the other
+/// side links to its page.
+pub fn flow_cells(r: &FlowRow, host: &str) -> Vec<Cell> {
+    let side = |ip: &str, port: Option<u16>| {
+        let text = fmt_endpoint(ip, port);
+        if ip == host {
+            Cell::Strong(text)
+        } else {
+            Cell::Host(ip.to_string(), text, None)
+        }
+    };
+    vec![
+        Cell::Mono(crate::i18n::fmt_time_local_secs(r.ts_start)),
+        Cell::Mono(fmt_duration(r.ts_start, r.ts_end)),
+        side(&r.src_ip, r.src_port),
+        side(&r.dst_ip, r.dst_port),
+        Cell::Text(r.proto.clone()),
+        Cell::Text(r.app_proto.clone().unwrap_or_default()),
+        Cell::Num(format!(
+            "{} / {}",
+            fmt_count(r.pkts_ts),
+            fmt_count(r.pkts_tc)
+        )),
+        Cell::Num(format!(
+            "{} / {}",
+            fmt_bytes(r.bytes_ts),
+            fmt_bytes(r.bytes_tc)
+        )),
+        Cell::Text(r.state.clone().unwrap_or_default()),
+    ]
 }
 
 /// Identity of a flow row, to never show one twice.
@@ -879,6 +1073,44 @@ mod tests {
     }
 
     #[test]
+    fn timeline_paths_draw_one_rect_per_non_zero_bar() {
+        let g = timeline_geom(&[pt(0, 100, 0), pt(1, 0, 50), pt(2, 100, 50)], 60);
+        let up = bars_path(&g, true);
+        let down = bars_path(&g, false);
+        assert_eq!(up.matches('M').count(), 2);
+        assert_eq!(down.matches('M').count(), 2);
+        assert!(up.starts_with("M"), "{up}");
+        assert!(up.ends_with('z'));
+        assert_eq!(bars_path(&TlGeom::default(), true), "");
+        // Sent bars end on the baseline (y + h = mid), received ones start on it.
+        let b = &g.bars[0];
+        assert!(up.starts_with(&format!(
+            "M{:.1} {:.1}h{:.1}v{:.1}",
+            b.x,
+            g.mid - b.up,
+            b.w,
+            b.up
+        )));
+        let b = &g.bars[1];
+        assert!(down.starts_with(&format!(
+            "M{:.1} {:.1}h{:.1}v{:.1}",
+            b.x, g.mid, b.w, b.down
+        )));
+    }
+
+    #[test]
+    fn pointer_picks_the_nearest_bar() {
+        let g = timeline_geom(&[pt(0, 1, 1), pt(1, 1, 1), pt(4, 1, 1)], 60);
+        assert_eq!(slot_at(&g, 0.0), Some(0));
+        assert_eq!(slot_at(&g, 0.25), Some(1));
+        assert_eq!(slot_at(&g, 0.7), Some(2));
+        assert_eq!(slot_at(&g, 1.0), Some(2));
+        assert_eq!(slot_at(&g, -3.0), Some(0));
+        assert_eq!(slot_at(&g, f32::NAN), None);
+        assert_eq!(slot_at(&TlGeom::default(), 0.5), None);
+    }
+
+    #[test]
     fn timeline_keyboard_navigation() {
         assert_eq!(step_index(None, "ArrowRight", 5), Some(0));
         assert_eq!(step_index(None, "ArrowLeft", 5), Some(4));
@@ -1096,6 +1328,20 @@ mod tests {
     // --- row formatting ---------------------------------------------------------
 
     #[test]
+    fn flow_cells_link_only_the_other_side() {
+        let r = row(0, "10.0.1.42", 5000, "10.0.1.10", 445);
+        let c = flow_cells(&r, "10.0.1.42");
+        assert_eq!(c.len(), 9);
+        assert_eq!(c[2], Cell::Strong("10.0.1.42:5000".into()));
+        assert_eq!(
+            c[3],
+            Cell::Host("10.0.1.10".into(), "10.0.1.10:445".into(), None)
+        );
+        assert_eq!(c[6], Cell::Num("1 / 1".into()));
+        assert_eq!(c[7], Cell::Num("10 o / 20 o".into()));
+    }
+
+    #[test]
     fn endpoints_bracket_ipv6_and_skip_missing_ports() {
         assert_eq!(fmt_endpoint("10.0.0.1", Some(443)), "10.0.0.1:443");
         assert_eq!(fmt_endpoint("fe80::1", Some(53)), "[fe80::1]:53");
@@ -1172,6 +1418,66 @@ mod tests {
         assert_eq!(parse_port_draft("80a"), Err(()));
         assert_eq!(parse_proto_draft(" TCP "), Some("TCP".into()));
         assert_eq!(parse_proto_draft("  "), None);
+    }
+
+    #[test]
+    fn html_escapes_everything_untrusted() {
+        assert_eq!(
+            esc(r#"<a href="x">&'"#),
+            "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
+        );
+        let evil = r#"<img src=x onerror=alert(1)>"#;
+        let h = html_table(
+            "tbl",
+            &[("Nom", false)],
+            &[vec![Cell::Mono(evil.into())]],
+            &ViewState::default(),
+        );
+        assert!(!h.contains("<img"), "{h}");
+        assert!(h.contains("&lt;img"));
+    }
+
+    #[test]
+    fn html_table_structure_links_and_alignment() {
+        let st = ViewState::default();
+        let rows = vec![vec![
+            Cell::Host("fe80::1".into(), "[fe80::1]:53".into(), Some("gw".into())),
+            Cell::Host("pas une ip".into(), "pas une ip".into(), None),
+            Cell::Strong("10.0.0.1:1".into()),
+            Cell::Badge(Tone::Crit, "Sévérité 1".into()),
+            Cell::Dir("→", "sortant"),
+            Cell::Exchange("SMB".into(), ("←", "entrant"), "10.0.0.9".into()),
+            Cell::Num("1,00 Ko".into()),
+            Cell::Text("a".into()),
+        ]];
+        let h = html_table("tbl x", &[("Pair", false), ("Octets", true)], &rows, &st);
+        assert!(h.starts_with(r#"<table class="tbl x"><thead><tr><th scope="col">Pair</th><th scope="col" class="r">Octets</th></tr></thead><tbody><tr>"#), "{h}");
+        assert!(h.ends_with("</tr></tbody></table>"));
+        assert!(h.contains(r#"<a class="host-link mono" href="/netmap/hotes/fe80%3A%3A1" data-ip="fe80::1">[fe80::1]:53</a><span class="tbl__sub">gw</span>"#), "{h}");
+        assert!(h.contains(r#"<span class="mono">pas une ip</span>"#));
+        assert!(h.contains(r#"<td class="mono flow-self">10.0.0.1:1</td>"#));
+        assert!(h.contains(r#"nmx-badge nmx-badge--crit nmx-badge--soft">Sévérité 1</span>"#));
+        assert!(
+            h.contains(r#"<span aria-hidden="true">→</span><span class="sr-only">sortant</span>"#)
+        );
+        assert!(h.contains(r#"SMB <span aria-hidden="true">←</span>"#));
+        assert!(h.contains(r#"<td class="r mono">1,00 Ko</td>"#));
+        assert!(h.contains("<td>a</td>"));
+        // Dataset and range ride along in host links.
+        let st = ViewState {
+            dataset: "rejeu".into(),
+            ..ViewState::default()
+        };
+        let h = html_table(
+            "t",
+            &[("x", false)],
+            &[vec![Cell::Host("10.0.0.1".into(), "10.0.0.1".into(), None)]],
+            &st,
+        );
+        assert!(
+            h.contains(r#"href="/netmap/hotes/10.0.0.1?d=rejeu""#),
+            "{h}"
+        );
     }
 
     #[test]

@@ -149,8 +149,7 @@
 .tl:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .tl__svg { display: block; width: 100%; height: 140px; }
 .tl__axis { stroke: var(--border-strong); stroke-width: 1; vector-effect: non-scaling-stroke; }
-.tl__slot { fill: transparent; }
-.tl__slot--on { fill: var(--accent-soft); }
+.tl__slot { fill: var(--accent-soft); }
 .tl__up { fill: var(--text-strong); }
 .tl__down { fill: var(--nmx-green-600); }
 .tl__tip { position: absolute; top: 0; transform: translateX(-50%); padding: var(--space-1) var(--space-2); border-radius: var(--radius-md); font-size: 12px; white-space: nowrap; background: var(--surface-raised); border: 1px solid var(--border-default); color: var(--text-strong); box-shadow: var(--shadow-md); pointer-events: none; font-family: var(--font-mono); }

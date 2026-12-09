@@ -33,46 +33,31 @@ pub fn fmt_count(n: u64) -> String {
     out
 }
 
-/// Browser-local `dd/mm/yyyy HH:MM` (UTC when not running in a browser).
-pub fn fmt_time_local(t: DateTime<Utc>) -> String {
+/// Browser-local `(day, month, year, hour, minute, second)` (UTC outside a browser).
+fn local_parts(t: DateTime<Utc>) -> (u32, u32, i32, u32, u32, u32) {
+    use chrono::{Datelike, Timelike};
     #[cfg(target_arch = "wasm32")]
-    {
-        use chrono::{Datelike, Local, Timelike};
-        let l = t.with_timezone(&Local);
-        format!(
-            "{:02}/{:02}/{} {:02}:{:02}",
-            l.day(),
-            l.month(),
-            l.year(),
-            l.hour(),
-            l.minute()
-        )
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        t.format("%d/%m/%Y %H:%M").to_string()
-    }
+    let t = t.with_timezone(&chrono::Local);
+    (
+        t.day(),
+        t.month(),
+        t.year(),
+        t.hour(),
+        t.minute(),
+        t.second(),
+    )
 }
 
-/// Browser-local `dd/mm HH:MM:SS`, for flow rows (UTC when not in a browser).
+/// Browser-local `dd/mm/yyyy HH:MM` (UTC when not running in a browser).
+pub fn fmt_time_local(t: DateTime<Utc>) -> String {
+    let (d, m, y, h, mi, _) = local_parts(t);
+    format!("{d:02}/{m:02}/{y} {h:02}:{mi:02}")
+}
+
+/// Browser-local `dd/mm HH:MM:SS`, for flow rows.
 pub fn fmt_time_local_secs(t: DateTime<Utc>) -> String {
-    #[cfg(target_arch = "wasm32")]
-    {
-        use chrono::{Datelike, Local, Timelike};
-        let l = t.with_timezone(&Local);
-        format!(
-            "{:02}/{:02} {:02}:{:02}:{:02}",
-            l.day(),
-            l.month(),
-            l.hour(),
-            l.minute(),
-            l.second()
-        )
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        t.format("%d/%m %H:%M:%S").to_string()
-    }
+    let (d, m, _, h, mi, s) = local_parts(t);
+    format!("{d:02}/{m:02} {h:02}:{mi:02}:{s:02}")
 }
 
 #[cfg(test)]

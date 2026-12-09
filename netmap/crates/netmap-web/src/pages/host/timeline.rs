@@ -1,19 +1,18 @@
 //! "Trafic dans le temps": SVG bars, sent up (ink) and received down (green).
 //! Pointer hover and the arrow keys both drive the same tooltip.
 
-use super::{Res, loaded, none_line, phase_of};
+use super::{Raw, Res, loaded, none_line, phase_raw};
 use crate::i18n::fmt_time_local;
 use crate::pages::graphe::Phase;
 use crate::pages::host_vm::{self as vm, Load};
 use leptos::prelude::*;
 use netmap_types::TimelineResponse;
+use wasm_bindgen::JsCast;
 
 #[component]
-pub fn TimelineCard(
-    #[prop(into)] timeline: Signal<Load<TimelineResponse>>,
-    retry: Callback<Res>,
-) -> impl IntoView {
-    let phase = Memo::new(move |_| phase_of(&timeline.get(), |t| t.points.is_empty()));
+pub fn TimelineCard(timeline: Signal<Raw>, retry: Callback<Res>) -> impl IntoView {
+    let phase =
+        Memo::new(move |_| phase_raw(&timeline.get(), |t: &TimelineResponse| t.points.is_empty()));
     view! {
         {move || match phase.get() {
             Phase::Ready => view! { <Chart timeline=timeline /> }.into_any(),
@@ -24,14 +23,16 @@ pub fn TimelineCard(
 }
 
 #[component]
-fn Chart(timeline: Signal<Load<TimelineResponse>>) -> impl IntoView {
-    let tl = Memo::new(move |_| match timeline.get() {
-        Load::Ready(t) => t,
-        _ => TimelineResponse {
-            step_secs: 60,
-            points: vec![],
+fn Chart(timeline: Signal<Raw>) -> impl IntoView {
+    let tl = Memo::new(
+        move |_| match timeline.get().and_then(vm::decode::<TimelineResponse>) {
+            Load::Ready(t) => t,
+            _ => TimelineResponse {
+                step_secs: 60,
+                points: vec![],
+            },
         },
-    });
+    );
     let geom = Memo::new(move |_| tl.with(|t| vm::timeline_geom(&t.points, t.step_secs)));
     let active = RwSignal::new(None::<usize>);
     // The tip is announced only when the keyboard moves it, not on pointer hover.
@@ -61,29 +62,28 @@ fn Chart(timeline: Signal<Load<TimelineResponse>>) -> impl IntoView {
             p.map(|p| fmt_time_local(p.t)).unwrap_or_default()
         })
     };
-    let slots = move || {
-        let g = geom.get();
-        let mid = g.mid;
-        g.bars
-            .into_iter()
-            .enumerate()
-            .map(|(i, b)| {
-                let on = move || active.get() == Some(i);
-                view! {
-                    <g
-                        on:mouseenter=move |_| {
-                            kbd.set(false);
-                            active.set(Some(i));
-                        }
-                        on:mouseleave=move |_| active.set(None)
-                    >
-                        <rect class="tl__slot" class:tl__slot--on=on x=b.sx y="0" width=b.sw height=vm::TL_H />
-                        <rect class="tl__up" x=b.x y=mid - b.up width=b.w height=b.up />
-                        <rect class="tl__down" x=b.x y=mid width=b.w height=b.down />
-                    </g>
-                }
-            })
-            .collect_view()
+    // Container-level hit-testing: one handler, one highlight, two paths.
+    let hover = move |ev: leptos::ev::MouseEvent| {
+        let Some(el) = ev.current_target() else {
+            return;
+        };
+        let r = el
+            .unchecked_into::<web_sys::Element>()
+            .get_bounding_client_rect();
+        let w = r.width() as f32;
+        if w > 0.0 {
+            let frac = (ev.client_x() as f32 - r.left() as f32) / w;
+            kbd.set(false);
+            active.set(geom.with(|g| vm::slot_at(g, frac)));
+        }
+    };
+    let on_x = move || {
+        let i = active.get()?;
+        geom.with(|g| g.bars.get(i).map(|b| b.sx))
+    };
+    let on_w = move || {
+        let i = active.get()?;
+        geom.with(|g| g.bars.get(i).map(|b| b.sw))
     };
     view! {
         <div
@@ -110,9 +110,13 @@ fn Chart(timeline: Signal<Load<TimelineResponse>>) -> impl IntoView {
                 viewBox=format!("0 0 {} {}", vm::TL_W, vm::TL_H)
                 preserveAspectRatio="none"
                 aria-hidden="true"
+                on:mousemove=hover
+                on:mouseleave=move |_| active.set(None)
             >
+                <rect class="tl__slot" x=on_x y="0" width=on_w height=vm::TL_H />
                 <line class="tl__axis" x1="0" x2=vm::TL_W y1=vm::TL_H / 2.0 y2=vm::TL_H / 2.0 />
-                {slots}
+                <path class="tl__up" d=move || geom.with(|g| vm::bars_path(g, true)) />
+                <path class="tl__down" d=move || geom.with(|g| vm::bars_path(g, false)) />
             </svg>
             <div class="tl__tip" style=tip_left role="status" aria-live=move || if kbd.get() { "polite" } else { "off" }>
                 {tip}
