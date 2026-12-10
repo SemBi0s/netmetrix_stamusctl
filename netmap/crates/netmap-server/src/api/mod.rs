@@ -24,6 +24,7 @@ pub mod assets;
 pub mod csv;
 pub mod error;
 pub mod extract;
+pub mod graph_cache;
 mod handlers;
 pub mod pool;
 
@@ -52,6 +53,7 @@ pub use pool::{POOL_SIZE, ReaderPool};
 use crate::health::HealthCounters;
 use crate::net::Networks;
 use crate::store::{Retention, Store};
+use graph_cache::{GRAPH_CACHE_ENTRIES, GraphCache};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -70,11 +72,15 @@ pub struct AppState {
     /// CSV export slots (`limits.export_slots`), taken before a pooled
     /// connection: exports can never hold the whole reader pool.
     pub exports: Arc<Semaphore>,
+    /// Recent `/graph` answers (`limits.graph_cache_ttl`).
+    pub graph_cache: Arc<GraphCache>,
 }
 
 /// Request bounds. Defaults: JSON routes 30 s; at most 2 CSV exports at
 /// once, each aborted when the client does not take a chunk for 30 s or
-/// after 10 min in all; 64 KiB chunks, 8 in flight.
+/// after 10 min in all; 64 KiB chunks, 8 in flight; `/graph` keeps at most
+/// 2 500 edges (`NETMAP_GRAPH_MAX_EDGES`, see `dashboards::cap_edges`)
+/// and its answers are cached 30 s ([`graph_cache`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub request_timeout: Duration,
@@ -83,6 +89,9 @@ pub struct Limits {
     pub export_deadline: Duration,
     pub export_chunk: usize,
     pub export_depth: usize,
+    pub graph_max_edges: usize,
+    /// Lifetime of a cached `/graph` answer (zero: no cache).
+    pub graph_cache_ttl: Duration,
 }
 
 impl Default for Limits {
@@ -94,6 +103,8 @@ impl Default for Limits {
             export_deadline: Duration::from_secs(600),
             export_chunk: 64 * 1024,
             export_depth: 8,
+            graph_max_edges: crate::query::dashboards::GRAPH_MAX_EDGES,
+            graph_cache_ttl: graph_cache::GRAPH_CACHE_TTL,
         }
     }
 }
@@ -119,12 +130,17 @@ impl AppState {
             clock: chrono::Utc::now,
             limits: Limits::default(),
             exports: Arc::new(Semaphore::new(Limits::default().export_slots)),
+            graph_cache: Arc::new(GraphCache::new(
+                Limits::default().graph_cache_ttl,
+                GRAPH_CACHE_ENTRIES,
+            )),
         })
     }
 
     /// The same state with other limits (and export slots to match).
     pub fn with_limits(mut self, limits: Limits) -> AppState {
         self.exports = Arc::new(Semaphore::new(limits.export_slots.max(1)));
+        self.graph_cache = Arc::new(GraphCache::new(limits.graph_cache_ttl, GRAPH_CACHE_ENTRIES));
         self.limits = limits;
         self
     }

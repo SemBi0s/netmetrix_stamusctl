@@ -832,6 +832,7 @@ pub fn fixture() -> Fixture {
                 services: vec![],
             })
             .collect(),
+        ..Default::default()
     };
     let rows = (0..30u32)
         .map(|i| {

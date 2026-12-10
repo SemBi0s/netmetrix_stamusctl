@@ -1740,6 +1740,7 @@ dependencies = [
  "chrono",
  "duckdb",
  "futures-util",
+ "libc",
  "netmap-types",
  "rust-embed",
  "serde",

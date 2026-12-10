@@ -321,6 +321,7 @@ pub fn NetworksDashboard(
             let g = drill.get().map(|d| GraphResponse {
                 nodes: d.hosts,
                 edges: d.host_edges,
+                ..Default::default()
             });
             let d = g.and_then(|g| gvm::detail_for(&id, &g));
             return match d {

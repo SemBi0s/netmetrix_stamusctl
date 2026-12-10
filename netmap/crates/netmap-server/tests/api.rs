@@ -168,6 +168,9 @@ async fn dashboard_and_host_routes_answer_the_web_contract() {
     let (s, v) = app.json(&format!("/netmap/api/graph?limit=300&{q}")).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert!(!v["nodes"].as_array().unwrap().is_empty());
+    let all = v["edges"].as_array().unwrap().len();
+    assert_eq!(v["edges_total"], all as u64, "{v}");
+    assert_eq!(v["edges_truncated"], false);
     let (s, v) = app
         .json(&format!("/netmap/api/paths?limit=20&{q}&proto=TCP"))
         .await;
@@ -430,6 +433,35 @@ async fn panics_never_break_later_requests() {
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (s, _) = app.json(&format!("/netmap/api/top-talkers?{WIN}")).await;
     assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn graph_answers_are_cached_and_cleared_by_a_delete() {
+    let app = fixture_app();
+    let uri =
+        "/netmap/api/graph?dataset=capture.pcap&from=2025-06-01T00:00:00Z&to=2025-06-02T00:00:00Z";
+    let (s, first) = app.json(uri).await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    assert!(!first["nodes"].as_array().unwrap().is_empty(), "{first}");
+    assert_eq!(app.state.graph_cache.len(), 1);
+    // Same window to the minute: same key, same answer.
+    let (_, again) = app
+        .json("/netmap/api/graph?dataset=capture.pcap&from=2025-06-01T00:00:20Z&to=2025-06-01T23:59:40Z")
+        .await;
+    assert_eq!(again, first);
+    assert_eq!(app.state.graph_cache.len(), 1);
+    let (s, _, _) = send(
+        app.router(),
+        Method::DELETE,
+        &format!("/netmap/api/datasets/{REPLAY}"),
+        &[],
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(app.state.graph_cache.len(), 0);
+    // Not served from the cache: the dataset is gone.
+    let (s, v) = app.json(uri).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
 }
 
 #[tokio::test]
@@ -1154,6 +1186,26 @@ fn cfg(vars: &[(&str, &str)]) -> anyhow::Result<Config> {
     Config::from_lookup(|k| m.get(k).cloned())
 }
 
+#[tokio::test]
+async fn graph_edge_cap_comes_from_the_limits() {
+    let mut app = fixture_app();
+    let q = format!("dataset=live&{WIN}");
+    let (_, full) = app.json(&format!("/netmap/api/graph?limit=300&{q}")).await;
+    let total = full["edges"].as_array().unwrap().len();
+    assert!(total > 10, "{total}");
+    app.state = app.state.clone().with_limits(Limits {
+        graph_max_edges: 2,
+        ..Limits::default()
+    });
+    let (s, v) = app.json(&format!("/netmap/api/graph?limit=300&{q}")).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let kept = v["edges"].as_array().unwrap().len();
+    assert!(kept < total, "{kept} of {total}");
+    assert_eq!(v["edges_total"], total as u64);
+    assert_eq!(v["edges_truncated"], true);
+    assert_eq!(v["nodes"], full["nodes"]);
+}
+
 #[test]
 fn config_defaults_and_overrides() {
     let c = cfg(&[]).unwrap();
@@ -1171,7 +1223,8 @@ fn config_defaults_and_overrides() {
         ),
         (30, 7, 365, 30)
     );
-    assert_eq!(c.memory_limit, "512MB");
+    assert_eq!(c.memory_limit, "256MB");
+    assert_eq!(c.graph_max_edges, 2500);
     assert_eq!(c.threads, 2);
     assert!(!c.backfill);
     assert_eq!(c.listen.to_string(), "0.0.0.0:8080");
@@ -1189,7 +1242,8 @@ fn config_defaults_and_overrides() {
         ("NETMAP_RETENTION_MINUTE_DAYS", "3"),
         ("NETMAP_RETENTION_HOUR_DAYS", "90"),
         ("NETMAP_RETENTION_REPLAY_DAYS", "5"),
-        ("NETMAP_MEMORY_LIMIT", "1GB"),
+        ("NETMAP_DUCKDB_MEMORY_LIMIT", "1GB"),
+        ("NETMAP_GRAPH_MAX_EDGES", "100"),
         ("NETMAP_BACKFILL", "true"),
         ("NETMAP_LISTEN", "127.0.0.1:18080"),
         ("NETMAP_BATCH_MAX_BYTES", "1048576"),
@@ -1213,7 +1267,18 @@ fn config_defaults_and_overrides() {
         (10, 3, 90, 5)
     );
     assert_eq!(c.memory_limit, "1GB");
+    assert_eq!(c.graph_max_edges, 100);
     assert!(c.backfill);
+    // The template's older name still works; the DuckDB-specific one wins.
+    let m = |v: &[(&str, &str)]| cfg(v).unwrap().memory_limit;
+    assert_eq!(m(&[("NETMAP_MEMORY_LIMIT", "384MB")]), "384MB");
+    assert_eq!(
+        m(&[
+            ("NETMAP_MEMORY_LIMIT", "384MB"),
+            ("NETMAP_DUCKDB_MEMORY_LIMIT", "192MB")
+        ]),
+        "192MB"
+    );
     assert_eq!(c.listen.to_string(), "127.0.0.1:18080");
     assert_eq!(c.batch_max_bytes, 1_048_576);
     assert!(c.log_json);
@@ -1228,6 +1293,9 @@ fn config_defaults_and_overrides() {
         ("NETMAP_RETENTION_RAW_DAYS", "0"),
         ("NETMAP_RETENTION_HOUR_DAYS", "-1"),
         ("NETMAP_MEMORY_LIMIT", "lots"),
+        ("NETMAP_DUCKDB_MEMORY_LIMIT", "beaucoup"),
+        ("NETMAP_GRAPH_MAX_EDGES", "0"),
+        ("NETMAP_GRAPH_MAX_EDGES", "many"),
         ("NETMAP_BACKFILL", "peut-être"),
         ("NETMAP_LISTEN", "8080"),
         ("NETMAP_BATCH_MAX_BYTES", "0"),

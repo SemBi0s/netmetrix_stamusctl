@@ -31,6 +31,7 @@ pub fn NeighboursCard(ip: String, neighbours: Signal<Raw>, retry: Callback<Res>)
             _ => GraphResponse {
                 nodes: vec![],
                 edges: vec![],
+                ..Default::default()
             },
         },
     );

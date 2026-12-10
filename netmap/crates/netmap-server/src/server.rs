@@ -12,7 +12,7 @@ use chrono::{DateTime, NaiveDate, Timelike, Utc};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
-use crate::api::{AppState, router, with_store_blocking};
+use crate::api::{AppState, Limits, router, with_store_blocking};
 use crate::collector::{CollectorConfig, run_collector};
 use crate::config::{Config, DEFAULT_LISTEN};
 use crate::health::HealthCounters;
@@ -45,7 +45,11 @@ pub async fn run(cfg: Config) -> Result<()> {
         cfg.networks.clone(),
         health.clone(),
         cfg.retention,
-    )?;
+    )?
+    .with_limits(Limits {
+        graph_max_edges: cfg.graph_max_edges,
+        ..Limits::default()
+    });
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut ccfg = CollectorConfig::new(
@@ -163,6 +167,37 @@ async fn shutdown_signal() -> &'static str {
 /// does what `roll_over` and `seal_idle_replays` do, but releases the lock
 /// between parts so ingestion never waits for more than one COPY), then the
 /// daily retention when [`retention_due`].
+/// glibc's mmap threshold for one allocation, fixed (Task 19b). By default
+/// it grows up to 32 MiB as large blocks are freed, so DuckDB's large
+/// query buffers end up in the heap arenas, which keep them after the
+/// query: idle RSS stayed near 400 MiB after use whatever `memory_limit`.
+/// Fixed at 1 MiB they are mapped and unmapped per query (262 vs 366 MiB
+/// after the same workload, no latency change; `MALLOC_ARENA_MAX=2`
+/// saved as much but slowed `/networks` by ~150 ms).
+pub const MMAP_THRESHOLD: usize = 1 << 20;
+
+/// Called first thing in `main`: see [`MMAP_THRESHOLD`]. A no-op off glibc.
+pub fn tune_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt only changes allocator parameters; it has no
+    // preconditions and is called before any other thread exists.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, MMAP_THRESHOLD as libc::c_int);
+    }
+}
+
+/// Hands free heap pages back to the OS (the arenas keep what is below
+/// [`MMAP_THRESHOLD`]); after every maintenance tick, so an idle server
+/// shrinks within a minute.
+pub fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only releases free pages; it is thread-safe and
+    // has no preconditions.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 pub async fn maintenance_loop(
     store: Arc<Mutex<Store>>,
     retention: Retention,
@@ -192,6 +227,8 @@ pub async fn maintenance_loop(
                 _ => break,
             }
         }
+        // Off the runtime threads: trimming walks every arena (a few ms).
+        let _ = tokio::task::spawn_blocking(release_free_memory).await;
         let now = Utc::now();
         if retention_due(now, last_retention) {
             last_retention = Some(now.date_naive());

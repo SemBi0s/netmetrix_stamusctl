@@ -743,6 +743,18 @@ pub fn GraphView(
                     "Recentrer"
                 </Button>
             </div>
+            {move || {
+                data.with(super::model::edges_note)
+                    .map(|(shown, total)| {
+                        view! {
+                            <p class="graph-view__note">
+                                <span class="mono">{shown}</span>
+                                " liens les plus volumineux affichés sur "
+                                <span class="mono">{total}</span>
+                            </p>
+                        }
+                    })
+            }}
             <Show when=move || failed.get()>
                 <p class="graph-view__error" role="alert">
                     "Le calcul de la disposition a échoué. Recharger la page pour réessayer."

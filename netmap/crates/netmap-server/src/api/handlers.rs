@@ -1,9 +1,13 @@
 //! Route handlers. Each parses its parameters (French 400 on a bad one),
 //! then runs its query on the reader pool.
 
+use std::time::Instant;
+
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use duckdb::{Connection, OptionalExt};
 use netmap_types::Dir;
@@ -11,6 +15,7 @@ use serde::Serialize;
 
 use super::error::ApiError;
 use super::extract::{ApiQuery, P, Q, host_ip};
+use super::graph_cache::{GraphKey, round_window};
 use super::{AppState, with_store};
 use crate::net::ip_text;
 use crate::query::host::{self, FLOW_PAGE, FlowFilter, timeline_step};
@@ -45,6 +50,7 @@ pub async fn datasets(State(st): State<AppState>) -> ApiResult {
 /// 204; `live` or a malformed id 400; an unknown id 404. The check runs
 /// under the store lock, in the same critical section as the delete.
 pub async fn delete_dataset(State(st): State<AppState>, P(id): P<String>) -> ApiResult {
+    let graph_cache = st.graph_cache.clone();
     let checked = with_store(st.store.clone(), move |s| {
         let c = s.reader()?;
         if let Err(e) = datasets::check_deletable(&c, &id) {
@@ -52,6 +58,7 @@ pub async fn delete_dataset(State(st): State<AppState>, P(id): P<String>) -> Api
         }
         drop(c);
         s.delete_dataset(&id)?;
+        graph_cache.clear();
         Ok(Ok(()))
     })
     .await?;
@@ -61,15 +68,28 @@ pub async fn delete_dataset(State(st): State<AppState>, P(id): P<String>) -> Api
 
 // ------------------------------------------------------------ dashboards
 
+/// Served from [`GraphCache`] when the same graph (window to the minute)
+/// was computed less than `limits.graph_cache_ttl` ago.
 pub async fn graph(State(st): State<AppState>, Q(q): Q<ApiQuery>) -> ApiResult {
-    let p = params(&st, &q)?;
+    let mut p = params(&st, &q)?;
+    round_window(&mut p);
     let limit = q.limit.unwrap_or(300);
-    let nets = st.nets.clone();
-    json(
-        st.reader_pool
-            .run(move |c, d| dashboards::graph(c, d, &p, &nets, limit))
-            .await?,
-    )
+    let max_edges = st.limits.graph_max_edges;
+    let key = GraphKey::new(&p, limit, max_edges);
+    let body = match st.graph_cache.get(&key, Instant::now()) {
+        Some(b) => b,
+        None => {
+            let nets = st.nets.clone();
+            let g = st
+                .reader_pool
+                .run(move |c, d| dashboards::graph(c, d, &p, &nets, limit, max_edges))
+                .await?;
+            let b = Bytes::from(serde_json::to_vec(&g).map_err(|e| ApiError::internal(&e.into()))?);
+            st.graph_cache.put(key, b.clone(), Instant::now());
+            b
+        }
+    };
+    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
 pub async fn networks(State(st): State<AppState>, Q(q): Q<ApiQuery>) -> ApiResult {

@@ -8,10 +8,13 @@ use std::collections::HashSet;
 use chrono::{Duration, DurationRound, TimeZone, Utc};
 use common::bench::{Profile, bench_store, p95};
 use common::*;
-use netmap_server::query::dashboards::{graph, networks, paths, search, top_talkers};
+use netmap_server::query::dashboards::{
+    GRAPH_MAX_EDGES, cap_edges, graph, networks, paths, search, top_talkers,
+};
 use netmap_server::query::{
     FOLDED_EXTERNAL, FOLDED_INTERNAL, Grain, QueryError, grain_for, parse_range, service_label,
 };
+use netmap_types::GraphEdge;
 
 /// Total bytes (in + out) of every host in the range, read independently of
 /// the query code from the host rollups.
@@ -33,7 +36,15 @@ fn us(t: chrono::DateTime<Utc>) -> duckdb::types::Value {
 #[test]
 fn graph_ranks_top_talkers() {
     let f = fixture_store();
-    let g = graph(&f.conn(), f.dir.path(), &params(), &f.nets, 300).unwrap();
+    let g = graph(
+        &f.conn(),
+        f.dir.path(),
+        &params(),
+        &f.nets,
+        300,
+        GRAPH_MAX_EDGES,
+    )
+    .unwrap();
     let by_rank = |r: u32| g.nodes.iter().find(|n| n.rank == Some(r)).unwrap();
     assert_eq!(by_rank(1).id, "10.0.1.10");
     assert_eq!(by_rank(1).bytes, 91_000_000);
@@ -74,7 +85,7 @@ fn graph_ranks_top_talkers() {
 fn graph_caps_nodes_and_folds_rest() {
     let f = fixture_store();
     let p = params();
-    let g = graph(&f.conn(), f.dir.path(), &p, &f.nets, 30).unwrap();
+    let g = graph(&f.conn(), f.dir.path(), &p, &f.nets, 30, GRAPH_MAX_EDGES).unwrap();
     assert!(g.nodes.len() <= 32, "{}", g.nodes.len());
     let int = g.nodes.iter().find(|n| n.id == FOLDED_INTERNAL).unwrap();
     let ext = g.nodes.iter().find(|n| n.id == FOLDED_EXTERNAL).unwrap();
@@ -103,7 +114,7 @@ fn graph_caps_nodes_and_folds_rest() {
         .unwrap();
     assert!(fold.flows >= SCANNED as u64);
     assert_eq!(fold.services[0], "SSH/22");
-    let g = graph(&f.conn(), f.dir.path(), &p, &f.nets, 50).unwrap();
+    let g = graph(&f.conn(), f.dir.path(), &p, &f.nets, 50, GRAPH_MAX_EDGES).unwrap();
     let scan = g
         .edges
         .iter()
@@ -116,7 +127,7 @@ fn graph_caps_nodes_and_folds_rest() {
         host_total(&f, &p)
     );
     // The limit is clamped to 10..=1000.
-    let g = graph(&f.conn(), f.dir.path(), &p, &f.nets, 1).unwrap();
+    let g = graph(&f.conn(), f.dir.path(), &p, &f.nets, 1, GRAPH_MAX_EDGES).unwrap();
     assert_eq!(
         g.nodes
             .iter()
@@ -124,8 +135,108 @@ fn graph_caps_nodes_and_folds_rest() {
             .count(),
         10
     );
-    let g = graph(&f.conn(), f.dir.path(), &p, &f.nets, 1_000_000).unwrap();
+    let g = graph(
+        &f.conn(),
+        f.dir.path(),
+        &p,
+        &f.nets,
+        1_000_000,
+        GRAPH_MAX_EDGES,
+    )
+    .unwrap();
     assert!(g.nodes.len() <= 1002);
+}
+
+#[test]
+fn graph_caps_edges_keeping_folds_and_each_nodes_heaviest() {
+    let f = fixture_store();
+    let p = params();
+    let full = graph(&f.conn(), f.dir.path(), &p, &f.nets, 30, usize::MAX).unwrap();
+    assert!(!full.edges_truncated);
+    assert_eq!(full.edges_total, full.edges.len() as u64);
+    let n = full.edges.len();
+    assert!(n > 10, "{n}");
+    let g = graph(&f.conn(), f.dir.path(), &p, &f.nets, 30, 3).unwrap();
+    assert!(g.edges_truncated);
+    assert_eq!(g.edges_total, n as u64);
+    assert_eq!(g.nodes, full.nodes);
+    assert!(g.edges.len() < n, "{} of {n}", g.edges.len());
+    let touches = |e: &GraphEdge, id: &str| e.src == id || e.dst == id;
+    for e in full
+        .edges
+        .iter()
+        .filter(|e| e.src.starts_with("autres:") || e.dst.starts_with("autres:"))
+    {
+        assert!(g.edges.contains(e), "fold edge dropped: {e:?}");
+    }
+    for nd in &full.nodes {
+        if let Some(h) = full.edges.iter().find(|e| touches(e, &nd.id)) {
+            assert!(g.edges.contains(h), "heaviest edge of {} dropped", nd.id);
+        }
+    }
+    // Same order as the full answer (bytes, then key), and deterministic.
+    let pos: Vec<usize> = g
+        .edges
+        .iter()
+        .map(|e| full.edges.iter().position(|x| x == e).unwrap())
+        .collect();
+    assert!(pos.windows(2).all(|w| w[0] < w[1]), "{pos:?}");
+    assert_eq!(
+        graph(&f.conn(), f.dir.path(), &p, &f.nets, 30, 3).unwrap(),
+        g
+    );
+    // The default cap leaves the small fixture whole.
+    let d = graph(&f.conn(), f.dir.path(), &p, &f.nets, 30, GRAPH_MAX_EDGES).unwrap();
+    assert_eq!(d, full);
+}
+
+#[test]
+fn cap_edges_keeps_top_bytes_folds_and_every_nodes_heaviest() {
+    let e = |s: &str, d: &str, b: u64| GraphEdge {
+        src: s.into(),
+        dst: d.into(),
+        bytes: b,
+        flows: 1,
+        services: Vec::new(),
+    };
+    let all = vec![
+        e("x", "y", 2),
+        e("a", "d", 50),
+        e("b", "c", 90),
+        e("d", FOLDED_EXTERNAL, 1),
+        e("a", "b", 100),
+        e("c", "d", 80),
+        e("a", "c", 90),
+    ];
+    let keys = |v: &[GraphEdge]| -> Vec<String> {
+        v.iter().map(|e| format!("{}-{}", e.src, e.dst)).collect()
+    };
+    // Mandatory: the fold edge and each node's heaviest (a-b, a-c, c-d,
+    // x-y) — five edges, above a cap of 3.
+    let mandatory = ["a-b", "a-c", "c-d", "x-y", "d-autres:external"];
+    assert_eq!(keys(&cap_edges(all.clone(), 3)), mandatory);
+    // Room for one more: b-c (90, tied with a-c, after it by key), not a-d.
+    assert_eq!(
+        keys(&cap_edges(all.clone(), 6)),
+        ["a-b", "a-c", "b-c", "c-d", "x-y", "d-autres:external"]
+    );
+    let mut rev = all.clone();
+    rev.reverse();
+    assert_eq!(cap_edges(rev, 6), cap_edges(all.clone(), 6));
+    // No cap: every edge, by bytes then key.
+    assert_eq!(
+        keys(&cap_edges(all.clone(), 100)),
+        [
+            "a-b",
+            "a-c",
+            "b-c",
+            "c-d",
+            "a-d",
+            "x-y",
+            "d-autres:external"
+        ]
+    );
+    assert!(cap_edges(Vec::new(), 0).is_empty());
 }
 
 #[test]
@@ -133,7 +244,7 @@ fn graph_filters_proto_and_port() {
     let f = fixture_store();
     let mut p = params();
     p.proto = Some("icmp".into());
-    let g = graph(&f.conn(), f.dir.path(), &p, &f.nets, 300).unwrap();
+    let g = graph(&f.conn(), f.dir.path(), &p, &f.nets, 300, GRAPH_MAX_EDGES).unwrap();
     let ids: HashSet<_> = g.nodes.iter().map(|n| n.id.as_str()).collect();
     // ICMP matches ICMP and IPv6-ICMP, case-insensitively.
     assert_eq!(
@@ -145,21 +256,21 @@ fn graph_filters_proto_and_port() {
 
     let mut p = params();
     p.port = Some(53);
-    let g = graph(&f.conn(), f.dir.path(), &p, &f.nets, 300).unwrap();
+    let g = graph(&f.conn(), f.dir.path(), &p, &f.nets, 300, GRAPH_MAX_EDGES).unwrap();
     assert!(g.nodes.iter().any(|n| n.id == "9.9.9.9"));
     assert!(!g.nodes.iter().any(|n| n.id == "10.0.1.10"));
 
     let mut p = params();
     p.proto = Some("udp".into());
     p.port = Some(123);
-    let g = graph(&f.conn(), f.dir.path(), &p, &f.nets, 300).unwrap();
+    let g = graph(&f.conn(), f.dir.path(), &p, &f.nets, 300, GRAPH_MAX_EDGES).unwrap();
     let ids: HashSet<_> = g.nodes.iter().map(|n| n.id.as_str()).collect();
     assert_eq!(ids, HashSet::from(["10.0.1.1", "192.0.2.123"]));
 
     let mut p = params();
     p.proto = Some("TCP'; DROP TABLE flows; --".into());
     assert!(matches!(
-        graph(&f.conn(), f.dir.path(), &p, &f.nets, 300),
+        graph(&f.conn(), f.dir.path(), &p, &f.nets, 300, GRAPH_MAX_EDGES),
         Err(QueryError::Invalid(_))
     ));
 }
@@ -171,7 +282,7 @@ fn fixture_has_quic_and_files() {
     let mut p = params();
     p.proto = Some("udp".into());
     p.port = Some(443);
-    let g = graph(&f.conn(), f.dir.path(), &p, &f.nets, 300).unwrap();
+    let g = graph(&f.conn(), f.dir.path(), &p, &f.nets, 300, GRAPH_MAX_EDGES).unwrap();
     let e = g
         .edges
         .iter()
@@ -430,14 +541,22 @@ fn dataset_isolation() {
     let f = fixture_store();
     let replay_ip = "10.66.66.66";
     // The replay also has traffic inside the live window (today 09:00).
-    let g = graph(&f.conn(), f.dir.path(), &params(), &f.nets, 1000).unwrap();
+    let g = graph(
+        &f.conn(),
+        f.dir.path(),
+        &params(),
+        &f.nets,
+        1000,
+        GRAPH_MAX_EDGES,
+    )
+    .unwrap();
     assert!(!g.nodes.iter().any(|n| n.id == replay_ip));
     let n42 = g.nodes.iter().find(|n| n.id == "10.0.1.42").unwrap();
     assert_eq!(n42.bytes, 42_000_000);
     // Live over the replay's capture time: nothing.
     let p = params_in("live", replay_time() - Duration::hours(1), replay_time());
     assert!(
-        graph(&f.conn(), f.dir.path(), &p, &f.nets, 300)
+        graph(&f.conn(), f.dir.path(), &p, &f.nets, 300, GRAPH_MAX_EDGES)
             .unwrap()
             .nodes
             .is_empty()
@@ -456,7 +575,7 @@ fn dataset_isolation() {
     );
 
     let rp = replay_params();
-    let g = graph(&f.conn(), f.dir.path(), &rp, &f.nets, 300).unwrap();
+    let g = graph(&f.conn(), f.dir.path(), &rp, &f.nets, 300, GRAPH_MAX_EDGES).unwrap();
     let ids: HashSet<_> = g.nodes.iter().map(|n| n.id.as_str()).collect();
     assert_eq!(ids, HashSet::from([replay_ip, "10.0.1.10", "198.51.100.7"]));
     assert_eq!(
@@ -478,7 +597,7 @@ fn dataset_isolation() {
     let mut bad = params();
     bad.dataset = "nope".into();
     assert!(matches!(
-        graph(&f.conn(), f.dir.path(), &bad, &f.nets, 300),
+        graph(&f.conn(), f.dir.path(), &bad, &f.nets, 300, GRAPH_MAX_EDGES),
         Err(QueryError::UnknownDataset(_))
     ));
     assert!(matches!(
@@ -503,7 +622,7 @@ fn empty_store_returns_empty() {
     let c = store.reader().unwrap();
     let nets = fixture_networks();
     let p = params();
-    let g = graph(&c, dir.path(), &p, &nets, 300).unwrap();
+    let g = graph(&c, dir.path(), &p, &nets, 300, GRAPH_MAX_EDGES).unwrap();
     assert!(g.nodes.is_empty() && g.edges.is_empty());
     let n = networks(&c, dir.path(), &p, &nets, None).unwrap();
     assert!(n.groups.is_empty() && n.edges.is_empty());
@@ -518,7 +637,7 @@ fn hour_grain_matches_minute_totals() {
     // 3 days: hour grain; same bytes as the minute grain over 24 h here.
     let p = params_in("live", now() - Duration::days(3), now());
     assert_eq!(p.grain(), Grain::Hour);
-    let g = graph(&f.conn(), f.dir.path(), &p, &f.nets, 300).unwrap();
+    let g = graph(&f.conn(), f.dir.path(), &p, &f.nets, 300, GRAPH_MAX_EDGES).unwrap();
     let n = g.nodes.iter().find(|n| n.id == "10.0.1.10").unwrap();
     assert_eq!(n.bytes, 91_000_000);
     assert_eq!(n.rank, Some(1));
@@ -562,7 +681,7 @@ fn mixed_grain_totals_equal_minute_reads() {
         ("2026-12-08T19:30:00Z", "2026-12-09T09:10:00Z"), // across the archived day
     ] {
         let p = params_in("live", t(from), t(to));
-        let g = graph(&c, f.dir.path(), &p, &f.nets, 1000).unwrap();
+        let g = graph(&c, f.dir.path(), &p, &f.nets, 1000, GRAPH_MAX_EDGES).unwrap();
         let total = minute_total(&p);
         assert!(total > 0, "{from}");
         assert_eq!(
@@ -598,7 +717,7 @@ fn mixed_grain_totals_equal_minute_reads() {
         // Same with a filter (conversation rollups only).
         let mut pf = p.clone();
         pf.port = Some(445);
-        let g = graph(&c, f.dir.path(), &pf, &f.nets, 1000).unwrap();
+        let g = graph(&c, f.dir.path(), &pf, &f.nets, 1000, GRAPH_MAX_EDGES).unwrap();
         let e = g
             .edges
             .iter()
@@ -683,7 +802,13 @@ fn run_bench(profile: Profile) {
     let n = 20;
     let graph_p95 = {
         let (min, med, p95) = p95(n, || {
-            assert!(graph(&c, d, &p, &nets, 300).unwrap().nodes.len() <= 302);
+            assert!(
+                graph(&c, d, &p, &nets, 300, GRAPH_MAX_EDGES)
+                    .unwrap()
+                    .nodes
+                    .len()
+                    <= 302
+            );
         });
         println!("{profile:?} graph limit=300: min {min:?} median {med:?} p95 {p95:?}");
         p95
@@ -762,7 +887,15 @@ fn graph_edge_services_summed_by_label() {
     ];
     let nets = f.nets.clone();
     write(&mut f.store, &nets, events, 100);
-    let g = graph(&f.conn(), f.dir.path(), &params(), &f.nets, 300).unwrap();
+    let g = graph(
+        &f.conn(),
+        f.dir.path(),
+        &params(),
+        &f.nets,
+        300,
+        GRAPH_MAX_EDGES,
+    )
+    .unwrap();
     let e = g
         .edges
         .iter()

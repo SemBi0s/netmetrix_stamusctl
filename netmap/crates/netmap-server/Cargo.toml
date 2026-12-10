@@ -30,6 +30,10 @@ base64.workspace = true
 futures-util.workspace = true
 netmap-types = { path = "../netmap-types" }
 
+# mallopt / malloc_trim (glibc): server::tune_allocator, server::release_free_memory.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
 [build-dependencies]
 zstd.workspace = true
 

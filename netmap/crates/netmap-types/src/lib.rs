@@ -51,11 +51,17 @@ pub struct GraphEdge {
     pub services: Vec<String>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub struct GraphResponse {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
+    /// Edges before the `/graph` edge cap (`edges.len()` when not capped).
+    #[serde(default)]
+    pub edges_total: u64,
+    /// `/graph` kept only the heaviest edges (`edges.len() < edges_total`).
+    #[serde(default)]
+    pub edges_truncated: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

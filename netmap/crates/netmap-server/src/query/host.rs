@@ -648,7 +648,12 @@ pub fn host_neighbours(
             .cmp(&a.bytes)
             .then_with(|| (&a.src, &a.dst).cmp(&(&b.src, &b.dst)))
     });
-    Ok(GraphResponse { nodes, edges })
+    Ok(GraphResponse {
+        nodes,
+        edges_total: edges.len() as u64,
+        edges,
+        edges_truncated: false,
+    })
 }
 
 /// Services `ip` used as a client (it is the source) and answered as a

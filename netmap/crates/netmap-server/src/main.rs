@@ -8,6 +8,7 @@ use netmap_server::server;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> ExitCode {
+    server::tune_allocator();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [] => {}

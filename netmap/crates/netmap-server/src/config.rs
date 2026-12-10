@@ -11,7 +11,8 @@
 //! | `NETMAP_RETENTION_MINUTE_DAYS` | 7 |
 //! | `NETMAP_RETENTION_HOUR_DAYS` | 365 |
 //! | `NETMAP_RETENTION_REPLAY_DAYS` | 30 |
-//! | `NETMAP_MEMORY_LIMIT` | `512MB` |
+//! | `NETMAP_DUCKDB_MEMORY_LIMIT` (or the template's `NETMAP_MEMORY_LIMIT`) | `256MB` |
+//! | `NETMAP_GRAPH_MAX_EDGES` | 2500 |
 //! | `NETMAP_BACKFILL` | `false` |
 //! | `NETMAP_LISTEN` | `0.0.0.0:8080` |
 //! | `NETMAP_BATCH_MAX_BYTES` | 32 MiB |
@@ -19,6 +20,14 @@
 //!
 //! Logging verbosity follows `RUST_LOG` (default `info`). An empty variable
 //! counts as unset.
+//!
+//! `NETMAP_DUCKDB_MEMORY_LIMIT` is DuckDB's `memory_limit`: its buffer
+//! cache keeps blocks up to it after queries. When both names are set, the
+//! DuckDB-specific one wins. Most of the idle RSS after use was freed
+//! memory kept by glibc, though: see `server::MMAP_THRESHOLD`.
+//! `NETMAP_GRAPH_MAX_EDGES` caps the
+//! edges of `/graph` (top by bytes; fold edges and each node's heaviest are
+//! kept); its answers are cached for 30 s (`api::graph_cache`).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -28,6 +37,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::collector::{BATCH_MAX_BYTES_ENV, parse_batch_max_bytes};
 use crate::net::Networks;
+use crate::query::dashboards::GRAPH_MAX_EDGES;
 use crate::store::Retention;
 
 pub const DEFAULT_EVE_PATH: &str = "/var/log/suricata/eve.json";
@@ -35,7 +45,7 @@ pub const DEFAULT_DATA_DIR: &str = "/data";
 /// Suricata's default `HOME_NET` (spec §5.2).
 pub const DEFAULT_HOMENET: &str = "192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
 pub const DEFAULT_LIVE_SENSOR: &str = "suricata";
-pub const DEFAULT_MEMORY_LIMIT: &str = "512MB";
+pub const DEFAULT_MEMORY_LIMIT: &str = "256MB";
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
 /// DuckDB worker threads (spec §5.2; not configurable).
 pub const DUCKDB_THREADS: u32 = 2;
@@ -53,6 +63,7 @@ pub struct Config {
     pub retention: Retention,
     pub memory_limit: String,
     pub threads: u32,
+    pub graph_max_edges: usize,
     pub backfill: bool,
     pub listen: SocketAddr,
     pub batch_max_bytes: usize,
@@ -94,8 +105,21 @@ impl Config {
             hour_days: days("NETMAP_RETENTION_HOUR_DAYS", 365)?,
             replay_days: days("NETMAP_RETENTION_REPLAY_DAYS", 30)?,
         };
-        let memory_limit = text("NETMAP_MEMORY_LIMIT", DEFAULT_MEMORY_LIMIT);
-        check_memory_limit(&memory_limit)?;
+        let (memory_var, memory_limit) = ["NETMAP_DUCKDB_MEMORY_LIMIT", "NETMAP_MEMORY_LIMIT"]
+            .into_iter()
+            .find_map(|k| var(k).map(|v| (k, v)))
+            .unwrap_or((
+                "NETMAP_DUCKDB_MEMORY_LIMIT",
+                DEFAULT_MEMORY_LIMIT.to_owned(),
+            ));
+        check_memory_limit(memory_var, &memory_limit)?;
+        let graph_max_edges = match var("NETMAP_GRAPH_MAX_EDGES") {
+            None => GRAPH_MAX_EDGES,
+            Some(v) => match v.parse::<usize>() {
+                Ok(n) if n > 0 => n,
+                _ => bail!("NETMAP_GRAPH_MAX_EDGES={v:?}: expected a whole number greater than 0"),
+            },
+        };
         let backfill = match var("NETMAP_BACKFILL") {
             None => false,
             Some(v) => parse_bool(&v)
@@ -121,6 +145,7 @@ impl Config {
             retention,
             memory_limit,
             threads: DUCKDB_THREADS,
+            graph_max_edges,
             backfill,
             listen,
             batch_max_bytes,
@@ -139,11 +164,11 @@ fn parse_bool(v: &str) -> Option<bool> {
 
 /// `<digits>[ ]<unit>` (e.g. `512MB`, `1GiB`, `2 GB`): DuckDB parses it, but
 /// a typo is reported at startup with the variable's name.
-fn check_memory_limit(v: &str) -> Result<()> {
+fn check_memory_limit(k: &str, v: &str) -> Result<()> {
     let digits = v.chars().take_while(char::is_ascii_digit).count();
     let unit = v[digits..].trim_start();
     if digits == 0 || unit.is_empty() || !unit.chars().all(|c| c.is_ascii_alphabetic()) {
-        bail!("NETMAP_MEMORY_LIMIT={v:?}: expected a size such as 512MB");
+        bail!("{k}={v:?}: expected a size such as 256MB");
     }
     Ok(())
 }

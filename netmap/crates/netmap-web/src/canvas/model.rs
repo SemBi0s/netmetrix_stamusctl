@@ -9,6 +9,17 @@ pub const TOP_RANKS: u32 = 10;
 /// Separator in edge ids (`src→dst`); never appears in an IP or host label.
 pub const EDGE_SEP: char = '→';
 
+/// Shown and total edge counts (French groups) when `/graph` capped the
+/// edges: "2 500 liens les plus volumineux affichés sur 20 096".
+pub fn edges_note(g: &GraphResponse) -> Option<(String, String)> {
+    g.edges_truncated.then(|| {
+        (
+            crate::i18n::fmt_count(g.edges.len() as u64),
+            crate::i18n::fmt_count(g.edges_total),
+        )
+    })
+}
+
 /// Colour role of a node; mapped to CSS tokens by `palette`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fill {
@@ -282,7 +293,11 @@ pub fn demo_graph(n: usize, m: usize, seed: u64) -> GraphResponse {
             }
         })
         .collect();
-    GraphResponse { nodes, edges }
+    GraphResponse {
+        nodes,
+        edges,
+        ..Default::default()
+    }
 }
 
 #[cfg(any(test, feature = "dev-gallery"))]
@@ -368,6 +383,22 @@ mod tests {
     }
 
     #[test]
+    fn truncation_note_only_when_capped() {
+        let mut g = GraphResponse {
+            edges: (0..3).map(|i| edge("a", &format!("n{i}"), 1)).collect(),
+            ..Default::default()
+        };
+        g.edges_total = 3;
+        assert_eq!(edges_note(&g), None);
+        g.edges_total = 20_096;
+        g.edges_truncated = true;
+        assert_eq!(
+            edges_note(&g),
+            Some(("3".to_string(), "20\u{202f}096".to_string()))
+        );
+    }
+
+    #[test]
     fn edge_ids_roundtrip_with_ipv6() {
         let id = edge_id("fe80::1", "10.0.0.1");
         assert_eq!(split_edge_id(&id), Some(("fe80::1", "10.0.0.1")));
@@ -389,6 +420,7 @@ mod tests {
                 edge("c", "c", 5),
                 edge("b", "c", 100),
             ],
+            ..Default::default()
         };
         let m = GraphModel::from_response(&g);
         assert_eq!(m.nodes.len(), 3);

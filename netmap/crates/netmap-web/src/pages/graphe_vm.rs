@@ -271,6 +271,7 @@ mod tests {
                 node("c", Some(1), false),
             ],
             edges: vec![],
+            ..Default::default()
         };
         let r = apply_top_ranks(&g, &[tt("b", 1), tt("a", 2)]);
         let ranks: Vec<_> = r.nodes.iter().map(|n| n.rank).collect();
@@ -395,6 +396,7 @@ mod tests {
                 node("10.0.0.1", None, false),
             ],
             edges: vec![],
+            ..Default::default()
         };
         for id in ["autres:internal", "autres:external"] {
             let Some(Detail::Node(n)) = detail_for(id, &g) else {
@@ -457,6 +459,7 @@ mod tests {
                     services: vec![],
                 },
             ],
+            ..Default::default()
         };
         let Some(Detail::Edge(e)) = detail_for("10.0.1.42→10.0.1.10", &g) else {
             panic!("edge")

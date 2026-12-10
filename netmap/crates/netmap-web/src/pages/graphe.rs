@@ -46,6 +46,7 @@ pub fn GraphPage() -> impl IntoView {
     let data = RwSignal::new(GraphResponse {
         nodes: vec![],
         edges: vec![],
+        ..Default::default()
     });
     let top_rows = RwSignal::new(Vec::<TopTalker>::new());
     let phase = RwSignal::new(Phase::Loading);

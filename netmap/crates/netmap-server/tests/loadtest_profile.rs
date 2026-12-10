@@ -8,7 +8,7 @@ use std::time::Instant;
 use chrono::{Duration, Utc};
 use netmap_server::net::Networks;
 use netmap_server::query::Params;
-use netmap_server::query::dashboards::{graph, networks};
+use netmap_server::query::dashboards::{GRAPH_MAX_EDGES, graph, networks};
 use netmap_server::store::{Store, StoreConfig};
 
 #[test]
@@ -17,7 +17,7 @@ fn profile_real_store() {
     let dir = PathBuf::from(std::env::var("NETMAP_PROFILE_DIR").expect("NETMAP_PROFILE_DIR"));
     let store = Store::open(&StoreConfig {
         data_dir: dir.clone(),
-        memory_limit: "512MB".into(),
+        memory_limit: "256MB".into(),
         threads: 2,
     })
     .unwrap();
@@ -60,7 +60,7 @@ fn profile_real_store() {
         println!("{name}: median {} ms, max {} ms, size {n}", v[5], v[9]);
     };
     time("graph", &mut || {
-        let g = graph(&c, &dir, &p, &nets, 300).unwrap();
+        let g = graph(&c, &dir, &p, &nets, 300, GRAPH_MAX_EDGES).unwrap();
         println!("  nodes {} edges {}", g.nodes.len(), g.edges.len());
         serde_json::to_vec(&g).unwrap().len()
     });
@@ -77,7 +77,7 @@ fn profile_real_store() {
     c.execute_batch("PRAGMA enable_profiling='query_tree';")
         .unwrap();
     println!("=== PROFILE graph");
-    graph(&c, &dir, &p, &nets, 300).unwrap();
+    graph(&c, &dir, &p, &nets, 300, GRAPH_MAX_EDGES).unwrap();
     println!("=== PROFILE group");
     networks(&c, &dir, &p, &nets, Some(&group)).unwrap();
 }

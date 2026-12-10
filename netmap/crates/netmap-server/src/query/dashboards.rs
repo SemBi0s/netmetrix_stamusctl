@@ -33,21 +33,72 @@ const RANKED: u64 = 10;
 const GROUP_HOSTS: usize = 300;
 /// Services listed per edge.
 const EDGE_SERVICES: usize = 3;
+/// Default edge cap of [`graph`] (`NETMAP_GRAPH_MAX_EDGES`).
+pub const GRAPH_MAX_EDGES: usize = 2500;
 
 /// Top `limit` hosts by bytes (clamped to 10..=1000), the edges among them,
 /// and every other host folded into [`FOLDED_INTERNAL`] / [`FOLDED_EXTERNAL`]
 /// (which keep their edges, aggregated). The top 10 get `rank`; `alerted`
-/// means an alert involved the host in the range.
+/// means an alert involved the host in the range. Edges are capped by
+/// [`cap_edges`] to `max_edges` (plus the ones it always keeps);
+/// `edges_total` / `edges_truncated` tell the web what was left out.
 pub fn graph(
     c: &Connection,
     data_dir: &Path,
     p: &Params,
     nets: &Networks,
     limit: usize,
+    max_edges: usize,
 ) -> QResult<GraphResponse> {
     let tx = c.unchecked_transaction()?;
     check_params(&tx, p)?;
-    host_graph(&tx, data_dir, p, nets, limit.clamp(10, 1000), None)
+    let mut g = host_graph(&tx, data_dir, p, nets, limit.clamp(10, 1000), None)?;
+    g.edges = cap_edges(std::mem::take(&mut g.edges), max_edges);
+    g.edges_truncated = (g.edges.len() as u64) < g.edges_total;
+    Ok(g)
+}
+
+/// The heaviest `max` edges, by bytes then `(src, dst)`, plus, whatever
+/// `max`, every edge touching a fold and the heaviest edge of every node
+/// (so no node that has an edge is left without one). Returned in that
+/// order. A 24 h graph has ~20 k edges among 302 nodes (Task 19): the full
+/// set costs 2 MB of JSON and draws as a hairball.
+pub fn cap_edges(mut edges: Vec<GraphEdge>, max: usize) -> Vec<GraphEdge> {
+    edges.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| (&a.src, &a.dst).cmp(&(&b.src, &b.dst)))
+    });
+    if edges.len() <= max {
+        return edges;
+    }
+    let mut keep: Vec<bool> = {
+        let mut seen: HashSet<&str> = HashSet::new();
+        edges
+            .iter()
+            .map(|e| {
+                let fold = [&e.src, &e.dst]
+                    .iter()
+                    .any(|id| *id == FOLDED_INTERNAL || *id == FOLDED_EXTERNAL);
+                let first_src = seen.insert(&e.src);
+                let first_dst = seen.insert(&e.dst);
+                fold || first_src || first_dst
+            })
+            .collect()
+    };
+    let mut room = max.saturating_sub(keep.iter().filter(|k| **k).count());
+    for k in keep.iter_mut().filter(|k| !**k) {
+        if room == 0 {
+            break;
+        }
+        *k = true;
+        room -= 1;
+    }
+    edges
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(e, k)| k.then_some(e))
+        .collect()
 }
 
 /// A network group as the SQL group expressions encode it: `kind` 0 = named
@@ -463,7 +514,12 @@ fn host_graph(
             .cmp(&a.bytes)
             .then_with(|| (&a.src, &a.dst).cmp(&(&b.src, &b.dst)))
     });
-    Ok(GraphResponse { nodes, edges })
+    Ok(GraphResponse {
+        nodes,
+        edges_total: edges.len() as u64,
+        edges,
+        edges_truncated: false,
+    })
 }
 
 /// Network groups (named networks, internal /24 or /64, Internet) with their
