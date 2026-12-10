@@ -52,10 +52,15 @@ pub fn graph(
 ) -> QResult<GraphResponse> {
     let tx = c.unchecked_transaction()?;
     check_params(&tx, p)?;
-    let mut g = host_graph(&tx, data_dir, p, nets, limit.clamp(10, 1000), None)?;
+    let mut g = host_graph(&tx, data_dir, p, nets, graph_limit(limit), None)?;
     g.edges = cap_edges(std::mem::take(&mut g.edges), max_edges);
     g.edges_truncated = (g.edges.len() as u64) < g.edges_total;
     Ok(g)
+}
+
+/// The node limit [`graph`] applies: `limit` clamped to 10..=1000.
+pub fn graph_limit(limit: usize) -> usize {
+    limit.clamp(10, 1000)
 }
 
 /// The heaviest `max` edges, by bytes then `(src, dst)`, plus, whatever

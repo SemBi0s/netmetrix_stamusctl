@@ -68,28 +68,48 @@ pub async fn delete_dataset(State(st): State<AppState>, P(id): P<String>) -> Api
 
 // ------------------------------------------------------------ dashboards
 
-/// Served from [`GraphCache`] when the same graph (window to the minute)
-/// was computed less than `limits.graph_cache_ttl` ago.
+/// Served from [`GraphCache`](super::graph_cache::GraphCache) when the same
+/// graph (window rounded to its grain) was computed within its TTL.
+/// Concurrent misses on one key run one query; the others wait for it and
+/// read the cache.
 pub async fn graph(State(st): State<AppState>, Q(q): Q<ApiQuery>) -> ApiResult {
     let mut p = params(&st, &q)?;
-    round_window(&mut p);
-    let limit = q.limit.unwrap_or(300);
+    let span = round_window(&mut p);
+    let limit = dashboards::graph_limit(q.limit.unwrap_or(300));
     let max_edges = st.limits.graph_max_edges;
     let key = GraphKey::new(&p, limit, max_edges);
-    let body = match st.graph_cache.get(&key, Instant::now()) {
-        Some(b) => b,
-        None => {
-            let nets = st.nets.clone();
-            let g = st
-                .reader_pool
-                .run(move |c, d| dashboards::graph(c, d, &p, &nets, limit, max_edges))
-                .await?;
-            let b = Bytes::from(serde_json::to_vec(&g).map_err(|e| ApiError::internal(&e.into()))?);
-            st.graph_cache.put(key, b.clone(), Instant::now());
-            b
+    let cache = st.graph_cache.clone();
+    if let Some(b) = cache.get(&key, Instant::now()) {
+        return Ok(json_bytes(b));
+    }
+    let flight = cache.flight(&key);
+    let res = {
+        let _turn = flight.lock().await;
+        match cache.get(&key, Instant::now()) {
+            Some(b) => Ok(b),
+            None => {
+                let generation = cache.generation();
+                let nets = st.nets.clone();
+                let run = st
+                    .reader_pool
+                    .run(move |c, d| dashboards::graph(c, d, &p, &nets, limit, max_edges))
+                    .await;
+                run.and_then(|g| {
+                    let b = Bytes::from(
+                        serde_json::to_vec(&g).map_err(|e| ApiError::internal(&e.into()))?,
+                    );
+                    cache.put(key.clone(), span, b.clone(), Instant::now(), generation);
+                    Ok(b)
+                })
+            }
         }
     };
-    Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
+    cache.land(&key, flight);
+    Ok(json_bytes(res?))
+}
+
+fn json_bytes(b: Bytes) -> Response {
+    ([(header::CONTENT_TYPE, "application/json")], b).into_response()
 }
 
 pub async fn networks(State(st): State<AppState>, Q(q): Q<ApiQuery>) -> ApiResult {

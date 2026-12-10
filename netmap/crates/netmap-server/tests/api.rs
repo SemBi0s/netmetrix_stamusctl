@@ -465,6 +465,18 @@ async fn graph_answers_are_cached_and_cleared_by_a_delete() {
 }
 
 #[tokio::test]
+async fn graph_accepts_a_window_of_exactly_the_longest_span() {
+    // Rounding the cache window must not push 365 days past the limit
+    // (review M2): every endpoint accepts it, so /graph must too.
+    let app = fixture_app();
+    let q = "dataset=live&from=2025-12-09T10:30:15.500Z&to=2026-12-09T10:30:15.500Z";
+    for path in ["/graph", "/top-talkers"] {
+        let (s, v) = app.json(&format!("/netmap/api{path}?{q}")).await;
+        assert_eq!(s, StatusCode::OK, "{path}: {v}");
+    }
+}
+
+#[tokio::test]
 async fn delete_live_dataset_is_400() {
     let app = fixture_app();
     let del = |id: &str| {

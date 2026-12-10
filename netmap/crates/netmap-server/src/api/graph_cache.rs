@@ -1,29 +1,50 @@
-//! Short-lived cache of `/graph` answers (Task 19b ruling 2).
+//! Short-lived cache of `/graph` answers (Task 19b ruling 2, review I1).
 //!
 //! A 7-day graph reads ~4.5 M hour-rollup rows: ~0.8 s of SQL on the
-//! load-test store, over the 1 s target with JSON on top. The web asks for
-//! the same graph again on every refresh tick, page return or second tab,
-//! so answers are kept for a short TTL (30 s by default), keyed by the
-//! normalised query: dataset, window rounded out to whole minutes
-//! ([`round_window`], also applied to the query itself so a key always
-//! names one answer), filters, node limit and edge cap. Live data can thus
-//! be up to TTL + 1 min old on the graph. Deleting a dataset clears it.
+//! load-test store, about 0.9–1.2 s per request. The web refreshes every
+//! 30 s (`REFRESH_MS`) with a window recomputed from "now", so the key must
+//! not move at every tick. [`round_window`] widens the window to the grain
+//! the query reads anyway, and also applies it to the query, so a key
+//! always names one answer:
+//! - windows up to 2 days (minute rollups): whole minutes, cached 30 s;
+//! - longer windows (hour rollups): whole hours, cached 5 min, so a 7-day
+//!   graph kept open is computed about once per 5 min instead of at every
+//!   refresh.
+//!
+//! The key also holds dataset, filters, node limit and edge cap. A graph
+//! can thus be up to TTL + one grain step behind live data. What this does
+//! not fix: a first load, and the refresh after each expiry, still run the
+//! full query (7 days: ~0.9–1.2 s on the load-test store, a known miss).
+//!
+//! Deleting a dataset clears the cache and bumps its generation: a query
+//! that started before the delete does not put its answer back. Concurrent
+//! misses on one key share one query ([`GraphCache::flight`]).
 
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 
-use crate::query::Params;
+use crate::query::{Grain, MAX_SPAN_DAYS, Params, grain_for};
 
-/// Default lifetime of a cached answer.
+/// Lifetime of a minute-grain answer (windows up to 2 days).
 pub const GRAPH_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Lifetime of an hour-grain answer (windows over 2 days).
+pub const GRAPH_CACHE_TTL_HOURS: Duration = Duration::from_secs(300);
 /// Answers kept at most (a few datasets × ranges × filters).
 pub const GRAPH_CACHE_ENTRIES: usize = 16;
 
+/// The rounding applied to a window, which sets its TTL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Span {
+    Minutes,
+    Hours,
+}
+
 /// What a `/graph` answer depends on, once the window is rounded.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GraphKey {
     dataset: String,
     from: DateTime<Utc>,
@@ -35,6 +56,7 @@ pub struct GraphKey {
 }
 
 impl GraphKey {
+    /// `limit` must already be clamped as the query clamps it.
     pub fn new(p: &Params, limit: usize, max_edges: usize) -> GraphKey {
         GraphKey {
             dataset: p.dataset.clone(),
@@ -48,74 +70,151 @@ impl GraphKey {
     }
 }
 
-/// Widens `[from, to)` to whole minutes: `from` down, `to` up (so the
-/// current, partial minute stays in).
-pub fn round_window(p: &mut Params) {
-    let m = TimeDelta::minutes(1);
-    if let Ok(f) = p.from.duration_trunc(m) {
-        p.from = f;
+/// Widens `[from, to)` to the grain the query reads: `from` down, `to` up
+/// (the current, partial step stays in), whole minutes up to 2 days, whole
+/// hours beyond. When widening would cross the 2-day grain limit or
+/// [`MAX_SPAN_DAYS`], `from` is set to `to` minus that limit instead, so a
+/// valid request stays valid and keeps its grain.
+pub fn round_window(p: &mut Params) -> Span {
+    let (span, step, limit) = match grain_for(p.from, p.to) {
+        Grain::Minute => (Span::Minutes, TimeDelta::minutes(1), TimeDelta::days(2)),
+        Grain::Hour => (
+            Span::Hours,
+            TimeDelta::hours(1),
+            TimeDelta::days(MAX_SPAN_DAYS),
+        ),
+    };
+    let (Ok(from), Ok(mut to)) = (p.from.duration_trunc(step), p.to.duration_trunc(step)) else {
+        return span;
+    };
+    if to != p.to {
+        to += step;
     }
-    if let Ok(t) = p.to.duration_trunc(m)
-        && t != p.to
-    {
-        p.to = t + m;
-    }
+    p.from = if to - from > limit { to - limit } else { from };
+    p.to = to;
+    span
 }
 
-/// Serialised answers with their insertion time, oldest first.
-pub struct GraphCache {
+struct Entry {
+    key: GraphKey,
+    at: Instant,
     ttl: Duration,
+    body: Bytes,
+}
+
+#[derive(Default)]
+struct State {
+    /// Oldest first.
+    entries: Vec<Entry>,
+    /// Bumped by [`GraphCache::clear`].
+    generation: u64,
+}
+
+/// Serialised answers with their insertion time.
+pub struct GraphCache {
+    ttl_minutes: Duration,
+    ttl_hours: Duration,
     max: usize,
-    entries: Mutex<Vec<(GraphKey, Instant, Bytes)>>,
+    state: Mutex<State>,
+    flights: Mutex<HashMap<GraphKey, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl GraphCache {
-    /// A zero `ttl` disables the cache.
-    pub fn new(ttl: Duration, max: usize) -> GraphCache {
+    /// A zero TTL disables the cache for that span.
+    pub fn new(ttl_minutes: Duration, ttl_hours: Duration, max: usize) -> GraphCache {
         GraphCache {
-            ttl,
+            ttl_minutes,
+            ttl_hours,
             max: max.max(1),
-            entries: Mutex::new(Vec::new()),
+            state: Mutex::new(State::default()),
+            flights: Mutex::new(HashMap::new()),
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(GraphKey, Instant, Bytes)>> {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The answer for `k` if it is younger than the TTL at `now`.
+    /// The answer for `k` if it is younger than its TTL at `now`.
     pub fn get(&self, k: &GraphKey, now: Instant) -> Option<Bytes> {
-        let mut v = self.lock();
-        v.retain(|(_, at, _)| now.saturating_duration_since(*at) < self.ttl);
-        v.iter()
-            .find(|(key, _, _)| key == k)
-            .map(|(_, _, b)| b.clone())
+        let mut st = self.lock();
+        st.entries
+            .retain(|e| now.saturating_duration_since(e.at) < e.ttl);
+        st.entries
+            .iter()
+            .find(|e| e.key == *k)
+            .map(|e| e.body.clone())
     }
 
-    /// Stores `body` for `k`, evicting the oldest answer beyond the bound.
-    pub fn put(&self, k: GraphKey, body: Bytes, now: Instant) {
-        if self.ttl.is_zero() {
+    /// Read before running a query; pass it to [`GraphCache::put`].
+    pub fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    /// Stores `body` for `k`, unless the cache was cleared since
+    /// `generation` was read; evicts the oldest answer beyond the bound.
+    pub fn put(&self, k: GraphKey, span: Span, body: Bytes, now: Instant, generation: u64) {
+        let ttl = match span {
+            Span::Minutes => self.ttl_minutes,
+            Span::Hours => self.ttl_hours,
+        };
+        let mut st = self.lock();
+        if ttl.is_zero() || st.generation != generation {
             return;
         }
-        let mut v = self.lock();
-        v.retain(|(key, _, _)| *key != k);
-        v.push((k, now, body));
-        v.sort_by_key(|e| e.1);
-        while v.len() > self.max {
-            v.remove(0);
+        st.entries.retain(|e| e.key != k);
+        st.entries.push(Entry {
+            key: k,
+            at: now,
+            ttl,
+            body,
+        });
+        st.entries.sort_by_key(|e| e.at);
+        while st.entries.len() > self.max {
+            st.entries.remove(0);
         }
     }
 
+    /// Drops every answer; puts of queries already running are ignored.
     pub fn clear(&self) {
-        self.lock().clear();
+        let mut st = self.lock();
+        st.entries.clear();
+        st.generation += 1;
     }
 
     pub fn len(&self) -> usize {
-        self.lock().len()
+        self.lock().entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    fn flights_lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<GraphKey, Arc<tokio::sync::Mutex<()>>>> {
+        self.flights.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The lock of `k`'s query: a miss holds it while it computes, so
+    /// concurrent misses on one key wait, then read the cache. Return it
+    /// with [`GraphCache::land`].
+    pub fn flight(&self, k: &GraphKey) -> Arc<tokio::sync::Mutex<()>> {
+        self.flights_lock().entry(k.clone()).or_default().clone()
+    }
+
+    /// Gives back a [`GraphCache::flight`]; the last one out removes it.
+    pub fn land(&self, k: &GraphKey, f: Arc<tokio::sync::Mutex<()>>) {
+        let mut m = self.flights_lock();
+        // The map's reference plus `f`: nobody else is waiting.
+        if Arc::strong_count(&f) == 2 {
+            m.remove(k);
+        }
+    }
+
+    /// Keys with a query in flight (tests).
+    pub fn flights(&self) -> usize {
+        self.flights_lock().len()
     }
 }
 
@@ -124,6 +223,9 @@ mod tests {
     use super::*;
     use chrono::{TimeZone, Utc};
 
+    const SHORT: Duration = Duration::from_secs(30);
+    const LONG: Duration = Duration::from_secs(300);
+
     fn key(dataset: &str, limit: usize) -> GraphKey {
         let t = Utc.with_ymd_and_hms(2026, 12, 9, 10, 0, 0).unwrap();
         let mut p = Params::new(dataset, t - chrono::Duration::hours(24), t);
@@ -131,65 +233,179 @@ mod tests {
         GraphKey::new(&p, limit, 2500)
     }
 
+    fn at(d: u32, h: u32, m: u32, s: u32, ms: i64) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, d, h, m, s).unwrap() + chrono::Duration::milliseconds(ms)
+    }
+
     #[test]
     fn hit_until_the_ttl_then_miss() {
-        let c = GraphCache::new(Duration::from_secs(30), 4);
+        let c = GraphCache::new(SHORT, LONG, 4);
         let t0 = Instant::now();
+        let g = c.generation();
         assert!(c.get(&key("live", 300), t0).is_none());
-        c.put(key("live", 300), Bytes::from_static(b"{}"), t0);
+        c.put(
+            key("live", 300),
+            Span::Minutes,
+            Bytes::from_static(b"{}"),
+            t0,
+            g,
+        );
         assert_eq!(
             c.get(&key("live", 300), t0 + Duration::from_secs(29)),
             Some(Bytes::from_static(b"{}"))
         );
         assert!(c.get(&key("live", 301), t0).is_none(), "other limit");
         assert!(c.get(&key("x.pcap", 300), t0).is_none(), "other dataset");
-        assert!(
-            c.get(&key("live", 300), t0 + Duration::from_secs(30))
-                .is_none()
+        assert!(c.get(&key("live", 300), t0 + SHORT).is_none());
+        // Hour-grain windows live longer.
+        c.put(
+            key("live", 302),
+            Span::Hours,
+            Bytes::from_static(b"{}"),
+            t0,
+            g,
         );
-        // A zero TTL disables the cache.
-        let off = GraphCache::new(Duration::ZERO, 4);
-        off.put(key("live", 300), Bytes::from_static(b"{}"), t0);
+        assert!(
+            c.get(&key("live", 302), t0 + Duration::from_secs(299))
+                .is_some()
+        );
+        assert!(c.get(&key("live", 302), t0 + LONG).is_none());
+        // A zero TTL disables the cache for that span.
+        let off = GraphCache::new(Duration::ZERO, LONG, 4);
+        off.put(
+            key("live", 300),
+            Span::Minutes,
+            Bytes::from_static(b"{}"),
+            t0,
+            0,
+        );
         assert!(off.get(&key("live", 300), t0).is_none());
         assert_eq!(off.len(), 0);
     }
 
     #[test]
     fn bounded_and_clearable() {
-        let c = GraphCache::new(Duration::from_secs(30), 2);
+        let c = GraphCache::new(SHORT, LONG, 2);
         let t0 = Instant::now();
         for (i, l) in [300, 301, 302].into_iter().enumerate() {
+            let at = t0 + Duration::from_secs(i as u64);
             c.put(
                 key("live", l),
+                Span::Minutes,
                 Bytes::from_static(b"{}"),
-                t0 + Duration::from_secs(i as u64),
+                at,
+                0,
             );
         }
         assert_eq!(c.len(), 2);
         assert!(c.get(&key("live", 300), t0).is_none(), "oldest evicted");
         assert!(c.get(&key("live", 302), t0).is_some());
-        c.put(key("live", 302), Bytes::from_static(b"[]"), t0);
+        c.put(
+            key("live", 302),
+            Span::Minutes,
+            Bytes::from_static(b"[]"),
+            t0,
+            0,
+        );
         assert_eq!(c.len(), 2, "same key replaced");
         c.clear();
         assert_eq!(c.len(), 0);
     }
 
     #[test]
-    fn window_rounds_out_to_whole_minutes() {
-        let at = |h, m, s, ms| {
-            Utc.with_ymd_and_hms(2026, 12, 9, h, m, s).unwrap() + chrono::Duration::milliseconds(ms)
-        };
-        let mut p = Params::new("live", at(9, 59, 30, 250), at(10, 59, 30, 250));
-        round_window(&mut p);
-        assert_eq!((p.from, p.to), (at(9, 59, 0, 0), at(11, 0, 0, 0)));
-        let mut q = Params::new("live", at(9, 0, 0, 0), at(10, 0, 0, 0));
+    fn a_put_started_before_a_clear_is_dropped() {
+        // A query running while a dataset is deleted must not put the
+        // deleted dataset's answer back (review M1).
+        let c = GraphCache::new(SHORT, LONG, 4);
+        let t0 = Instant::now();
+        let before = c.generation();
+        c.clear();
+        c.put(
+            key("x.pcap", 300),
+            Span::Minutes,
+            Bytes::from_static(b"{}"),
+            t0,
+            before,
+        );
+        assert!(c.get(&key("x.pcap", 300), t0).is_none());
+        assert_eq!(c.len(), 0);
+        let now = c.generation();
+        assert_ne!(now, before);
+        c.put(
+            key("x.pcap", 300),
+            Span::Minutes,
+            Bytes::from_static(b"{}"),
+            t0,
+            now,
+        );
+        assert!(c.get(&key("x.pcap", 300), t0).is_some());
+    }
+
+    #[test]
+    fn short_windows_round_out_to_minutes() {
+        let mut p = Params::new("live", at(9, 9, 59, 30, 250), at(9, 10, 59, 30, 250));
+        assert_eq!(round_window(&mut p), Span::Minutes);
+        assert_eq!((p.from, p.to), (at(9, 9, 59, 0, 0), at(9, 11, 0, 0, 0)));
+        let mut q = Params::new("live", at(9, 9, 0, 0, 0), at(9, 10, 0, 0, 0));
         round_window(&mut q);
-        assert_eq!((q.from, q.to), (at(9, 0, 0, 0), at(10, 0, 0, 0)), "aligned");
+        assert_eq!(
+            (q.from, q.to),
+            (at(9, 9, 0, 0, 0), at(9, 10, 0, 0, 0)),
+            "aligned"
+        );
         // Two requests a few seconds apart share a key.
-        let mut a = Params::new("live", at(9, 0, 1, 0), at(10, 0, 1, 0));
-        let mut b = Params::new("live", at(9, 0, 7, 0), at(10, 0, 7, 0));
+        let mut a = Params::new("live", at(9, 9, 0, 1, 0), at(9, 10, 0, 1, 0));
+        let mut b = Params::new("live", at(9, 9, 0, 7, 0), at(9, 10, 0, 7, 0));
         round_window(&mut a);
         round_window(&mut b);
         assert_eq!(GraphKey::new(&a, 300, 2500), GraphKey::new(&b, 300, 2500));
+    }
+
+    #[test]
+    fn long_windows_round_out_to_hours() {
+        // A 7-day window (hour rollups): the key holds for an hour of
+        // 30 s refreshes (review I1).
+        let mut a = Params::new("live", at(2, 10, 0, 1, 0), at(9, 10, 0, 1, 0));
+        let mut b = Params::new("live", at(2, 10, 59, 31, 0), at(9, 10, 59, 31, 0));
+        assert_eq!(round_window(&mut a), Span::Hours);
+        assert_eq!(round_window(&mut b), Span::Hours);
+        assert_eq!((a.from, a.to), (at(2, 10, 0, 0, 0), at(9, 11, 0, 0, 0)));
+        assert_eq!(GraphKey::new(&a, 300, 2500), GraphKey::new(&b, 300, 2500));
+    }
+
+    #[test]
+    fn rounding_never_crosses_a_grain_or_span_limit() {
+        // Exactly 365 days with seconds: still at most 365 days (review M2).
+        let to = at(9, 10, 30, 15, 500);
+        let mut p = Params::new("live", to - chrono::Duration::days(MAX_SPAN_DAYS), to);
+        round_window(&mut p);
+        assert!(
+            p.to - p.from <= TimeDelta::days(MAX_SPAN_DAYS),
+            "{:?}",
+            p.to - p.from
+        );
+        assert!(p.to >= to && p.to - to < TimeDelta::hours(1));
+        // Exactly 2 days (minute grain) stays minute grain once rounded.
+        let mut m = Params::new("live", to - chrono::Duration::days(2), to);
+        assert_eq!(round_window(&mut m), Span::Minutes);
+        assert!(m.to - m.from <= TimeDelta::days(2));
+        assert_eq!(grain_for(m.from, m.to), Grain::Minute);
+    }
+
+    #[tokio::test]
+    async fn concurrent_misses_share_one_flight() {
+        let c = GraphCache::new(SHORT, LONG, 4);
+        let k = key("live", 300);
+        let a = c.flight(&k);
+        let b = c.flight(&k);
+        assert!(Arc::ptr_eq(&a, &b), "same key, same flight");
+        assert!(!Arc::ptr_eq(&a, &c.flight(&key("live", 301))));
+        let held = a.lock().await;
+        assert!(b.try_lock().is_err(), "the second waits for the first");
+        drop(held);
+        c.land(&k, a);
+        c.land(&k, b);
+        c.land(&key("live", 301), c.flight(&key("live", 301)));
+        assert_eq!(c.flights(), 0, "landed flights are forgotten");
     }
 }
