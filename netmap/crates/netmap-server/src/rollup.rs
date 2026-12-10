@@ -18,7 +18,8 @@ pub struct ConvRow {
     pub src_ip: u128,
     pub dst_ip: u128,
     pub proto: String,
-    /// Only well-known source ports (≤ 1023); `None` otherwise.
+    /// Only well-known or named source ports
+    /// ([`kept_src_port`](crate::query::kept_src_port)); `None` otherwise.
     pub src_port: Option<u16>,
     pub dst_port: Option<u16>,
     pub app_proto: Option<String>,
@@ -272,7 +273,7 @@ impl Aggregator {
     }
 
     fn add_flow(&mut self, f: &FlowEv) {
-        let src_port = f.src_port.filter(|p| *p <= 1023);
+        let src_port = f.src_port.filter(|p| crate::query::kept_src_port(*p));
         for (step, conv, host) in [
             (TimeDelta::minutes(1), &mut self.conv_1m, &mut self.host_1m),
             (TimeDelta::hours(1), &mut self.conv_1h, &mut self.host_1h),

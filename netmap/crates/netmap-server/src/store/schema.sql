@@ -107,7 +107,8 @@ CREATE TABLE IF NOT EXISTS alerts (
 );
 
 -- Rollups: delta rows appended each batch; queries SUM them.
--- src_port is NULL unless the flow's source port is well-known (<= 1023).
+-- src_port is NULL unless the flow's source port is well-known (<= 1023) or
+-- named in service_label's table (query::kept_src_port): bounded cardinality.
 CREATE TABLE IF NOT EXISTS conv_1m (
     dataset   VARCHAR NOT NULL,
     bucket    TIMESTAMPTZ NOT NULL,

@@ -327,6 +327,38 @@ fn rollup_src_port_well_known_only() {
     );
 }
 
+/// Source ports above 1023 that have a service name (`service_label`'s
+/// table: mDNS 5353, RDP 3389, …) are kept too; other high ports fold into
+/// the NULL ("éphémère") row, so the dimension stays bounded.
+#[test]
+fn rollup_src_port_keeps_named_services() {
+    let dir = TempDir::new().unwrap();
+    let mut s = Store::open(&cfg(&dir)).unwrap();
+    let at = ("2026-12-08T10:00:01Z", "2026-12-08T10:00:02Z");
+    let events = vec![
+        flow("10.0.0.20", 5353, "10.0.0.21", 5353, at.0, at.1, 10),
+        flow("10.0.0.30", 3389, "10.0.0.31", 50000, at.0, at.1, 10),
+        flow("10.0.0.40", 8080, "10.0.0.41", 80, at.0, at.1, 10),
+        flow("10.0.0.50", 1023, "10.0.0.51", 80, at.0, at.1, 10),
+    ];
+    s.write_batch(&batch(events, 1)).unwrap();
+    for table in ["conv_1m", "conv_1h"] {
+        let sport = |src: &str| {
+            count(
+                &s,
+                &format!(
+                    "SELECT COALESCE(src_port::BIGINT, -1) FROM {table} WHERE src_ip = {}",
+                    ip(src)
+                ),
+            )
+        };
+        assert_eq!(sport("10.0.0.20"), 5353, "{table}");
+        assert_eq!(sport("10.0.0.30"), 3389, "{table}");
+        assert_eq!(sport("10.0.0.40"), -1, "{table}");
+        assert_eq!(sport("10.0.0.50"), 1023, "{table}");
+    }
+}
+
 #[test]
 fn ipv6_and_high_bit_ips_round_trip() {
     let dir = TempDir::new().unwrap();

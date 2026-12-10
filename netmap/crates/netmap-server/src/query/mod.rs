@@ -74,7 +74,8 @@ pub struct Params {
     pub to: DateTime<Utc>,
     /// Transport protocol, case-insensitive; `ICMP` also matches IPv6-ICMP.
     pub proto: Option<String>,
-    /// Matches the destination port, or the source port where kept (≤ 1023).
+    /// Matches the destination port, or the source port where kept
+    /// ([`kept_src_port`]).
     pub port: Option<u16>,
     /// The request's "now", for the minute-rollup retention window.
     pub now: DateTime<Utc>,
@@ -252,6 +253,14 @@ pub fn service_label(proto: &str, port: Option<u16>, app_proto: Option<&str>) ->
         Some(n) => format!("{n}/{port}"),
         None => format!("{}/{port}", proto.to_ascii_uppercase()),
     }
+}
+
+/// Whether the rollups keep a flow's source port: well-known (≤ 1023) or
+/// named in [`service_label`]'s table (mDNS 5353, RDP 3389, …). Other source
+/// ports are stored as NULL, the "éphémère" row, so the dimension stays
+/// bounded (at most 1 024 + a few dozen values).
+pub fn kept_src_port(port: u16) -> bool {
+    port <= 1023 || port_name(port, false).is_some() || port_name(port, true).is_some()
 }
 
 fn app_name(app: &str, port: u16) -> String {
