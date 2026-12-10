@@ -4,6 +4,7 @@ use std::borrow::Cow;
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 
 use crate::net::parse_ip;
 
@@ -183,6 +184,13 @@ pub struct AlertEv {
 
 type S<'a> = Option<Cow<'a, str>>;
 
+/// An embedded object, kept as raw JSON: only the one the event type needs
+/// is decoded, so a malformed object of another type (an `alert` block on
+/// a flow line, say) never rejects the line.
+type Obj<'a> = Option<&'a RawValue>;
+
+/// The top-level fields; objects stay raw until [`from_envelope`] decodes
+/// the one it uses.
 #[derive(Deserialize)]
 struct Envelope<'a> {
     #[serde(borrow)]
@@ -205,21 +213,31 @@ struct Envelope<'a> {
     #[serde(borrow)]
     community_id: S<'a>,
     #[serde(borrow)]
-    ether: Option<Ether<'a>>,
+    ether: Obj<'a>,
     #[serde(borrow)]
-    flow: Option<FlowObj<'a>>,
+    flow: Obj<'a>,
     #[serde(borrow)]
-    dns: Option<DnsObj<'a>>,
+    dns: Obj<'a>,
     #[serde(borrow)]
-    tls: Option<TlsObj<'a>>,
+    tls: Obj<'a>,
     #[serde(borrow)]
-    http: Option<HttpObj<'a>>,
+    http: Obj<'a>,
     #[serde(borrow)]
-    fileinfo: Option<FileObj<'a>>,
+    fileinfo: Obj<'a>,
     #[serde(borrow)]
-    arp: Option<ArpObj<'a>>,
+    arp: Obj<'a>,
     #[serde(borrow)]
-    alert: Option<AlertObj<'a>>,
+    alert: Obj<'a>,
+}
+
+/// Decodes the event's own object: missing or malformed rejects the line.
+fn obj<'a, T: Deserialize<'a>>(raw: Obj<'a>, name: &'static str) -> Result<T, ParseError> {
+    Ok(serde_json::from_str(req(raw, name)?.get())?)
+}
+
+/// Decodes an optional extra: malformed is the same as absent.
+fn extra<'a, T: Deserialize<'a>>(raw: Obj<'a>) -> Option<T> {
+    raw.and_then(|r| serde_json::from_str(r.get()).ok())
 }
 
 #[derive(Deserialize)]
@@ -442,7 +460,7 @@ fn from_envelope(e: Envelope<'_>, live_sensor: &str) -> Result<Option<Event>, Pa
     let ts = req_ts(&e.timestamp, "timestamp")?;
 
     if kind == "arp" {
-        let a = req(e.arp.as_ref(), "arp")?;
+        let a: ArpObj = obj(e.arp, "arp")?;
         return Ok(Some(Event::Arp(ArpEv {
             dataset,
             ts,
@@ -457,7 +475,8 @@ fn from_envelope(e: Envelope<'_>, live_sensor: &str) -> Result<Option<Event>, Pa
 
     let ev = match kind {
         "flow" => {
-            let f = req(e.flow.as_ref(), "flow")?;
+            let f: FlowObj = obj(e.flow, "flow")?;
+            let ether: Option<Ether> = extra(e.ether);
             Event::Flow(FlowEv {
                 dataset,
                 ts,
@@ -478,20 +497,18 @@ fn from_envelope(e: Envelope<'_>, live_sensor: &str) -> Result<Option<Event>, Pa
                 reason: own(&f.reason),
                 alerted: f.alerted,
                 community_id: own(&e.community_id),
-                src_mac: e
-                    .ether
+                src_mac: ether
                     .as_ref()
                     .and_then(|x| x.src_macs.first())
                     .map(|m| m.to_string()),
-                dst_mac: e
-                    .ether
+                dst_mac: ether
                     .as_ref()
                     .and_then(|x| x.dest_macs.first())
                     .map(|m| m.to_string()),
             })
         }
         "dns" => {
-            let d = req(e.dns.as_ref(), "dns")?;
+            let d: DnsObj = obj(e.dns, "dns")?;
             let mut answers = Vec::new();
             for a in &d.answers {
                 if matches!(a.rrtype.as_deref(), Some("A" | "AAAA" | "CNAME"))
@@ -533,7 +550,7 @@ fn from_envelope(e: Envelope<'_>, live_sensor: &str) -> Result<Option<Event>, Pa
             })
         }
         "tls" => {
-            let t = req(e.tls.as_ref(), "tls")?;
+            let t: TlsObj = obj(e.tls, "tls")?;
             Event::Tls(TlsEv {
                 dataset,
                 ts,
@@ -553,13 +570,13 @@ fn from_envelope(e: Envelope<'_>, live_sensor: &str) -> Result<Option<Event>, Pa
             })
         }
         "http" => {
-            let h = req(e.http.as_ref(), "http")?;
+            let h: HttpObj = obj(e.http, "http")?;
             Event::Http(http_ev(
-                dataset, ts, src_ip, dst_ip, flow_id, src_port, dst_port, h,
+                dataset, ts, src_ip, dst_ip, flow_id, src_port, dst_port, &h,
             ))
         }
         "fileinfo" => {
-            let f = req(e.fileinfo.as_ref(), "fileinfo")?;
+            let f: FileObj = obj(e.fileinfo, "fileinfo")?;
             Event::File(FileEv {
                 dataset,
                 ts,
@@ -578,7 +595,7 @@ fn from_envelope(e: Envelope<'_>, live_sensor: &str) -> Result<Option<Event>, Pa
             })
         }
         _ => {
-            let a = req(e.alert.as_ref(), "alert")?;
+            let a: AlertObj = obj(e.alert, "alert")?;
             Event::Alert(AlertEv {
                 dataset,
                 ts,

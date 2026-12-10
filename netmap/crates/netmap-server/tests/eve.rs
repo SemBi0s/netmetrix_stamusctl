@@ -256,3 +256,27 @@ fn dns_answers_and_grouped_not_doubled() {
         vec!["edge.example.net", "198.51.100.7", "198.51.100.8"]
     );
 }
+
+/// A malformed embedded object of another type drops only that object, not
+/// the line (review M8d); the event's own object must still be valid.
+#[test]
+fn a_bad_embedded_object_drops_only_that_object() {
+    let flow = br#"{"timestamp":"2026-12-08T18:40:50.530992+0000","event_type":"flow","src_ip":"192.0.2.2","src_port":5000,"dest_ip":"192.0.2.1","dest_port":80,"proto":"TCP","ether":{"src_macs":"not-a-list"},"alert":{"signature_id":"2024217"},"flow":{"pkts_toserver":3,"pkts_toclient":2,"bytes_toserver":300,"bytes_toclient":200,"start":"2026-12-08T18:40:40.000000+0000","end":"2026-12-08T18:40:50.000000+0000"}}"#;
+    let Some(Event::Flow(f)) = parse_line(flow, "suricata").unwrap() else {
+        panic!("not a flow")
+    };
+    assert_eq!(f.bytes_ts, 300);
+    assert_eq!(f.src_mac, None, "the bad ether object is dropped");
+
+    let alert = br#"{"timestamp":"2026-12-08T18:40:50.530992+0000","event_type":"alert","src_ip":"192.0.2.2","dest_ip":"192.0.2.1","http":{"status":"OK"},"flow":{"pkts_toserver":"x"},"alert":{"signature":"Test","signature_id":1}}"#;
+    let Some(Event::Alert(a)) = parse_line(alert, "suricata").unwrap() else {
+        panic!("not an alert")
+    };
+    assert_eq!(a.signature_id, 1);
+
+    // The event's own object malformed: the line is rejected.
+    let bad_own = br#"{"timestamp":"2026-12-08T18:40:50.530992+0000","event_type":"flow","src_ip":"192.0.2.2","dest_ip":"192.0.2.1","proto":"TCP","flow":{"pkts_toserver":"x","start":"2026-12-08T18:40:40.000000+0000","end":"2026-12-08T18:40:50.000000+0000"}}"#;
+    assert!(parse_line(bad_own, "suricata").is_err());
+    let null_own = br#"{"timestamp":"2026-12-08T18:40:50.530992+0000","event_type":"tls","src_ip":"192.0.2.2","dest_ip":"192.0.2.1","tls":null}"#;
+    assert!(parse_line(null_own, "suricata").is_err());
+}
