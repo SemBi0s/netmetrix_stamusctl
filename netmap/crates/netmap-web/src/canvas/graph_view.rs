@@ -758,7 +758,7 @@ pub fn GraphView(
             }}
             <Show when=move || failed.get()>
                 <p class="graph-view__error" role="alert">
-                    "Le calcul de la disposition a échoué. Recharger la page pour réessayer."
+                    "Le calcul de la disposition a échoué. Nouvel essai à la prochaine mise à jour des données."
                 </p>
             </Show>
         </div>

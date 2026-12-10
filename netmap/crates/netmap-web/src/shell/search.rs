@@ -80,7 +80,7 @@ pub fn SearchBox() -> impl IntoView {
                                 .into_any()
                         }
                         Some(Ok(h)) if h.is_empty() => {
-                            view! { <li class="search__item search__item--muted">"Aucun résultat"</li> }.into_any()
+                            view! { <li class="search__item search__item--muted">"Aucun résultat."</li> }.into_any()
                         }
                         Some(Ok(h)) => h
                             .into_iter()

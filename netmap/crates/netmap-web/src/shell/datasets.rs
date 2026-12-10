@@ -1,5 +1,6 @@
 use super::use_app;
 use crate::api;
+use crate::i18n::fmt_time_local;
 use crate::state::{Dur, LIVE, RangeSel};
 use leptos::prelude::*;
 use netmap_types::{Dataset, DatasetKind};
@@ -112,12 +113,18 @@ pub fn DatasetPicker() -> impl IntoView {
                                     let id2 = d.id.clone();
                                     let id3 = d.id.clone();
                                     let name = d.name.clone();
+                                    let imported = fmt_time_local(d.imported_at);
                                     let asking = move || confirm.get().as_deref() == Some(id.as_str());
                                     view! {
                                         <div class="dataset-row">
                                             <button type="button" class="dataset-row__main" role="option"
                                                 on:click=move |_| choose(d.clone())>
-                                                <span>{name}</span>
+                                                <span class="dataset-row__name">
+                                                    {name}
+                                                    <span class="dataset-row__meta">
+                                                        "Dernier import : "<span class="mono">{imported}</span>
+                                                    </span>
+                                                </span>
                                                 <Badge variant=BadgeVariant::Soft tone=Tone::Info>"Rejeu"</Badge>
                                             </button>
                                             <Show

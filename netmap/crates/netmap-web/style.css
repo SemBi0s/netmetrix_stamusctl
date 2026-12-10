@@ -25,6 +25,8 @@
 .dataset-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .dataset-row__main { flex: 1; display: flex; align-items: center; gap: 8px; text-align: left; font: inherit; padding: 6px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--text-body); cursor: pointer; }
 .dataset-row__main:hover { background: var(--surface-sunken); }
+.dataset-row__name { display: flex; flex-direction: column; gap: 2px; }
+.dataset-row__meta { font-size: 12px; color: var(--text-muted); }
 .dataset-row__confirm { display: flex; align-items: center; gap: 6px; font-size: 13px; }
 
 .search { position: relative; min-width: 280px; }
