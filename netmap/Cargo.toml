@@ -44,3 +44,9 @@ strip = true
 [profile.wasm-release]
 inherits = "release"
 opt-level = "z"
+
+# Dependencies (DuckDB above all) carry no debug info in dev/test builds:
+# with it every test binary embedded ~1 GB of DuckDB DWARF and the target
+# directory grew past 160 GB. Our own crates keep full debug info.
+[profile.dev.package."*"]
+debug = false
