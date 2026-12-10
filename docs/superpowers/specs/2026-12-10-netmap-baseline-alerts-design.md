@@ -46,7 +46,7 @@ Anti-goals — the feature is a failure if:
 
 **Internal host**: an IP for which the existing `Networks::is_internal` is true (Suricata's home network, `NETMAP_HOMENET`) — the same rule the graph fold uses. Only internal hosts get a baseline and alerts. External IPs are only ever *keys* (peers). **IPv6 link-local addresses are ignored** entirely for the baseline. Host identity is the IP (DHCP churn is an accepted limitation of this version).
 
-**Successful flow**: a flow in which the server side sent payload (`bytes_toclient` beyond the TCP handshake, i.e. TCP flows with `pkts_toclient` ≥ 2 and app data or state `established`/`closed` after an established phase; UDP/other: at least one packet back). Only successful flows can create port, protocol and inbound-Internet novelties.
+**Successful flow**: the handshake completed and the server sent something after it — TCP `pkts_toserver ≥ 3` and `pkts_toclient ≥ 2` (half-open and connect scans show one packet back); any other protocol: at least one packet back. Only successful flows can create port, protocol and inbound-Internet novelties.
 
 **Internet**: any IP that is not internal and not private/loopback/link-local/multicast/broadcast.
 
