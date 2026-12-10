@@ -83,7 +83,6 @@ async function topIp(page: Page): Promise<string> {
   return (await r.json())[0].ip;
 }
 
-/** Light then dark screenshots; the switch must set data-theme="dark". */
 /** Lets pending fetches and the layout worker finish before a screenshot. */
 async function settle(page: Page) {
   await page.waitForLoadState("networkidle");
@@ -91,6 +90,7 @@ async function settle(page: Page) {
   await page.waitForTimeout(1_500);
 }
 
+/** Light then dark screenshots; the switch must set data-theme="dark". */
 async function themeAndShots(page: Page, name: string) {
   const html = page.locator("html");
   await settle(page);

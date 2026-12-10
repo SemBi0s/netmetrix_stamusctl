@@ -162,18 +162,14 @@ async fn shutdown_signal() -> &'static str {
     }
 }
 
-/// Every [`MAINTENANCE_EVERY`] (and once at start): archive finished days
-/// and idle replays one part per store lock ([`Store::archive_next`], which
-/// does what `roll_over` and `seal_idle_replays` do, but releases the lock
-/// between parts so ingestion never waits for more than one COPY), then the
-/// daily retention when [`retention_due`].
 /// glibc's mmap threshold for one allocation, fixed (Task 19b). By default
 /// it grows up to 32 MiB as large blocks are freed, so DuckDB's large
 /// query buffers end up in the heap arenas, which keep them after the
 /// query: idle RSS stayed near 400 MiB after use whatever `memory_limit`.
-/// Fixed at 1 MiB they are mapped and unmapped per query (262 vs 366 MiB
-/// after the same workload, no latency change; `MALLOC_ARENA_MAX=2`
-/// saved as much but slowed `/networks` by ~150 ms).
+/// Fixed at 1 MiB they are mapped and unmapped per query: idle RSS 60 s
+/// after the load-test run 271 MiB instead of 389 (host), 223 MiB in the
+/// container, no latency change (LOADTEST.md, Task 19b);
+/// `MALLOC_ARENA_MAX=2` saved as much but slowed `/networks` by ~150 ms.
 pub const MMAP_THRESHOLD: usize = 1 << 20;
 
 /// Called first thing in `main`: see [`MMAP_THRESHOLD`]. A no-op off glibc.
@@ -198,6 +194,11 @@ pub fn release_free_memory() {
     }
 }
 
+/// Every [`MAINTENANCE_EVERY`] (and once at start): archive finished days
+/// and idle replays one part per store lock ([`Store::archive_next`], which
+/// does what `roll_over` and `seal_idle_replays` do, but releases the lock
+/// between parts so ingestion never waits for more than one COPY), then the
+/// daily retention when [`retention_due`].
 pub async fn maintenance_loop(
     store: Arc<Mutex<Store>>,
     retention: Retention,

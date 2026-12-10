@@ -24,12 +24,20 @@
 //! `NETMAP_DUCKDB_MEMORY_LIMIT` is DuckDB's `memory_limit` (when both names
 //! are set, the DuckDB-specific one wins). The idle RSS after use was not
 //! its buffer cache but freed memory kept by glibc (see
-//! `server::MMAP_THRESHOLD`): with that fixed the container idles at
-//! ~190 MiB after use at 512MB, while 256MB or 384MB made the 7-day
-//! `/networks` spill and double to ~1.9 s (Task 19b), so 512MB stays.
+//! `server::MMAP_THRESHOLD`): with that fixed, idle RSS after the load test
+//! is ~220–270 MiB at 512MB (LOADTEST.md), while 256MB or 384MB made the
+//! 7-day `/networks` spill and double to ~1.9 s (Task 19b), so 512MB stays.
+//!
+//! Deployed through the stamusctl template, set `netmap.memoryLimit`: it
+//! sets `NETMAP_MEMORY_LIMIT` and sizes the container's memory cap
+//! (`memoryLimit` + 256m). `NETMAP_DUCKDB_MEMORY_LIMIT` is for running the
+//! binary or image outside the template: added to a templated container it
+//! would win over `memoryLimit` without resizing the cap, and a value above
+//! it gets the container OOM-killed under load.
+//!
 //! `NETMAP_GRAPH_MAX_EDGES` caps the edges of `/graph` (top by bytes; fold
 //! edges and each node's heaviest are kept); its answers are cached for
-//! 30 s (`api::graph_cache`).
+//! 30 s, or 5 min beyond 2 days (`api::graph_cache`).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

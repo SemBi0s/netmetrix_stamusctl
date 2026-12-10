@@ -102,11 +102,14 @@ watched file, `/health` polled every second, first 10 s dropped), target ≤ 5 s
 | Container, 90 s | 80 | 0.19 s | 0.40 s | 0.74 s |
 
 Disk, target ≤ 10 % of the generator JSON (after `archive_next` ran to completion;
-only today stays hot):
+only today stays hot). Ratio = (DuckDB file or used blocks + Parquet) / JSON.
+The JSON column is the eve file as measured with the store, so for 7 days it
+includes the lines appended after the backfill (the 1 000 lines/s lag bursts
+and the 27.4 MB replay): 8 976.9 MB, against 8 897.1 MB generated (Data table).
 
 | Store | DuckDB file | DuckDB used blocks | Parquet | JSON | Ratio (file) | Ratio (used) |
 |---|---|---|---|---|---|---|
-| 1 day | 276.6 MB (1 055 blocks, 656 free) | 104.6 MB | 54.3 MB | 1 269.6 MB | **26.5 %** | 12.5 % |
+| 1 day | 276.6 MB (1 055 blocks, 656 free) | 104.6 MB | 54.3 MB | 1 269.6 MB | **26.1 %** | 12.5 % |
 | 7 days | 631.8 MB (2 410 blocks, 1 943 free) | 122.4 MB | 614.6 MB | 8 976.9 MB | **13.9 %** | 8.2 % |
 
 The free blocks are the backfill high-water mark: every generated day was hot
@@ -125,8 +128,11 @@ Resources (`docker stats`, container on the 7-day store):
 | 1 000 lines/s burst | median 46 %, max 112 % | 427–469 MiB | < 600 MB peak: pass |
 | Host binary, 7-day backfill (15 M lines) | ~100 % (1 core) | peak 644 MiB | < 600 MB peak: **MISS** (backfill only) |
 
-After queries, the DuckDB buffer manager keeps cached blocks up to
-`memory_limit` (512 MB), so idle RSS stays high until the process restarts.
+Task 19 attributed the idle RSS after queries to DuckDB's buffer cache
+(blocks kept up to `memory_limit`). Task 19b found that most of it was glibc
+keeping DuckDB's large freed buffers in its arenas: with a fixed 1 MiB mmap
+threshold and `malloc_trim`, the same container idles at 223 MiB after use
+(see "Task 19b" below).
 
 ## Task 19b: graph edge cap, graph cache, idle RSS
 
@@ -138,13 +144,17 @@ session (a slower phase than run D). Changes, in order:
 1. `/graph` keeps at most `NETMAP_GRAPH_MAX_EDGES` edges (default 2 500): the
    heaviest by bytes (ties on `src`, `dst`), plus every edge touching a fold
    and the heaviest edge of every node. The answer carries `edges_total` and
-   `edges_truncated`; the graph card shows "2 500 liens les plus volumineux
-   affichés sur 19 571". Done in Rust after aggregation: a phase timing of the
+   `edges_truncated`; the graph card shows "2 500 liens affichés sur 19 571
+   (les plus volumineux)". Done in Rust after aggregation: a phase timing of the
    7-day graph gave SQL ~820 ms, Rust ~160 ms, so moving the cap into SQL
    could not reach 1 s, and the edge-level cap needs the whole aggregate.
-2. `/graph` answers are cached 30 s in process, keyed by dataset, window
-   rounded out to whole minutes (the query runs on that window), filters,
-   limit and edge cap. A dataset delete clears the cache. Chosen over a
+2. `/graph` answers are cached in process, keyed by dataset, window rounded
+   out to the grain the query reads (the query runs on that window),
+   filters, clamped node limit and edge cap: whole minutes and 30 s up to
+   2 days, whole hours and 5 min beyond (fix round, review I1; the first
+   version used minutes and 30 s for every window). A dataset delete clears
+   the cache, and a query started before the delete cannot put its answer
+   back; concurrent misses on one key run one query. Chosen over a
    day-grain rollup: simpler, and evegen conversations barely compress from
    minute to hour grain, so a day grain would gain little.
 3. Idle RSS: most of it was not DuckDB's buffer cache but glibc keeping the
@@ -153,9 +163,15 @@ session (a slower phase than run D). Changes, in order:
    maintenance tick. `memory_limit` stays 512MB: 256MB or 384MB did not lower
    the idle RSS further but made the 7-day `/networks` spill (container: 1.0 s
    to 1.9 s). It is now `NETMAP_DUCKDB_MEMORY_LIMIT` (`NETMAP_MEMORY_LIMIT`
-   still works; the new name wins).
+   still works; the new name wins). Deployments through the stamusctl
+   template should keep using `netmap.memoryLimit`, which sets
+   `NETMAP_MEMORY_LIMIT` and sizes the container cap (`memoryLimit` + 256m);
+   the new name is for running the image outside the template, since adding
+   it to a templated container would bypass the cap sizing (OOM risk).
 
-Graph p95 / median / max in ms; the max is the cache miss (cold query):
+Graph p95 / median / max in ms, burst client (50 back-to-back requests, so
+nearly all hits; the max is the cache miss). This overstates what a browser
+sees: see the paced run below.
 
 | Graph | Before | Cap only (no cache) | Final, host | Final, container |
 |---|---|---|---|---|
@@ -169,9 +185,23 @@ Graph p95 / median / max in ms; the max is the cache miss (cold query):
 | 7 d, body | 3 375 899 B | 311 351 B | 311 294 B | 311 294 B |
 
 The 24 h answer kept 2 500 of 19 571–20 283 edges, among 302 nodes.
-With 50 requests a run sees two or three misses (one per 30 s), so the p95
-is a cache hit; a first load still costs the miss column: 0.23–0.36 s for
-24 h, 0.87–1.17 s for 7 days.
+
+**Browser-paced run** (fix round, host binary, fresh 7-day store): one
+`/graph?limit=300` every 30 s for 10 min after a cold first load, window
+recomputed from "now" like the web (`paced.py`, scratchpad); a request under
+200 ms counts as a hit.
+
+| Window | Cold first load | Refresh hits | p95 of hits | Misses (ms) | p95 of all 21 |
+|---|---|---|---|---|---|
+| 7 days (hour key, 5 min TTL) | 1 034 | 19 / 20 | 26 | 1 006 (the 5-min expiry) | 1 006 |
+| 24 h (minute key, 30 s TTL) | 399 | 11 / 20 | 192 | 272–641 | 530 |
+
+So a 7-day graph left open is computed about once per 5 min, and its other
+refreshes take ~10–30 ms; the first load and each refresh after an expiry
+still take ~0.9–1.2 s (**known miss** against the 1 s target). The 24 h
+graph hits about every other refresh (the minute key changes every second
+tick) and its misses take 0.27–0.64 s here. Four identical concurrent cold
+7-day requests all answered in ~1.0 s (one query).
 
 No regression elsewhere (final host run, p95 ms): every 24 h dashboard and
 port endpoint 4–194 (`/networks` 194, `ports dst` 172, `paths` 155); host
@@ -199,11 +229,12 @@ ruling.
 Backfill of the 7-day set (15.1 M lines, host binary, final code): 466 s,
 peak RSS (`VmHWM`) **664 MiB** (Task 19: 644 MiB). Not redesigned (ruling).
 
-Tests and gates: `query_dashboards` 19, `api` 30, `query_host` 17,
-`query_ports` 9, server lib 19, web unit 230; clippy `-D warnings` native and
-wasm32 clean; fmt clean; web bundle 595 345 B gzip (< 600 000). Playwright
-smoke on the rebuilt `netmap:dev`: 9/9 passed; both fold nodes are labelled
-in `graphe-light.png` / `graphe-dark.png`.
+Tests and gates (after the review fix round): `query_dashboards` 19, `api` 31,
+`query_host` 17, `query_ports` 9, server lib 23, web unit 231; clippy
+`-D warnings` native and wasm32 clean; fmt clean; web bundle 595 305 B gzip
+(< 600 000). Playwright smoke (image pinned by digest in `e2e/run.sh`) on the
+rebuilt `netmap:dev`: 9/9 passed; both fold nodes are labelled in
+`graphe-light.png` / `graphe-dark.png`.
 
 ## Benches (`#[ignore]`, release, `--test-threads=1`, slow machine phase)
 
@@ -241,13 +272,17 @@ Graph SQL went from 232 to 118 ms and the /24 drill-down from 338 to 140 ms
 
 ## Remaining misses
 
-Items 1–3 were the Task 19 misses; Task 19b addressed them (see above).
+Items 1–3 were the Task 19 misses; Task 19b reduced them (see above).
 
-1. ~~24 h graph p95 415–554 ms~~: 15–24 ms with the edge cap and the 30 s
-   cache; a cold load (cache miss) takes 0.23–0.36 s.
-2. ~~7-day graph p95 1.2 s (host), 1.8 s (container)~~: 12–35 ms with the
-   cache; a cold load still takes 0.87–1.17 s. If cold 7-day loads matter, the
-   next step is a day-grain conversation rollup.
+1. **24 h graph: uncached loads 0.23–0.64 s.** The edge cap took the answer
+   from 2 MB to 0.3 MB and the query from ~0.5–0.7 s to ~0.3 s; the 30 s
+   cache answers about every other 30 s refresh in ~10 ms. Over the 300 ms
+   target on a miss in slow machine phases.
+2. **7-day graph: cold load 0.9–1.2 s** (first load, and once per 5-min
+   expiry). A browser keeping it open gets ~19 of 20 refreshes from the cache
+   in 10–30 ms. Known miss against the 1 s target; the next step would be a
+   day-grain conversation rollup (or recomputing the default 7-day graph
+   ahead of expiry).
 3. ~~Idle RSS after use ~420–480 MiB~~: 223 MiB (container), 271 MiB (host).
 4. **Peak RSS 644–664 MiB during a 7-day backfill** (not in live operation:
    the burst peaks at 469 MiB). Reported, not redesigned.
