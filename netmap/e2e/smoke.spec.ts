@@ -179,5 +179,21 @@ test("host CSV download link answers text/csv", async ({ page }) => {
   expect(r.status()).toBe(200);
   expect(r.headers()["content-type"]).toContain("text/csv");
   expect((await r.body()).length).toBeGreaterThan(100);
+  // A click checks the session (/health) first, then lets the download go.
+  const [download] = await Promise.all([page.waitForEvent("download"), link.click()]);
+  expect(download.suggestedFilename()).toMatch(/\.csv$/);
+  await noErrors(page, w);
+});
+
+test("ingestion chip and dataset import time", async ({ page }) => {
+  const w = await watch(page);
+  await page.goto(`/netmap/graphe?${RANGE}`);
+  // The test data was read in full before the tests started.
+  await expect(page.locator(".health-chip")).toHaveText("À jour");
+  if (process.env.REPLAY) {
+    await page.getByRole("button", { name: /Jeu de données/ }).click();
+    const row = page.getByRole("option", { name: new RegExp(process.env.REPLAY) });
+    await expect(row).toContainText(/Dernier import : \d{2}\/\d{2}\/\d{4} \d{2}:\d{2}/);
+  }
   await noErrors(page, w);
 });

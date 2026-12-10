@@ -83,13 +83,75 @@ jobs:
         with:
           context: netmap
           push: false
+          tags: netmap:ci
+          # Saved for the e2e job, which runs the smoke tests against this exact image.
+          outputs: type=docker,dest=${{ runner.temp }}/netmap-image.tar
           cache-from: type=gha,scope=netmap
           cache-to: type=gha,scope=netmap,mode=max
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netmap-image
+          path: ${{ runner.temp }}/netmap-image.tar
+          retention-days: 1
+
+  # Spec §7: one Playwright smoke test per screen, in Docker, against the image built above.
+  e2e:
+    runs-on: ubuntu-latest
+    needs: image
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: netmap-image
+          path: ${{ runner.temp }}
+      - run: docker load -i "$RUNNER_TEMP/netmap-image.tar"
+      - name: Install the pinned toolchain
+        run: rustup toolchain install 1.100 --profile minimal
+      - name: Generate two small EVE days (live sensor + one replay)
+        working-directory: netmap
+        run: |
+          mkdir -p "$RUNNER_TEMP/eve" "$RUNNER_TEMP/data"
+          cargo build --release --locked -p evegen
+          target/release/evegen --days 2 --flows-per-day 20000 --hosts 300 --seed 7 --out "$RUNNER_TEMP/eve/live.json"
+          target/release/evegen --days 1 --flows-per-day 2000 --hosts 50 --seed 8 --sensor capture-ci --out "$RUNNER_TEMP/eve/replay.json"
+          cat "$RUNNER_TEMP/eve/live.json" "$RUNNER_TEMP/eve/replay.json" > "$RUNNER_TEMP/eve/eve.json"
+          rm "$RUNNER_TEMP/eve/live.json" "$RUNNER_TEMP/eve/replay.json"
+      - name: Start netmap on the generated eve.json
+        run: |
+          docker run -d --name netmap-e2e --user "$(id -u):$(id -g)" -p 127.0.0.1:18080:8080 \
+            -v "$RUNNER_TEMP/data:/data" -v "$RUNNER_TEMP/eve:/var/log/suricata:ro" \
+            -e NETMAP_BACKFILL=true \
+            -e NETMAP_NETWORKS=10.0.0.0/24=Serveurs,10.0.4.0/22=Postes \
+            netmap:ci
+          # Ready once the collector has read the whole file (backfill).
+          for _ in $(seq 1 120); do
+            if curl -fs http://127.0.0.1:18080/netmap/api/health | grep -q '"caught_up":true'; then
+              curl -fs http://127.0.0.1:18080/netmap/api/health; echo
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs netmap-e2e
+          exit 1
+      - name: Playwright smoke tests (image pinned by digest in e2e/run.sh)
+        run: BASE_URL=http://127.0.0.1:18080 REPLAY=capture-ci netmap/e2e/run.sh
+      - name: netmap logs
+        if: failure()
+        run: docker logs netmap-e2e
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-screenshots
+          path: netmap/e2e/test-results
+          if-no-files-found: ignore
+          retention-days: 7
 
   publish:
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/netmap-v'))
     runs-on: ubuntu-latest
-    needs: image
+    needs: [image, e2e]
     permissions:
       contents: read
       packages: write
