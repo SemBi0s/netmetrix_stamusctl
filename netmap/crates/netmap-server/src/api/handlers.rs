@@ -14,6 +14,7 @@ use super::extract::{ApiQuery, P, Q, host_ip};
 use super::{AppState, with_store};
 use crate::net::ip_text;
 use crate::query::host::{self, FLOW_PAGE, FlowFilter, timeline_step};
+use crate::query::ports::{self, PortSide};
 use crate::query::{Params, QResult, check_params, dashboards, datasets, ip_val};
 
 type ApiResult = Result<Response, ApiError>;
@@ -120,6 +121,72 @@ pub async fn health(State(st): State<AppState>) -> ApiResult {
         Ok(s) => json(s),
         Err(e) => Err(ApiError::internal(&e.into())),
     }
+}
+
+// ----------------------------------------------------------------- ports
+
+/// `/ports?by=dst|src&limit=50`: a bare array of [`netmap_types::PortStat`].
+pub async fn ports(State(st): State<AppState>, Q(q): Q<ApiQuery>) -> ApiResult {
+    let p = params(&st, &q)?;
+    let by = PortSide::parse(q.by.as_deref().unwrap_or("dst"))?;
+    let limit = q.limit.unwrap_or(50);
+    json(
+        st.reader_pool
+            .run(move |c, d| ports::ports(c, d, &p, by, limit))
+            .await?,
+    )
+}
+
+pub async fn ports_kpis(State(st): State<AppState>, Q(q): Q<ApiQuery>) -> ApiResult {
+    let p = params(&st, &q)?;
+    json(
+        st.reader_pool
+            .run(move |c, d| ports::ports_kpis(c, d, &p))
+            .await?,
+    )
+}
+
+pub async fn protocols(State(st): State<AppState>, Q(q): Q<ApiQuery>) -> ApiResult {
+    let p = params(&st, &q)?;
+    json(
+        st.reader_pool
+            .run(move |c, d| ports::protocols(c, d, &p))
+            .await?,
+    )
+}
+
+/// `/ports/heatmap?limit=12`.
+pub async fn port_heatmap(State(st): State<AppState>, Q(q): Q<ApiQuery>) -> ApiResult {
+    let p = params(&st, &q)?;
+    let limit = q.limit.unwrap_or(12);
+    json(
+        st.reader_pool
+            .run(move |c, d| ports::port_heatmap(c, d, &p, limit))
+            .await?,
+    )
+}
+
+/// `/ports/{proto}/{port}/talkers?limit=20`: the proto is matched
+/// case-insensitively (the web sends it lower-case); the pairs are keyed by
+/// the destination port.
+pub async fn port_talkers(
+    State(st): State<AppState>,
+    P((proto, port)): P<(String, String)>,
+    Q(q): Q<ApiQuery>,
+) -> ApiResult {
+    let p = params(&st, &q)?;
+    let port: u16 = port.parse().map_err(|_| {
+        ApiError::bad(format!(
+            "port invalide : « {} »",
+            port.chars().take(16).collect::<String>()
+        ))
+    })?;
+    let limit = q.limit.unwrap_or(20);
+    json(
+        st.reader_pool
+            .run(move |c, d| ports::port_talkers(c, d, &p, &proto, port, limit))
+            .await?,
+    )
 }
 
 // ----------------------------------------------------------------- hosts

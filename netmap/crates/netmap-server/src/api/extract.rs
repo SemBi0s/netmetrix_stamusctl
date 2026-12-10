@@ -83,6 +83,8 @@ pub struct ApiQuery {
     pub dir: Option<String>,
     pub peer: Option<String>,
     pub format: Option<String>,
+    /// `/ports` side: `dst` (default) or `src`.
+    pub by: Option<String>,
 }
 
 impl ApiQuery {

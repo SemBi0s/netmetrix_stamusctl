@@ -344,8 +344,8 @@ async fn unknown_api_route_is_json_404() {
         "/netmap/api//graph",
         "/netmap/api/hosts/",
         "/netmap/api/nope",
-        "/netmap/api/ports",
-        "/netmap/api/protocols",
+        "/netmap/api/ports/tcp/445",
+        "/netmap/api/ports/tcp/445/nope",
         "/netmap/api",
         "/netmap/api/hosts/10.0.1.10/nope",
     ] {
@@ -719,6 +719,117 @@ async fn unknown_protocols_are_an_empty_answer() {
         .json(&format!("/netmap/api/top-talkers?{WIN}&proto=tc%2Fp"))
         .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+// ---------------------------------------------------------------- ports
+
+/// The `/ports` page's calls (netmap-web `pages/ports.rs` and `ports_vm.rs`),
+/// with the query the web appends (`api_query`).
+const PORT_ROUTES: [&str; 6] = [
+    "/ports/kpis",
+    "/protocols",
+    "/ports?by=dst&limit=50",
+    "/ports?by=src&limit=50",
+    "/ports/heatmap?limit=12",
+    "/ports/tcp/445/talkers?limit=20",
+];
+
+fn with_query(path: &str, q: &str) -> String {
+    let sep = if path.contains('?') { '&' } else { '?' };
+    format!("/netmap/api{path}{sep}{q}")
+}
+
+#[tokio::test]
+async fn ports_routes_respond() {
+    let app = fixture_app();
+    let q = format!("dataset=live&{WIN}");
+    for path in PORT_ROUTES {
+        let (s, v) = app.json(&with_query(path, &q)).await;
+        assert_eq!(s, StatusCode::OK, "{path}: {v}");
+    }
+    let (_, v) = app.json(&with_query("/ports?by=dst&limit=50", &q)).await;
+    let ports: Vec<netmap_types::PortStat> = serde_json::from_value(v).unwrap();
+    assert_eq!(
+        (ports[0].port, ports[0].service.as_str()),
+        (Some(445), "SMB")
+    );
+    let (_, v) = app.json(&with_query("/ports?by=src&limit=50", &q)).await;
+    let src: Vec<netmap_types::PortStat> = serde_json::from_value(v).unwrap();
+    assert_eq!(src.iter().filter(|p| p.port.is_none()).count(), 1);
+    let (_, v) = app.json(&with_query("/protocols", &q)).await;
+    serde_json::from_value::<Vec<netmap_types::ProtoStat>>(v).unwrap();
+    let (_, v) = app.json(&with_query("/ports/kpis", &q)).await;
+    let k: netmap_types::PortsKpis = serde_json::from_value(v).unwrap();
+    assert!(k.tls_share_pct > 0.0);
+    let (_, v) = app.json(&with_query("/ports/heatmap?limit=12", &q)).await;
+    let h: netmap_types::PortHeatmap = serde_json::from_value(v).unwrap();
+    assert_eq!(h.flows.len(), h.ports.len());
+    let (_, v) = app
+        .json(&with_query("/ports/tcp/445/talkers?limit=20", &q))
+        .await;
+    let t: Vec<netmap_types::PortTalker> = serde_json::from_value(v).unwrap();
+    assert_eq!(
+        (t[0].client.as_str(), t[0].server.as_str()),
+        ("10.0.1.42", "10.0.1.10")
+    );
+    // Upper-case proto in the path, shared filters, the web's ipv6-icmp/0.
+    let (s, v) = app.json(&with_query("/ports/TCP/445/talkers", &q)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v.as_array().unwrap().len(), 20);
+    for path in [
+        "/ports/ipv6-icmp/0/talkers?limit=20",
+        "/ports?by=dst&proto=UDP&port=53",
+        "/protocols?proto=ICMP",
+        "/ports/heatmap?port=4444",
+        "/ports/kpis?proto=tcp",
+    ] {
+        let (s, v) = app.json(&with_query(path, &q)).await;
+        assert_eq!(s, StatusCode::OK, "{path}: {v}");
+    }
+}
+
+#[tokio::test]
+async fn ports_routes_empty_on_fresh_store() {
+    let app = empty_app();
+    for path in PORT_ROUTES {
+        let (s, v) = app.json(&with_query(path, "from=-1h")).await;
+        assert_eq!(s, StatusCode::OK, "{path}: {v}");
+        if path == "/ports/kpis" {
+            assert_eq!(v["dst_ports"], 0);
+            assert_eq!(v["tls_share_pct"], 0.0);
+        } else if path.starts_with("/ports/heatmap") {
+            assert_eq!(v["ports"], serde_json::json!([]));
+            assert_eq!(v["flows"], serde_json::json!([]));
+        } else {
+            assert_eq!(v, serde_json::json!([]), "{path}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ports_routes_reject_bad_input_in_french() {
+    let app = fixture_app();
+    for path in [
+        "/ports?by=both",
+        "/ports?by=DST%27--",
+        "/ports?limit=abc",
+        "/ports/tc'p/445/talkers",
+        "/ports/tcp%3B%20DROP%20TABLE%20flows/445/talkers",
+        "/ports/tcp/70000/talkers",
+        "/ports/tcp/abc/talkers",
+        "/protocols?proto=x%27%20OR%201%3D1",
+        "/ports/heatmap?from=hier",
+        "/ports/kpis?proto=t%2Fcp",
+    ] {
+        let (s, v) = app.json(&with_query(path, WIN)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{path}: {v}");
+        let e = error_text(&v);
+        assert!(!e.is_empty() && !e.contains("Failed"), "{path}: {e}");
+    }
+    let (_, v) = app.json(&with_query("/ports?by=both", WIN)).await;
+    assert!(error_text(&v).contains("« by »"), "{v}");
+    let (s, _) = app.json("/netmap/api/ports?dataset=nope&by=dst").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
 // --------------------------------------------------------------- static

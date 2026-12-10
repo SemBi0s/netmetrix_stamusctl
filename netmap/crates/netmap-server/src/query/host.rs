@@ -326,6 +326,29 @@ pub fn timeline_step(from: DateTime<Utc>, to: DateTime<Utc>) -> TimeDelta {
     }
 }
 
+/// Rollup reads: (grain, disjoint bucket ranges).
+pub(crate) type Reads = Vec<(Grain, Vec<Span>)>;
+
+/// The timeline grid of `p`: its step ([`timeline_step`], raised to 1 h on
+/// the live dataset when `from` is older than the minute retention), the
+/// first bucket (`from` truncated to the step) and the rollup reads covering
+/// `[first bucket, to)` (minute rollups for sub-hour steps, hours beyond).
+pub(crate) fn timeline_grid(p: &Params) -> (TimeDelta, DateTime<Utc>, Reads) {
+    let mut step = timeline_step(p.from, p.to);
+    let minutes_gone =
+        p.dataset == "live" && p.from < p.now - TimeDelta::days(i64::from(p.minute_days));
+    if step < TimeDelta::hours(1) && minutes_gone {
+        step = TimeDelta::hours(1);
+    }
+    let start = p.from.duration_trunc(step).unwrap_or(p.from);
+    let grain = if step < TimeDelta::hours(1) {
+        Grain::Minute
+    } else {
+        Grain::Hour
+    };
+    (step, start, vec![(grain, vec![(start, p.to)])])
+}
+
 /// Bytes out / in of `ip` per step ([`timeline_step`]), every bucket of the
 /// range present (zeros where nothing happened). Buckets are aligned on
 /// multiples of the step since the epoch (UTC days for 1 day), from the one
@@ -342,18 +365,7 @@ pub fn host_timeline(
 ) -> QResult<TimelineResponse> {
     let tx = c.unchecked_transaction()?;
     check_params(&tx, p)?;
-    let mut step = timeline_step(p.from, p.to);
-    let minutes_gone =
-        p.dataset == "live" && p.from < p.now - TimeDelta::days(i64::from(p.minute_days));
-    if step < TimeDelta::hours(1) && minutes_gone {
-        step = TimeDelta::hours(1);
-    }
-    let start = p.from.duration_trunc(step).unwrap_or(p.from);
-    let reads = if step < TimeDelta::hours(1) {
-        vec![(Grain::Minute, vec![(start, p.to)])]
-    } else {
-        vec![(Grain::Hour, vec![(start, p.to)])]
-    };
+    let (step, start, reads) = timeline_grid(p);
     let step_us = step.num_microseconds().unwrap_or(60_000_000);
     let mut q = Sql::new("WITH ");
     q.append(&ends_in(&tx, data_dir, p, reads, Some(ip))?);

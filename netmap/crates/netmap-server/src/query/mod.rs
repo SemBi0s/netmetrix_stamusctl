@@ -24,6 +24,7 @@ use crate::store::scan_sql;
 pub mod dashboards;
 pub mod datasets;
 pub mod host;
+pub mod ports;
 
 /// Id of the node that folds the internal hosts beyond the limit.
 pub const FOLDED_INTERNAL: &str = "autres:internal";

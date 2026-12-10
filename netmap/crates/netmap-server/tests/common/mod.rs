@@ -1,5 +1,8 @@
 //! Shared fixture store for the query tests (Tasks 7, 8 and 21).
 //!
+//! Task 21 uses `10.0.1.53` UDP 53→53 (a DNS server talking from source
+//! port 53) and the first-time port 4444.
+//!
 //! [`fixture_store`] builds a small but data-rich store through the real
 //! ingestion path (`Aggregator` → `Store::write_batch`), then archives the
 //! previous live day and seals the replay, so queries read **both** the hot
@@ -30,6 +33,7 @@
 //! | `fe80::1` → `fe80::2` | IPv6-ICMP (no ports) | 2 × (64 + 64) | link-local = internal |
 //! | `10.0.1.1` → `192.0.2.123` | UDP 123→123 ntp | 90 + 90 | |
 //! | `10.0.2.7` → `203.0.113.50` | TCP →8443 (no app) | 20 000 + 30 000 | label `TCP/8443` |
+//! | `10.0.2.7` → `203.0.113.50` | TCP 60002→4444 (no app) | 1 000 + 500 | first-time port (only today) |
 //! | `10.0.2.9` → `203.0.113.80` | TCP →80 http | 5 000 + 15 000 | HTTP host `intranet.example.org` |
 //! | `10.0.2.8` → `192.168.1.20` | TCP →9100 (no app) | 300 000 + 1 000 | printer, unnamed subnet |
 //! | `fd00::10` → `2001:db8::5` | TCP →443 tls | 40 000 + 60 000 | IPv6 |
@@ -485,6 +489,19 @@ fn live_today() -> Vec<Event> {
         None,
         20_000,
         30_000,
+    ));
+    // A port seen for the first time today (Task 21 `is_new`).
+    ev.push(flow(
+        "live",
+        at(10, 35),
+        "10.0.2.7",
+        Some(60002),
+        "203.0.113.50",
+        Some(4444),
+        tcp,
+        None,
+        1_000,
+        500,
     ));
     ev.push(flow(
         "live",
