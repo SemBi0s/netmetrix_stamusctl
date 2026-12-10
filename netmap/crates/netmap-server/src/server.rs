@@ -22,8 +22,13 @@ use crate::store::{Retention, Store, StoreConfig};
 pub const MAINTENANCE_EVERY: Duration = Duration::from_secs(60);
 /// Hour (UTC) after which the daily retention runs.
 pub const RETENTION_HOUR: u32 = 3;
-/// Longest graceful shutdown.
-pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
+/// Longest graceful shutdown, `CHECKPOINT` included (under Docker's 10 s
+/// stop grace period).
+pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(9);
+/// Longest wait for open HTTP requests once the server stops accepting.
+pub const SERVER_DRAIN: Duration = Duration::from_secs(5);
+/// Time kept for the final `CHECKPOINT` within [`SHUTDOWN_DEADLINE`].
+pub const CHECKPOINT_BUDGET: Duration = Duration::from_secs(2);
 
 /// Runs the server until SIGTERM / SIGINT.
 pub async fn run(cfg: Config) -> Result<()> {
@@ -83,30 +88,42 @@ pub async fn run(cfg: Config) -> Result<()> {
         }
     }
     let _ = stop_tx.send(true);
-    let drained = tokio::time::timeout(SHUTDOWN_DEADLINE, async {
-        // Stop accepting, finish the current requests, then let the
-        // collector commit its batch in progress.
-        if !server.is_finished() {
-            let _ = (&mut server).await;
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_DEADLINE;
+    // In parallel: the server stops accepting and drains its requests
+    // (capped at SERVER_DRAIN, then dropped), while the collector commits
+    // its batch in progress and the maintenance task finishes its step.
+    let server_drain = async {
+        if !server.is_finished()
+            && tokio::time::timeout(SERVER_DRAIN, &mut server)
+                .await
+                .is_err()
+        {
+            warn!("open HTTP requests cut off after the drain limit");
+            server.abort();
         }
+    };
+    let workers = tokio::time::timeout_at(deadline - CHECKPOINT_BUDGET, async {
         let _ = collector.await;
         let _ = maintenance.await;
-    })
-    .await;
-    if drained.is_err() {
-        warn!("shutdown took longer than 10 s; exiting anyway");
+    });
+    let ((), workers) = tokio::join!(server_drain, workers);
+    if workers.is_err() {
+        warn!(
+            "the collector did not stop in time; its last batch is lost, the checkpoint keeps it re-readable"
+        );
         return Ok(());
     }
-    // Flush: checkpoint the WAL into the database file, then close it.
-    let flushed = tokio::task::spawn_blocking(move || {
+    info!("collector stopped after committing its batch");
+    // Flush: checkpoint the WAL into the database file.
+    let flush = tokio::task::spawn_blocking(move || {
         with_store_blocking(&store, |s| {
             s.reader()?.execute_batch("CHECKPOINT")?;
             Ok(())
         })
-    })
-    .await;
-    if !matches!(flushed, Ok(Ok(()))) {
-        warn!("final checkpoint failed; the WAL is replayed at the next start");
+    });
+    match tokio::time::timeout_at(deadline, flush).await {
+        Ok(Ok(Ok(()))) => {}
+        _ => warn!("final checkpoint failed or timed out; the WAL is replayed at the next start"),
     }
     info!("netmap stopped");
     Ok(())
@@ -207,17 +224,25 @@ pub fn healthcheck_main() -> i32 {
     }
 }
 
-/// One HTTP/1.0 GET of `/netmap/api/health` on `listen` (an unspecified
-/// address means loopback); `Ok` on status 200.
+/// One HTTP/1.0 GET of `/netmap/api/health` on the loopback, at the port of
+/// `listen`: `127.0.0.1` for an IPv4 listen address; for an IPv6 one,
+/// `127.0.0.1` first (a dual-stack `[::]`) then `::1` (IPv6-only). `Ok` on
+/// status 200.
 pub fn healthcheck(listen: SocketAddr, timeout: Duration) -> Result<()> {
-    let ip = match listen.ip() {
-        IpAddr::V4(v) if v.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(v) if v.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        ip => ip,
-    };
-    let addr = SocketAddr::new(ip, listen.port());
-    let mut s = TcpStream::connect_timeout(&addr, timeout)
-        .with_context(|| format!("connecting to {addr}"))?;
+    let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen.port());
+    let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), listen.port());
+    let targets: &[SocketAddr] = if listen.is_ipv4() { &[v4] } else { &[v4, v6] };
+    let mut last = None;
+    for addr in targets {
+        match TcpStream::connect_timeout(addr, timeout) {
+            Ok(s) => return probe(s, timeout),
+            Err(e) => last = Some(anyhow::Error::from(e).context(format!("connecting to {addr}"))),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("no address to probe")))
+}
+
+fn probe(mut s: TcpStream, timeout: Duration) -> Result<()> {
     s.set_read_timeout(Some(timeout))?;
     s.set_write_timeout(Some(timeout))?;
     s.write_all(

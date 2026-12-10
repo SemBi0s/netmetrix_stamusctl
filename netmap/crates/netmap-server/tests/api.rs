@@ -11,8 +11,8 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use chrono::Duration;
 use common::*;
 use netmap_server::api::{
-    AppState, MemoryAssets, content_security_policy, lock_store, router, router_with_assets,
-    with_store,
+    AppState, Limits, MemoryAssets, POOL_SIZE, content_security_policy, lock_store, router,
+    router_with_assets, with_store,
 };
 use netmap_server::config::Config;
 use netmap_server::health::HealthCounters;
@@ -340,6 +340,9 @@ async fn rejected_params_are_french_json_not_axum_text() {
 async fn unknown_api_route_is_json_404() {
     let app = fixture_app();
     for path in [
+        "/netmap/api/",
+        "/netmap/api//graph",
+        "/netmap/api/hosts/",
         "/netmap/api/nope",
         "/netmap/api/ports",
         "/netmap/api/protocols",
@@ -540,34 +543,141 @@ async fn csv_beyond_raw_retention_is_json_notice() {
     assert_eq!(v, serde_json::json!({"retained_days": 30}));
 }
 
+/// Fixture app with tiny export buffers (1 KiB chunks, 2 in flight), so the
+/// scanner's 5 000-flow export (~500 KB) far exceeds what the channel holds.
+fn small_export_app(f: impl FnOnce(&mut Limits)) -> App {
+    let mut app = fixture_app();
+    let mut l = Limits {
+        export_chunk: 1024,
+        export_depth: 2,
+        ..Limits::default()
+    };
+    f(&mut l);
+    app.state = app.state.clone().with_limits(l);
+    app
+}
+
+fn scanner_csv() -> String {
+    format!("/netmap/api/hosts/{SCANNER}/flows?{WIN}&format=csv")
+}
+
+/// Waits until every export slot and pooled connection is free again.
+async fn permits_return(app: &App) {
+    for _ in 0..100 {
+        if app.state.exports.available_permits() == app.state.limits.export_slots
+            && app.state.reader_pool.available() == POOL_SIZE
+        {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!(
+        "permits not returned: exports {} / pool {}",
+        app.state.exports.available_permits(),
+        app.state.reader_pool.available()
+    );
+}
+
 #[tokio::test]
-async fn csv_export_survives_client_disconnect() {
-    let app = fixture_app();
-    let req = Request::get(format!("/netmap/api/hosts/{PAGER}/flows?from=2026-12-07T00:00:00Z&to=2026-12-08T00:00:00Z&format=csv"))
-        .body(Body::empty())
+async fn csv_export_stops_on_client_disconnect() {
+    let app = small_export_app(|_| {});
+    let res = app
+        .router()
+        .oneshot(Request::get(scanner_csv()).body(Body::empty()).unwrap())
+        .await
         .unwrap();
-    let res = app.router().oneshot(req).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
-    drop(res); // the client goes away before reading
-    // The producer stops and gives its connection back: the pool still
-    // serves POOL_SIZE concurrent queries.
-    let mut handles = Vec::new();
-    for _ in 0..8 {
-        let r = app.router();
-        handles.push(tokio::spawn(async move {
-            send(
-                r,
-                Method::GET,
-                &format!("/netmap/api/top-talkers?{WIN}"),
-                &[],
-            )
+    // The producer is now blocked on the full channel; the client leaves.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(app.state.exports.available_permits(), 1, "export in flight");
+    drop(res);
+    permits_return(&app).await;
+    let (s, _) = app.json(&format!("/netmap/api/top-talkers?{WIN}")).await;
+    assert_eq!(s, StatusCode::OK);
+    // A complete export still works afterwards.
+    let (s, _, b) = app.get(&scanner_csv()).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&b).lines().count() > SCANNED);
+}
+
+#[tokio::test]
+async fn csv_export_aborts_a_stalled_reader() {
+    for (chunk, deadline) in [(200, 60_000), (30_000, 400)] {
+        let app = small_export_app(|l| {
+            l.export_chunk_timeout = std::time::Duration::from_millis(chunk);
+            l.export_deadline = std::time::Duration::from_millis(deadline);
+        });
+        let res = app
+            .router()
+            .oneshot(Request::get(scanner_csv()).body(Body::empty()).unwrap())
             .await
-            .0
-        }));
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        // The client never reads: the producer gives up on its own.
+        permits_return(&app).await;
+        // What the client gets is an aborted body, not a clean short file.
+        assert!(
+            to_bytes(res.into_body(), usize::MAX).await.is_err(),
+            "chunk {chunk} ms, deadline {deadline} ms"
+        );
     }
-    for h in handles {
-        assert_eq!(h.await.unwrap(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn csv_exports_are_limited_to_two_at_once() {
+    let app = fixture_app();
+    let _a = app.state.exports.clone().try_acquire_owned().unwrap();
+    let _b = app.state.exports.clone().try_acquire_owned().unwrap();
+    let t0 = std::time::Instant::now();
+    let (s, v) = app.json(&scanner_csv()).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(
+        error_text(&v),
+        "Trop d'exports en cours, réessayez dans un instant"
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "fast refusal"
+    );
+    // JSON routes are not affected.
+    let (s, _) = app.json(&format!("/netmap/api/top-talkers?{WIN}")).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn json_routes_time_out_in_french() {
+    let mut app = fixture_app();
+    app.state = app.state.clone().with_limits(Limits {
+        request_timeout: std::time::Duration::from_millis(200),
+        ..Limits::default()
+    });
+    // Every pooled connection busy: the request can only wait.
+    let mut held = Vec::new();
+    for _ in 0..POOL_SIZE {
+        held.push(app.state.reader_pool.permit().await);
     }
+    let (s, v) = app.json(&format!("/netmap/api/top-talkers?{WIN}")).await;
+    assert_eq!(s, StatusCode::GATEWAY_TIMEOUT, "{v}");
+    assert!(error_text(&v).contains("Délai"), "{v}");
+    drop(held);
+    let (s, _) = app.json(&format!("/netmap/api/top-talkers?{WIN}")).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn unknown_protocols_are_an_empty_answer() {
+    // Suricata emits other transports (SCTP, GRE, …): a well-formed but
+    // unseen protocol filters everything out instead of being refused.
+    let app = fixture_app();
+    let (s, v) = app
+        .json(&format!("/netmap/api/top-talkers?{WIN}&proto=SCTP"))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v, serde_json::json!([]));
+    let (s, _) = app
+        .json(&format!("/netmap/api/top-talkers?{WIN}&proto=tc%2Fp"))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
 // --------------------------------------------------------------- static
@@ -802,6 +912,19 @@ async fn healthcheck_exit_codes() {
         .await
         .unwrap();
     assert_eq!(code.code(), Some(0));
+    // Whatever the listen address, the probe goes to the loopback.
+    for listen in [
+        format!("192.0.2.10:{}", addr.port()),
+        format!("[::]:{}", addr.port()),
+    ] {
+        let code = tokio::process::Command::new(bin)
+            .arg("--healthcheck")
+            .env("NETMAP_LISTEN", &listen)
+            .status()
+            .await
+            .unwrap();
+        assert_eq!(code.code(), Some(0), "{listen}");
+    }
     server.abort();
     let _ = server.await;
     // Nothing listens any more.
@@ -825,6 +948,37 @@ async fn healthcheck_exit_codes() {
         .unwrap();
     assert_eq!(code.code(), Some(1));
     server.abort();
+}
+
+#[test]
+fn trunk_hash_names_and_crlf_scripts() {
+    use netmap_server::api::assets::{inline_script_hashes, is_hashed};
+    // trunk 0.22.2: `{stem}-{hash:x}` for the wasm/JS (1..=16 hex, not
+    // padded), `{stem}-{hash:0>16x}` for copied/CSS assets.
+    for n in [
+        "netmap-web-0123456789abcdef.js",
+        "netmap-web-1a2b3c_bg.wasm",
+        "netmap-web-f.js",
+        "tokens-fedcba9876543210.css",
+    ] {
+        assert!(is_hashed(n), "{n}");
+    }
+    for n in [
+        "index.html",
+        "layout_worker.js",
+        "layout_worker_bg.wasm",
+        "layout_worker_boot.js",
+        "assets/netmetrix-mark.png",
+        "netmap-web-0123456789abcdef0.js",
+        "x-.js",
+    ] {
+        assert!(!is_hashed(n), "{n}");
+    }
+    // The HTML parser turns CRLF into LF before the browser hashes.
+    assert_eq!(
+        inline_script_hashes("<script>a();\r\nb();</script>"),
+        inline_script_hashes("<script>a();\nb();</script>")
+    );
 }
 
 #[test]

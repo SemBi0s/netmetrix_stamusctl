@@ -94,6 +94,14 @@ pub async fn serve(assets: Arc<dyn AssetSource>, req: Request) -> Response {
     let Some(rel) = path.strip_prefix(BASE) else {
         return not_found();
     };
+    // Whatever the nested API router did not match (`/netmap/api/`,
+    // `/netmap/api//x`, …) is an API 404, never the SPA.
+    if rel == "api" || rel.starts_with("api/") {
+        let mut res = super::ApiError::not_found("ressource d'API inconnue").into_response();
+        res.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return res;
+    }
     if req.method() != Method::GET && req.method() != Method::HEAD {
         return (
             StatusCode::METHOD_NOT_ALLOWED,
@@ -230,18 +238,21 @@ pub fn accepts(header: &str, enc: &str) -> bool {
     })
 }
 
-/// Trunk's content-hashed names: the stem ends with `-<16 hex>`, optionally
-/// followed by `_bg` (the wasm next to its JS).
+/// Trunk's content-hashed names: the stem ends with `-<hex>`, optionally
+/// followed by `_bg` (the wasm next to its JS). trunk 0.22.2 writes the
+/// wasm/JS hash as `{hash:x}` (1 to 16 hex digits, not zero-padded) and
+/// copied/CSS assets as `{hash:0>16x}`.
 pub fn is_hashed(name: &str) -> bool {
     let file = name.rsplit('/').next().unwrap_or(name);
     let stem = file.split('.').next().unwrap_or(file);
     let stem = stem.strip_suffix("_bg").unwrap_or(stem);
-    let b = stem.as_bytes();
-    b.len() > 17
-        && b[b.len() - 17] == b'-'
-        && b[b.len() - 16..]
-            .iter()
-            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(c))
+    let Some((_, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    (1..=16).contains(&hash.len())
+        && hash
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
 pub fn content_type(name: &str) -> &'static str {
@@ -283,7 +294,11 @@ pub fn inline_script_hashes(html: &str) -> Vec<String> {
             break;
         };
         if !has_src(tag) {
-            let body = &html[open_end + 1..close];
+            // The HTML parser normalises CRLF (and lone CR) to LF before
+            // the browser hashes the script text.
+            let body = html[open_end + 1..close]
+                .replace("\r\n", "\n")
+                .replace('\r', "\n");
             let digest = Sha256::digest(body.as_bytes());
             out.push(format!(
                 "'sha256-{}'",

@@ -41,13 +41,20 @@ pub async fn datasets(State(st): State<AppState>) -> ApiResult {
 }
 
 /// Deletes a replay dataset (rows and archive parts, through the store):
-/// 204; `live` or a malformed id 400; an unknown id 404.
+/// 204; `live` or a malformed id 400; an unknown id 404. The check runs
+/// under the store lock, in the same critical section as the delete.
 pub async fn delete_dataset(State(st): State<AppState>, P(id): P<String>) -> ApiResult {
-    let check = id.clone();
-    st.reader_pool
-        .run(move |c, _| datasets::check_deletable(c, &check))
-        .await?;
-    with_store(st.store.clone(), move |s| s.delete_dataset(&id)).await?;
+    let checked = with_store(st.store.clone(), move |s| {
+        let c = s.reader()?;
+        if let Err(e) = datasets::check_deletable(&c, &id) {
+            return Ok(Err(e));
+        }
+        drop(c);
+        s.delete_dataset(&id)?;
+        Ok(Ok(()))
+    })
+    .await?;
+    checked?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

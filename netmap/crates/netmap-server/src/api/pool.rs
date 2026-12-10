@@ -51,6 +51,11 @@ impl ReaderPool {
         })
     }
 
+    /// Free connections right now (tests, diagnostics).
+    pub fn available(&self) -> usize {
+        self.permits.available_permits()
+    }
+
     /// Waits for a free connection.
     pub async fn permit(&self) -> OwnedSemaphorePermit {
         self.permits

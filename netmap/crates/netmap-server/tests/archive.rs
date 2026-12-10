@@ -875,12 +875,16 @@ fn archive_next_converges_one_part_per_call() {
     let dir = TempDir::new().unwrap();
     let mut s = open(&dir);
     let y = t("2026-12-08T10:00:00Z");
+    // One clock for the whole test. Replays go idle relative to the wall
+    // clock (`imported_at` is the batch time), hence `Utc::now()`.
+    let later = Utc::now().max(now()) + Duration::minutes(11);
     s.write_batch(&batch(vec![
         flow(y, 1),
         flow(y - Duration::days(1), 2),
         dns("live", y),
-        // Today by the wall clock (archiving below uses it): stays hot.
-        flow(Utc::now(), 3),
+        // Stays hot at any time of day: archiving at `later` only takes
+        // days before `(later - 10 min).date()`, never `later`'s own day.
+        flow(later, 3),
         flow_in(
             "r.pcap",
             "10.0.0.5",
@@ -890,12 +894,11 @@ fn archive_next_converges_one_part_per_call() {
         ),
     ]))
     .unwrap();
-    let later = Utc::now() + Duration::minutes(11);
     let parts = |s: &Store| count(s, "SELECT count(*) FROM archive_parts");
     let mut steps = 0;
     loop {
         let before = parts(&s);
-        let more = s.archive_next(later.max(now())).unwrap();
+        let more = s.archive_next(later).unwrap();
         let after = parts(&s);
         assert!(after - before <= 1, "one part per call at most");
         if !more {

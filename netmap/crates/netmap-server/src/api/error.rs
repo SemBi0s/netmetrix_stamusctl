@@ -20,9 +20,19 @@ pub enum ApiError {
     NotFound(String),
     /// 405 (wrong method on an API route).
     MethodNotAllowed,
+    /// 503 with a French message (too many CSV exports at once).
+    Unavailable(String),
+    /// 504: the request took longer than the API timeout.
+    Timeout,
     /// 500; the cause was logged where it happened.
     Internal,
 }
+
+/// Body of a 504.
+pub const TIMEOUT_MESSAGE: &str =
+    "Délai de réponse dépassé : réduisez la période ou réessayez dans un instant";
+/// Body of the 503 when every export slot is taken.
+pub const EXPORTS_BUSY_MESSAGE: &str = "Trop d'exports en cours, réessayez dans un instant";
 
 impl ApiError {
     pub fn bad(msg: impl Into<String>) -> ApiError {
@@ -44,13 +54,16 @@ impl ApiError {
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            ApiError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::Timeout => StatusCode::GATEWAY_TIMEOUT,
             ApiError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
     pub fn message(&self) -> &str {
         match self {
-            ApiError::BadRequest(m) | ApiError::NotFound(m) => m,
+            ApiError::BadRequest(m) | ApiError::NotFound(m) | ApiError::Unavailable(m) => m,
+            ApiError::Timeout => TIMEOUT_MESSAGE,
             ApiError::MethodNotAllowed => "Méthode non autorisée pour cette ressource",
             ApiError::Internal => INTERNAL_MESSAGE,
         }

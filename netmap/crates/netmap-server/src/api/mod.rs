@@ -29,16 +29,20 @@ pub mod pool;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use axum::Router;
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::http::header::{
     CACHE_CONTROL, CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
     X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderName, HeaderValue};
+use axum::middleware::Next;
+use axum::response::IntoResponse;
 use axum::response::Response;
 use axum::routing::{delete, get};
+use tokio::sync::Semaphore;
 use tracing::error;
 
 pub use assets::{AssetSource, Embedded, MemoryAssets};
@@ -61,6 +65,37 @@ pub struct AppState {
     /// The request time (`Params::now`, relative ranges); `Utc::now`
     /// except in tests.
     pub clock: Clock,
+    /// Timeouts and CSV export bounds.
+    pub limits: Limits,
+    /// CSV export slots (`limits.export_slots`), taken before a pooled
+    /// connection: exports can never hold the whole reader pool.
+    pub exports: Arc<Semaphore>,
+}
+
+/// Request bounds. Defaults: JSON routes 30 s; at most 2 CSV exports at
+/// once, each aborted when the client does not take a chunk for 30 s or
+/// after 10 min in all; 64 KiB chunks, 8 in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub request_timeout: Duration,
+    pub export_slots: usize,
+    pub export_chunk_timeout: Duration,
+    pub export_deadline: Duration,
+    pub export_chunk: usize,
+    pub export_depth: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            request_timeout: Duration::from_secs(30),
+            export_slots: 2,
+            export_chunk_timeout: Duration::from_secs(30),
+            export_deadline: Duration::from_secs(600),
+            export_chunk: 64 * 1024,
+            export_depth: 8,
+        }
+    }
 }
 
 /// Source of the request time.
@@ -82,7 +117,16 @@ impl AppState {
             health,
             retention,
             clock: chrono::Utc::now,
+            limits: Limits::default(),
+            exports: Arc::new(Semaphore::new(Limits::default().export_slots)),
         })
+    }
+
+    /// The same state with other limits (and export slots to match).
+    pub fn with_limits(mut self, limits: Limits) -> AppState {
+        self.exports = Arc::new(Semaphore::new(limits.export_slots.max(1)));
+        self.limits = limits;
+        self
     }
 }
 
@@ -118,6 +162,10 @@ pub fn router_with_assets(state: AppState, assets: Arc<dyn AssetSource>) -> Rout
         .route("/hosts/{ip}/flows", get(handlers::host_flows))
         .fallback(handlers::api_not_found)
         .method_not_allowed_fallback(handlers::api_method_not_allowed)
+        .layer(axum::middleware::from_fn_with_state(
+            state.limits.request_timeout,
+            api_timeout,
+        ))
         .layer(axum::middleware::map_response(no_store))
         .with_state(state);
     Router::new()
@@ -158,6 +206,28 @@ fn security_headers(mut res: Response, csp: HeaderValue) -> Response {
         HeaderValue::from_static("same-origin"),
     );
     res
+}
+
+/// JSON routes answer within `request_timeout` or get a French 504. The CSV
+/// export is exempt: it streams for longer, under its own bounds
+/// ([`Limits`]). A query cut off here still finishes on the blocking pool
+/// before its connection returns to the pool.
+async fn api_timeout(State(d): State<Duration>, req: Request, next: Next) -> Response {
+    if is_csv_export(&req) {
+        return next.run(req).await;
+    }
+    match tokio::time::timeout(d, next.run(req)).await {
+        Ok(r) => r,
+        Err(_) => ApiError::Timeout.into_response(),
+    }
+}
+
+fn is_csv_export(req: &Request) -> bool {
+    req.uri().path().ends_with("/flows")
+        && req
+            .uri()
+            .query()
+            .is_some_and(|q| q.split('&').any(|kv| kv == "format=csv"))
 }
 
 /// API answers are per-user data behind authentication: never cached.
