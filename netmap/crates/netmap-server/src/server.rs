@@ -12,6 +12,7 @@ use chrono::{DateTime, NaiveDate, Timelike, Utc};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
+use crate::api::graph_cache::GraphCache;
 use crate::api::{AppState, Limits, router, with_store_blocking};
 use crate::collector::{CollectorConfig, run_collector};
 use crate::config::{Config, DEFAULT_LISTEN};
@@ -64,6 +65,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     let maintenance = tokio::spawn(maintenance_loop(
         store.clone(),
         cfg.retention,
+        state.graph_cache.clone(),
         stop_rx.clone(),
     ));
 
@@ -198,10 +200,11 @@ pub fn release_free_memory() {
 /// and idle replays one part per store lock ([`Store::archive_next`], which
 /// does what `roll_over` and `seal_idle_replays` do, but releases the lock
 /// between parts so ingestion never waits for more than one COPY), then the
-/// daily retention when [`retention_due`].
+/// daily retention when [`retention_due`] ([`run_retention`]).
 pub async fn maintenance_loop(
     store: Arc<Mutex<Store>>,
     retention: Retention,
+    graph_cache: Arc<GraphCache>,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut last_retention: Option<NaiveDate> = None;
@@ -233,16 +236,31 @@ pub async fn maintenance_loop(
         let now = Utc::now();
         if retention_due(now, last_retention) {
             last_retention = Some(now.date_naive());
-            let s = store.clone();
-            let r = tokio::task::spawn_blocking(move || {
-                with_store_blocking(&s, |st| st.apply_retention(now, &retention))
-            })
-            .await;
-            if matches!(r, Ok(Ok(()))) {
-                info!("retention applied");
-            }
+            run_retention(&store, retention, now, &graph_cache).await;
         }
     }
+}
+
+/// Applies the retention on the blocking pool; once it succeeded, clears
+/// the `/graph` cache, so an expired replay is not served from it for up to
+/// its TTL. Returns whether it succeeded (failures are logged).
+pub async fn run_retention(
+    store: &Arc<Mutex<Store>>,
+    retention: Retention,
+    now: DateTime<Utc>,
+    graph_cache: &GraphCache,
+) -> bool {
+    let s = store.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        with_store_blocking(&s, |st| st.apply_retention(now, &retention))
+    })
+    .await;
+    let ok = matches!(r, Ok(Ok(())));
+    if ok {
+        graph_cache.clear();
+        info!("retention applied");
+    }
+    ok
 }
 
 /// Whether the daily retention should run now: once per UTC day, from

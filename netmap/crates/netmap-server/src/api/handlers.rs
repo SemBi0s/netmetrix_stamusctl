@@ -82,9 +82,10 @@ pub async fn graph(State(st): State<AppState>, Q(q): Q<ApiQuery>) -> ApiResult {
     if let Some(b) = cache.get(&key, Instant::now()) {
         return Ok(json_bytes(b));
     }
+    // Dropped on every path, an aborted request included.
     let flight = cache.flight(&key);
     let res = {
-        let _turn = flight.lock().await;
+        let _turn = flight.turn().await;
         match cache.get(&key, Instant::now()) {
             Some(b) => Ok(b),
             None => {
@@ -104,7 +105,7 @@ pub async fn graph(State(st): State<AppState>, Q(q): Q<ApiQuery>) -> ApiResult {
             }
         }
     };
-    cache.land(&key, flight);
+    drop(flight);
     Ok(json_bytes(res?))
 }
 

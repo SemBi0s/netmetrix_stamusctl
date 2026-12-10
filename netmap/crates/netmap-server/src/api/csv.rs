@@ -142,7 +142,11 @@ pub async fn export(state: &AppState, p: Params, ip: u128, f: FlowFilter) -> Res
             state: why.clone(),
         };
         let chunk = limits.export_chunk.max(1);
+        let before = limits.export_before_query;
         let r = pool.run_blocking(permit, &producer_cancel, move |c, d| {
+            if let Some(f) = before {
+                f(c)?;
+            }
             if !host_known(c, &p, ip)? {
                 return Ok(None);
             }

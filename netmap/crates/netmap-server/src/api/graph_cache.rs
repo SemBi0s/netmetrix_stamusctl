@@ -74,7 +74,8 @@ impl GraphKey {
 /// (the current, partial step stays in), whole minutes up to 2 days, whole
 /// hours beyond. When widening would cross the 2-day grain limit or
 /// [`MAX_SPAN_DAYS`], `from` is set to `to` minus that limit instead, so a
-/// valid request stays valid and keeps its grain.
+/// valid request stays valid and keeps its grain; the first, partial minute
+/// or hour of a window at that limit is then dropped.
 pub fn round_window(p: &mut Params) -> Span {
     let (span, step, limit) = match grain_for(p.from, p.to) {
         Grain::Minute => (Span::Minutes, TimeDelta::minutes(1), TimeDelta::days(2)),
@@ -197,24 +198,51 @@ impl GraphCache {
     }
 
     /// The lock of `k`'s query: a miss holds it while it computes, so
-    /// concurrent misses on one key wait, then read the cache. Return it
-    /// with [`GraphCache::land`].
-    pub fn flight(&self, k: &GraphKey) -> Arc<tokio::sync::Mutex<()>> {
-        self.flights_lock().entry(k.clone()).or_default().clone()
-    }
-
-    /// Gives back a [`GraphCache::flight`]; the last one out removes it.
-    pub fn land(&self, k: &GraphKey, f: Arc<tokio::sync::Mutex<()>>) {
-        let mut m = self.flights_lock();
-        // The map's reference plus `f`: nobody else is waiting.
-        if Arc::strong_count(&f) == 2 {
-            m.remove(k);
+    /// concurrent misses on one key wait, then read the cache. The entry is
+    /// removed when the last [`Flight`] for `k` is dropped, also when its
+    /// request is aborted (client gone, API timeout) mid-query.
+    ///
+    /// When the leader fails, nothing is cached: each waiter then runs the
+    /// query itself, one after the other (rare; the error is usually the
+    /// same for all, e.g. a timeout).
+    pub fn flight(&self, k: &GraphKey) -> Flight<'_> {
+        let lock = self.flights_lock().entry(k.clone()).or_default().clone();
+        Flight {
+            cache: self,
+            key: k.clone(),
+            lock,
         }
     }
 
     /// Keys with a query in flight (tests).
     pub fn flights(&self) -> usize {
         self.flights_lock().len()
+    }
+}
+
+/// A turn on one key's query lock (see [`GraphCache::flight`]); dropping
+/// it, on any path, forgets the key once nobody else holds it.
+pub struct Flight<'a> {
+    cache: &'a GraphCache,
+    key: GraphKey,
+    lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Flight<'_> {
+    /// Waits for the flights before this one on the same key.
+    pub async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.lock.lock().await
+    }
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        let mut m = self.cache.flights_lock();
+        // The map's reference plus ours: nobody else is waiting. Counted
+        // under the map lock, so no new flight can clone it meanwhile.
+        if Arc::strong_count(&self.lock) == 2 {
+            m.remove(&self.key);
+        }
     }
 }
 
@@ -398,14 +426,39 @@ mod tests {
         let k = key("live", 300);
         let a = c.flight(&k);
         let b = c.flight(&k);
-        assert!(Arc::ptr_eq(&a, &b), "same key, same flight");
-        assert!(!Arc::ptr_eq(&a, &c.flight(&key("live", 301))));
-        let held = a.lock().await;
-        assert!(b.try_lock().is_err(), "the second waits for the first");
+        assert!(Arc::ptr_eq(&a.lock, &b.lock), "same key, same flight");
+        {
+            let other = c.flight(&key("live", 301));
+            assert!(!Arc::ptr_eq(&a.lock, &other.lock));
+        }
+        let held = a.turn().await;
+        assert!(b.lock.try_lock().is_err(), "the second waits for the first");
         drop(held);
-        c.land(&k, a);
-        c.land(&k, b);
-        c.land(&key("live", 301), c.flight(&key("live", 301)));
+        drop(a);
+        assert_eq!(c.flights(), 1, "still held by the second");
+        drop(b);
         assert_eq!(c.flights(), 0, "landed flights are forgotten");
+    }
+
+    #[tokio::test]
+    async fn an_aborted_flight_is_forgotten() {
+        // A client that goes away mid-query (or an API timeout) drops the
+        // handler future: its flight must not stay in the map (review N1).
+        let c = Arc::new(GraphCache::new(SHORT, LONG, 4));
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let task = {
+            let c = c.clone();
+            tokio::spawn(async move {
+                let f = c.flight(&key("live", 300));
+                let _turn = f.turn().await;
+                let _ = started_tx.send(());
+                std::future::pending::<()>().await;
+            })
+        };
+        started.await.unwrap();
+        assert_eq!(c.flights(), 1);
+        task.abort();
+        let _ = task.await;
+        assert_eq!(c.flights(), 0);
     }
 }

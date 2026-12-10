@@ -81,7 +81,7 @@ pub struct AppState {
 /// after 10 min in all; 64 KiB chunks, 8 in flight; `/graph` keeps at most
 /// 2 500 edges (`NETMAP_GRAPH_MAX_EDGES`, see `dashboards::cap_edges`)
 /// and its answers are cached 30 s, or 5 min beyond 2 days ([`graph_cache`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub struct Limits {
     pub request_timeout: Duration,
     pub export_slots: usize,
@@ -94,6 +94,10 @@ pub struct Limits {
     pub graph_cache_ttl: Duration,
     /// The same for windows over 2 days (hour grain).
     pub graph_cache_ttl_hours: Duration,
+    /// Tests only: run on the export's connection before its query, to
+    /// make an export that writes nothing for a long time.
+    #[doc(hidden)]
+    pub export_before_query: Option<fn(&duckdb::Connection) -> crate::query::QResult<()>>,
 }
 
 impl Default for Limits {
@@ -108,6 +112,7 @@ impl Default for Limits {
             graph_max_edges: crate::query::dashboards::GRAPH_MAX_EDGES,
             graph_cache_ttl: graph_cache::GRAPH_CACHE_TTL,
             graph_cache_ttl_hours: graph_cache::GRAPH_CACHE_TTL_HOURS,
+            export_before_query: None,
         }
     }
 }

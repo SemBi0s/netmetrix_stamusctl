@@ -33,6 +33,9 @@ use crate::store::Store;
 /// Connections in the pool (Task 9: 4).
 pub const POOL_SIZE: usize = 4;
 
+/// Period at which a cancelled run is interrupted again until it ends.
+pub const REINTERRUPT_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
+
 pub struct ReaderPool {
     /// Source of replacement connections.
     seed: Mutex<Connection>,
@@ -62,12 +65,44 @@ impl Cancel {
         Cancel::default()
     }
 
+    /// Interrupts the running query, then again every
+    /// [`REINTERRUPT_EVERY`] until the run ends: a cancel that lands
+    /// between the publication of the handle and the start of a statement
+    /// (DuckDB may clear the flag when a statement starts), or between two
+    /// statements of one closure, is not lost.
     pub fn cancel(&self) {
         self.0.cancelled.store(true, Ordering::SeqCst);
-        // Interrupt under the lock: the run cannot clear its slot (and
-        // hand the connection to someone else) in between.
-        if let Some(h) = lock(&self.0.running).as_ref() {
-            h.interrupt();
+        if !self.interrupt_running() {
+            return;
+        }
+        let me = self.clone();
+        let again = async move {
+            loop {
+                tokio::time::sleep(REINTERRUPT_EVERY).await;
+                if !me.interrupt_running() {
+                    break;
+                }
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn(again);
+            }
+            // Outside a runtime (not the case in the server): one shot.
+            Err(_) => drop(again),
+        }
+    }
+
+    /// Interrupts the running query, if any; returns whether one runs.
+    /// Under the lock: the run cannot clear its slot (and hand the
+    /// connection to someone else) in between.
+    fn interrupt_running(&self) -> bool {
+        match lock(&self.0.running).as_ref() {
+            Some(h) => {
+                h.interrupt();
+                true
+            }
+            None => false,
         }
     }
 
@@ -166,9 +201,16 @@ impl ReaderPool {
             Err(e) => return Ok(Err(e.into())),
         };
         *lock(&cancel.0.running) = Some(conn.interrupt_handle());
-        // A cancel that came before the handle was published.
+        // A cancel that came before the handle was published did not see
+        // it: do not start at all. A later one finds the handle.
         if cancel.is_cancelled() {
-            conn.interrupt_handle().interrupt();
+            *lock(&cancel.0.running) = None;
+            // It may have been interrupted meanwhile: never reuse it.
+            drop(conn);
+            drop(permit);
+            return Ok(Err(
+                anyhow::anyhow!("query cancelled before it started").into()
+            ));
         }
         let out = catch_unwind(AssertUnwindSafe(|| f(&conn, &self.data_dir)));
         // Not interruptible any more from here on.

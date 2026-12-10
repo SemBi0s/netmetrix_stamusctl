@@ -18,7 +18,7 @@ use netmap_server::config::Config;
 use netmap_server::health::HealthCounters;
 use netmap_server::net::{Networks, parse_ip};
 use netmap_server::query::QueryError;
-use netmap_server::server::{healthcheck, retention_due};
+use netmap_server::server::{healthcheck, retention_due, run_retention};
 use netmap_server::store::{Retention, Store, StoreConfig};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -465,6 +465,35 @@ async fn graph_answers_are_cached_and_cleared_by_a_delete() {
 }
 
 #[tokio::test]
+async fn retention_clears_the_graph_cache() {
+    // An expired replay must answer 404 at once, not its cached graph
+    // (review M4).
+    let app = fixture_app();
+    let uri =
+        "/netmap/api/graph?dataset=capture.pcap&from=2025-06-01T00:00:00Z&to=2025-06-02T00:00:00Z";
+    let (s, v) = app.json(uri).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(app.state.graph_cache.len(), 1);
+    let expire_replays = Retention {
+        replay_days: 0,
+        ..Retention::default()
+    };
+    let now = chrono::Utc::now() + Duration::days(1);
+    assert!(
+        run_retention(
+            &app.state.store,
+            expire_replays,
+            now,
+            &app.state.graph_cache
+        )
+        .await
+    );
+    assert_eq!(app.state.graph_cache.len(), 0);
+    let (s, v) = app.json(uri).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+}
+
+#[tokio::test]
 async fn graph_accepts_a_window_of_exactly_the_longest_span() {
     // Rounding the cache window must not push 365 days past the limit
     // (review M2): every endpoint accepts it, so /graph must too.
@@ -668,6 +697,31 @@ async fn csv_export_aborts_a_stalled_reader() {
 }
 
 #[tokio::test]
+async fn csv_deadline_applies_before_the_first_write() {
+    // A query that never produces a row must not hold its export slot past
+    // the deadline (review M7): the timer interrupts it.
+    fn never_ends(c: &duckdb::Connection) -> netmap_server::query::QResult<()> {
+        c.query_row("SELECT sum(range) FROM range(100000000000)", [], |r| {
+            r.get::<_, i128>(0)
+        })?;
+        Ok(())
+    }
+    let app = small_export_app(|l| {
+        l.export_deadline = std::time::Duration::from_millis(300);
+        l.export_before_query = Some(never_ends);
+    });
+    let t0 = std::time::Instant::now();
+    let (s, v) = app.json(&scanner_csv()).await;
+    assert_eq!(s, StatusCode::GATEWAY_TIMEOUT, "{v}");
+    permits_return(&app).await;
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "slot back after {:?}",
+        t0.elapsed()
+    );
+}
+
+#[tokio::test]
 async fn csv_exports_are_limited_to_two_at_once() {
     let app = fixture_app();
     let _a = app.state.exports.clone().try_acquire_owned().unwrap();
@@ -747,6 +801,36 @@ async fn abandoned_queries_are_interrupted() {
         let (s, _) = app.json(&format!("/netmap/api/top-talkers?{WIN}")).await;
         assert_eq!(s, StatusCode::OK);
     }
+}
+
+#[tokio::test]
+async fn a_cancel_before_the_statement_starts_is_not_lost() {
+    // The cancel lands after the interrupt handle is published but before
+    // DuckDB starts the statement (review M6): it must still stop it.
+    let app = fixture_app();
+    let heavy = app.state.reader_pool.run(|c, _| {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        Ok(
+            c.query_row("SELECT sum(range) FROM range(100000000000)", [], |r| {
+                r.get::<_, i128>(0)
+            })?,
+        )
+    });
+    let t0 = std::time::Instant::now();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), heavy)
+            .await
+            .is_err()
+    );
+    while app.state.reader_pool.available() < POOL_SIZE {
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "the cancelled query still holds its connection"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let (s, _) = app.json(&format!("/netmap/api/top-talkers?{WIN}")).await;
+    assert_eq!(s, StatusCode::OK);
 }
 
 #[tokio::test]
