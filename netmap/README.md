@@ -43,6 +43,18 @@ Netmap reads environment variables only. An empty variable counts as unset.
 | `NETMAP_LISTEN` | `0.0.0.0:8080` | Listen address. |
 | `NETMAP_BATCH_MAX_BYTES` | 32 MiB | Largest ingestion batch. |
 | `NETMAP_LOG_FORMAT` | `text` | `json` for JSON log lines. Verbosity follows `RUST_LOG` (default `info`). |
+| `NETMAP_BASELINE_MIN_LEARNING_HOURS` | `72` | Baseline alerts: learning hours before any alert (24–720). |
+| `NETMAP_BASELINE_SPIKE_FACTOR` | `3` | Volume spike factor over the hourly median (1.5–20). |
+| `NETMAP_BASELINE_SPIKE_FLOOR_BYTES` | `50000000` | Minimum bytes for a volume spike. |
+| `NETMAP_BASELINE_SPIKE_FLOOR_FLOWS` | `500` | Minimum flows for a volume spike. |
+| `NETMAP_BASELINE_SILENCE_MIN_FLOWS` | `20` | Usual flows per hour below which silence is not reported (≥ 1). |
+| `NETMAP_BASELINE_SCAN_MIN_PORTS` | `25` | Distinct ports in 5 minutes for a port scan (5–10000). |
+| `NETMAP_BASELINE_ALERT_RETENTION_DAYS` | `90` | Alert retention (7–3650). |
+| `NETMAP_BASELINE_FORGET_DAYS` | `90` | Baseline entries unseen this long are forgotten (7–3650). |
+| `NETMAP_BASELINE_NEW_HOST_IPV6` | `false` | Alert on new IPv6 hosts. |
+| `NETMAP_BASELINE_ENABLED` | all enabled | `kind=true\|false,…` (e.g. `port_scan=false`). |
+
+The `NETMAP_BASELINE_*` values are defaults: a value saved from the UI wins.
 
 The authoritative list, with the memory caveats, is the module doc of
 `crates/netmap-server/src/config.rs`. In ClearNDR, netmap is enabled

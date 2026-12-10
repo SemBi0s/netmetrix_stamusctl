@@ -1,4 +1,5 @@
 pub mod api;
+pub mod baseline;
 pub mod collector;
 pub mod config;
 pub mod eve;

@@ -17,6 +17,7 @@
 //! | `NETMAP_LISTEN` | `0.0.0.0:8080` |
 //! | `NETMAP_BATCH_MAX_BYTES` | 32 MiB |
 //! | `NETMAP_LOG_FORMAT` | `text` (`json` for JSON lines) |
+//! | `NETMAP_BASELINE_*` | baseline alert defaults, see `baseline::settings::env_defaults` and the README |
 //!
 //! Logging verbosity follows `RUST_LOG` (default `info`). An empty variable
 //! counts as unset.
@@ -45,10 +46,12 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
+use crate::baseline::settings::env_defaults;
 use crate::collector::{BATCH_MAX_BYTES_ENV, parse_batch_max_bytes};
 use crate::net::Networks;
 use crate::query::dashboards::GRAPH_MAX_EDGES;
 use crate::store::Retention;
+use netmap_types::BaselineSettings;
 
 pub const DEFAULT_EVE_PATH: &str = "/var/log/suricata/eve.json";
 pub const DEFAULT_DATA_DIR: &str = "/data";
@@ -78,6 +81,8 @@ pub struct Config {
     pub listen: SocketAddr,
     pub batch_max_bytes: usize,
     pub log_json: bool,
+    /// Baseline alert defaults (a value saved from the UI wins).
+    pub baseline: BaselineSettings,
 }
 
 impl Config {
@@ -145,6 +150,7 @@ impl Config {
             Some("json") => true,
             Some(v) => bail!("NETMAP_LOG_FORMAT={v:?}: expected text or json"),
         };
+        let baseline = env_defaults(&get)?;
         Ok(Config {
             eve_path: text("NETMAP_EVE_PATH", DEFAULT_EVE_PATH).into(),
             data_dir: text("NETMAP_DATA_DIR", DEFAULT_DATA_DIR).into(),
@@ -160,6 +166,7 @@ impl Config {
             listen,
             batch_max_bytes,
             log_json,
+            baseline,
         })
     }
 }

@@ -214,3 +214,58 @@ CREATE TABLE IF NOT EXISTS ingest_state (
     "offset"   UBIGINT NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL
 );
+
+-- Baseline alerts (spec §6-§7).
+CREATE TABLE IF NOT EXISTS settings (
+    key        TEXT PRIMARY KEY,
+    value      TEXT,
+    updated_at TIMESTAMPTZ
+);
+
+-- Host-level rows use kind 'host' and key ''.
+CREATE TABLE IF NOT EXISTS baseline_seen (
+    host       UHUGEINT,
+    kind       TEXT,
+    key        TEXT,
+    first_seen TIMESTAMPTZ,
+    last_seen  TIMESTAMPTZ,
+    origin     TEXT,
+    PRIMARY KEY (host, kind, key)
+);
+
+CREATE TABLE IF NOT EXISTS baseline_volume (
+    host  UHUGEINT,
+    key   TEXT,
+    hour  UTINYINT,
+    bytes UBIGINT[],
+    flows UBIGINT[],
+    PRIMARY KEY (host, key, hour)
+);
+
+CREATE SEQUENCE IF NOT EXISTS baseline_alert_id;
+
+CREATE TABLE IF NOT EXISTS baseline_alerts (
+    id         BIGINT PRIMARY KEY,
+    host       UHUGEINT,
+    kind       TEXT,
+    key        TEXT,
+    status     TEXT,
+    first_ts   TIMESTAMPTZ,
+    last_ts    TIMESTAMPTZ,
+    count      UBIGINT,
+    evidence   TEXT, -- JSON text: the duckdb json extension is not linked
+    expected   TEXT,
+    updated_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS baseline_alerts_status_last ON baseline_alerts (status, last_ts);
+CREATE INDEX IF NOT EXISTS baseline_alerts_host ON baseline_alerts (host);
+
+CREATE TABLE IF NOT EXISTS baseline_hours_done (
+    hour TIMESTAMPTZ PRIMARY KEY
+);
+
+-- Learning hours, seed progress.
+CREATE TABLE IF NOT EXISTS baseline_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);

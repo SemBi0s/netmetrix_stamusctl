@@ -1,5 +1,7 @@
 //! Shared API types for the netmap server and web UI.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -406,4 +408,66 @@ mod tests {
     fn dir_serialises_snake_case() {
         assert_eq!(serde_json::to_string(&Dir::Both).unwrap(), "\"both\"");
     }
+}
+
+/// Kind of baseline alert (spec §6). Ordered: used as a map key.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertKind {
+    NewHost,
+    NewService,
+    NewDstPort,
+    NewProtocol,
+    FirstInternetOut,
+    FirstInternetIn,
+    PortScan,
+    VolumeSpike,
+    VolumeSilence,
+}
+
+impl AlertKind {
+    pub const ALL: [AlertKind; 9] = [
+        AlertKind::NewHost,
+        AlertKind::NewService,
+        AlertKind::NewDstPort,
+        AlertKind::NewProtocol,
+        AlertKind::FirstInternetOut,
+        AlertKind::FirstInternetIn,
+        AlertKind::PortScan,
+        AlertKind::VolumeSpike,
+        AlertKind::VolumeSilence,
+    ];
+}
+
+/// Alert lifecycle; wire values are ASCII, labels are French.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum AlertStatus {
+    Nouvelle,
+    Vue,
+    Traitee,
+    Acceptee,
+}
+
+/// Baseline detection settings (spec §7).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct BaselineSettings {
+    pub min_learning_hours: u32,
+    pub spike_factor: f64,
+    pub spike_floor_bytes: u64,
+    pub spike_floor_flows: u64,
+    pub silence_min_flows: u64,
+    pub scan_min_ports: u32,
+    pub alert_retention_days: u32,
+    pub baseline_forget_days: u32,
+    pub enabled: BTreeMap<AlertKind, bool>,
+    pub new_host_ipv6: bool,
+}
+
+/// Effective settings, the defaults (env or built-in) and the keys saved in the UI.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SettingsView {
+    pub values: BaselineSettings,
+    pub defaults: BaselineSettings,
+    pub saved: Vec<String>,
 }
