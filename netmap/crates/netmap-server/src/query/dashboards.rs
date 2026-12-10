@@ -287,21 +287,43 @@ fn host_graph(
     q.push(
         " AS inside FROM h)), \
          nodes AS (SELECT k, CASE WHEN k > 0 THEN any_value(ip) END AS ip, \
-         any_value(inside) AS inside, SUM(bytes) AS bytes, MIN(rk) AS rk FROM r GROUP BY k), \
-         e AS (SELECT r1.k AS sk, r2.k AS dk, s.proto, s.dst_port, s.app_proto, s.b, s.flows \
-         FROM s JOIN r r1 ON s.src_ip = r1.ip JOIN r r2 ON s.dst_ip = r2.ip",
+         any_value(inside) AS inside, SUM(bytes) AS bytes, MIN(rk) AS rk FROM r GROUP BY k), ",
     );
+    if group.is_none() {
+        // Every conversation end is a host of `h` here, so an end outside
+        // the top `limit` is a fold whose side is the internal predicate:
+        // probing a `limit`-row table instead of every host (tens of
+        // thousands with a scanner) halves the join cost (Task 19 profile).
+        q.push(
+            "t AS (SELECT ip, k FROM r WHERE k > 0), \
+             e AS (SELECT COALESCE(t1.k, CASE WHEN ",
+        );
+        q.append(&internal_pred("s.src_ip", nets));
+        q.push(" THEN -1 ELSE -2 END) AS sk, COALESCE(t2.k, CASE WHEN ");
+        q.append(&internal_pred("s.dst_ip", nets));
+        q.push(
+            " THEN -1 ELSE -2 END) AS dk, s.proto, s.dst_port, s.app_proto, s.b, s.flows \
+             FROM s LEFT JOIN t t1 ON s.src_ip = t1.ip LEFT JOIN t t2 ON s.dst_ip = t2.ip",
+        );
+    } else {
+        q.push(
+            "e AS (SELECT r1.k AS sk, r2.k AS dk, s.proto, s.dst_port, s.app_proto, s.b, s.flows \
+             FROM s JOIN r r1 ON s.src_ip = r1.ip JOIN r r2 ON s.dst_ip = r2.ip",
+        );
+    }
     q.push(
-        "), v0 AS (SELECT sk, dk, proto, dst_port, app_proto, SUM(b) AS b, SUM(flows) AS flows \
-         FROM e GROUP BY sk, dk, proto, dst_port, app_proto), \
-         v AS (SELECT sk, dk, proto, dst_port, arg_max(app_proto, b) AS app, \
-         SUM(b) AS bytes, SUM(flows) AS flows FROM v0 GROUP BY sk, dk, proto, dst_port) \
+        "), v AS (SELECT sk, dk, proto, dst_port, app_proto, SUM(b) AS b, SUM(flows) AS flows \
+         FROM e GROUP BY sk, dk, proto, dst_port, app_proto) \
          SELECT 0 AS tag, k, ip, inside, NULL::BIGINT, NULL::VARCHAR, NULL::USMALLINT, \
          NULL::VARCHAR, bytes::UBIGINT, rk::UBIGINT FROM nodes \
          UNION ALL \
-         SELECT 1, sk, NULL, NULL, dk, proto, dst_port, app, bytes::UBIGINT, \
+         SELECT 1, sk, NULL, NULL, dk, proto, dst_port, app_proto, b::UBIGINT, \
          flows::UBIGINT FROM v",
     );
+    // The dominant app of each (edge, proto, port) is picked in Rust below,
+    // like `arg_max(app_proto, b)` did (NULL apps never win over a named
+    // one): a second GROUP BY in SQL cost about as much as the first,
+    // since almost every (edge, proto, port) has one app (Task 19 profile).
     type Out = (
         i32,
         i64,
@@ -370,52 +392,72 @@ fn host_graph(
         })
         .collect();
 
-    // An edge (bytes and flows summed over its services) and its
-    // (bytes, label) services; the top 3 labels are kept below.
-    type EdgeAcc = (GraphEdge, Vec<(u64, String)>);
-    let mut edges: HashMap<(String, String), EdgeAcc> = HashMap::new();
-    for (_, sk, _, _, dk, proto, port, app, svc_bytes, svc_flows) in edge_rows {
-        let (Some(src), Some(dst)) = (ids.get(&sk), dk.and_then(|dk| ids.get(&dk))) else {
-            continue;
-        };
-        if src == dst {
-            continue;
-        }
-        let e = edges.entry((src.clone(), dst.clone())).or_insert_with(|| {
-            (
-                GraphEdge {
-                    src: src.clone(),
-                    dst: dst.clone(),
-                    bytes: 0,
-                    flows: 0,
-                    services: Vec::new(),
-                },
-                Vec::new(),
-            )
-        });
-        e.0.bytes += svc_bytes;
-        e.0.flows += svc_flows;
-        let proto = proto.unwrap_or_default();
-        e.1.push((svc_bytes, service_label(&proto, port, app.as_deref())));
-    }
-    let mut edges: Vec<GraphEdge> = edges
-        .into_values()
-        .map(|(mut e, svc)| {
-            // Sum by label first: TCP/53 and UDP/53 are one `DNS/53`.
-            let mut by_label: HashMap<String, u64> = HashMap::new();
-            for (b, label) in svc {
-                *by_label.entry(label).or_default() += b;
-            }
-            let mut svc: Vec<(u64, String)> = by_label.into_iter().map(|(l, b)| (b, l)).collect();
-            svc.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            e.services = svc
-                .into_iter()
-                .take(EDGE_SERVICES)
-                .map(|(_, l)| l)
-                .collect();
-            e
+    // Rows sorted by (edge, proto, port), then one linear pass: per
+    // (edge, proto, port) the bytes, flows and dominant app (by bytes), and
+    // per edge the bytes of each service label (TCP/53 and UDP/53 are one
+    // `DNS/53`), top 3 kept. Hash maps here cost more than the SQL saved.
+    type SvcRow = (
+        i64,
+        i64,
+        Option<String>,
+        Option<u16>,
+        Option<String>,
+        u64,
+        u64,
+    );
+    let mut rows: Vec<SvcRow> = edge_rows
+        .into_iter()
+        .filter_map(|(_, sk, _, _, dk, proto, port, app, b, flows)| {
+            let dk = dk?;
+            (sk != dk && ids.contains_key(&sk) && ids.contains_key(&dk))
+                .then_some((sk, dk, proto, port, app, b, flows))
         })
         .collect();
+    rows.sort_unstable_by(|a, b| (a.0, a.1, &a.2, a.3).cmp(&(b.0, b.1, &b.2, b.3)));
+    let mut edges: Vec<GraphEdge> = Vec::new();
+    let mut labels: Vec<(u64, String)> = Vec::new();
+    let mut i = 0;
+    while i < rows.len() {
+        let (sk, dk) = (rows[i].0, rows[i].1);
+        let (mut bytes, mut flows) = (0u64, 0u64);
+        labels.clear();
+        while i < rows.len() && (rows[i].0, rows[i].1) == (sk, dk) {
+            // One (proto, port) of this edge.
+            let (proto, port) = (rows[i].2.clone(), rows[i].3);
+            let (mut b, mut best): (u64, Option<(u64, &str)>) = (0, None);
+            while i < rows.len()
+                && (rows[i].0, rows[i].1, &rows[i].2, rows[i].3) == (sk, dk, &proto, port)
+            {
+                let r = &rows[i];
+                b += r.5;
+                flows += r.6;
+                if let Some(app) = r.4.as_deref()
+                    && best.is_none_or(|(bb, ba)| r.5 > bb || (r.5 == bb && app < ba))
+                {
+                    best = Some((r.5, app));
+                }
+                i += 1;
+            }
+            bytes += b;
+            let label = service_label(proto.as_deref().unwrap_or(""), port, best.map(|x| x.1));
+            match labels.iter_mut().find(|(_, l)| *l == label) {
+                Some(x) => x.0 += b,
+                None => labels.push((b, label)),
+            }
+        }
+        labels.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        edges.push(GraphEdge {
+            src: ids[&sk].clone(),
+            dst: ids[&dk].clone(),
+            bytes,
+            flows,
+            services: labels
+                .iter()
+                .take(EDGE_SERVICES)
+                .map(|(_, l)| l.clone())
+                .collect(),
+        });
+    }
     edges.sort_by(|a, b| {
         b.bytes
             .cmp(&a.bytes)
@@ -425,9 +467,10 @@ fn host_graph(
 }
 
 /// Network groups (named networks, internal /24 or /64, Internet) with their
-/// host count and bytes, and the edges between groups. With `group`, also
+/// host count and bytes, and the edges between groups. With `group`, only
 /// that group's hosts (top 300 by bytes, the rest folded) and the edges
-/// inside it.
+/// inside it: `groups` and `edges` are then empty, since the web takes them
+/// from its overview call (this halves the drill-down, Task 19 profile).
 pub fn networks(
     c: &Connection,
     data_dir: &Path,
@@ -438,6 +481,15 @@ pub fn networks(
     let sel = group.map(|g| parse_group(nets, g)).transpose()?;
     let tx = c.unchecked_transaction()?;
     check_params(&tx, p)?;
+    if let Some(g) = sel {
+        let r = host_graph(&tx, data_dir, p, nets, GROUP_HOSTS, Some(g))?;
+        return Ok(NetworksResponse {
+            groups: Vec::new(),
+            edges: Vec::new(),
+            hosts: r.nodes,
+            host_edges: r.edges,
+        });
+    }
     let (kind, key) = group_exprs("ip", nets);
 
     // One pass: group totals (tag 0) and inter-group edges (tag 1).
@@ -506,18 +558,11 @@ pub fn networks(
             .then_with(|| (&a.src, &a.dst).cmp(&(&b.src, &b.dst)))
     });
 
-    let (hosts, host_edges) = match sel {
-        Some(g) => {
-            let r = host_graph(&tx, data_dir, p, nets, GROUP_HOSTS, Some(g))?;
-            (r.nodes, r.edges)
-        }
-        None => (Vec::new(), Vec::new()),
-    };
     Ok(NetworksResponse {
         groups,
         edges,
-        hosts,
-        host_edges,
+        hosts: Vec::new(),
+        host_edges: Vec::new(),
     })
 }
 

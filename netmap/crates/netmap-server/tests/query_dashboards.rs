@@ -241,6 +241,8 @@ fn networks_groups_and_drilldown() {
     assert!(r.hosts.is_empty() && r.host_edges.is_empty());
 
     let r = networks(&f.conn(), f.dir.path(), &p, &f.nets, Some("Serveurs")).unwrap();
+    // A drill-down carries the group's hosts only (the overview has the rest).
+    assert!(r.groups.is_empty() && r.edges.is_empty());
     let ids: HashSet<_> = r.hosts.iter().map(|h| h.id.as_str()).collect();
     assert_eq!(
         ids,
