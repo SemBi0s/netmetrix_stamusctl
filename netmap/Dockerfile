@@ -4,7 +4,7 @@
 # Base images are pinned by tag. To pin by digest, resolve it with
 # `docker buildx imagetools inspect rust:1.100-slim-trixie` and append `@sha256:<digest>`
 # (placeholder: FROM rust:1.100-slim-trixie@sha256:<digest>). Dependabot (docker ecosystem) keeps them current.
-# rust:*-trixie and debian:trixie-slim share glibc/libstdc++, so the binary links the same libraries at run time.
+# rust:*-trixie and distroless cc-debian13 share glibc 2.41 and libstdc++, so the binary links the same libraries at run time.
 
 # Build tool versions. WASM_BINDGEN_VERSION must equal the `wasm-bindgen` version in Cargo.lock
 # (the `web` stage fails the build otherwise).
@@ -110,18 +110,16 @@ COPY crates crates
 COPY --from=web /src/crates/netmap-web/dist crates/netmap-web/dist
 RUN find crates -name '*.rs' -exec touch {} + \
  && cargo build --release --locked -p netmap-server \
- && install -D target/release/netmap /out/netmap
+ && install -D target/release/netmap /out/netmap \
+ && install -d /out/data
 
 # ---- runtime ---------------------------------------------------------------------------------------
-FROM debian:trixie-slim AS runtime
-# libstdc++6: the bundled DuckDB is C++ and links it dynamically.
-RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates libstdc++6 \
- && rm -rf /var/lib/apt/lists/* \
- && groupadd --gid 10001 netmap \
- && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin netmap \
- && install -d -o 10001 -g 10001 /data
+# distroless cc (debian13/trixie, same glibc as the build stage): glibc, libgcc, libstdc++ (the bundled DuckDB is
+# C++), ca-certificates. No shell, no package manager; only the binary is added.
+FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
 COPY --from=server /out/netmap /usr/local/bin/netmap
+# Empty /data owned by uid 10001 (created in the server stage; distroless has no shell to mkdir/chown).
+COPY --from=server --chown=10001:10001 /out/data /data
 ENV NETMAP_LISTEN=0.0.0.0:8080 \
     NETMAP_DATA_DIR=/data \
     NETMAP_EVE_PATH=/var/log/suricata/eve.json
