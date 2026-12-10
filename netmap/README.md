@@ -81,7 +81,10 @@ docker run --rm -p 127.0.0.1:8080:8080 \
 
 Then open `http://127.0.0.1:8080/netmap/`. Outside ClearNDR there is no
 login in front of it: bind it to the loopback, as above. The image runs as
-uid 10001 and has a `HEALTHCHECK` (`netmap --healthcheck`).
+uid 10001 and has a `HEALTHCHECK` (`netmap --healthcheck`). With a host
+directory instead of a named volume, `/data` must be writable by uid 10001
+and `eve.json` readable by it (Suricata logs are often `0640 root`), or run
+the container with `--user` set to a uid that has those rights.
 `GET /netmap/api/health` reports whether `eve.json` was found, whether the
 collector is caught up, the ingestion lag and the store size.
 
