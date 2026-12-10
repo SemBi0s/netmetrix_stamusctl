@@ -10,8 +10,11 @@
 //!   ([`kept_src_port`](super::kept_src_port)), every other source port
 //!   folding into **one** "éphémère" row (`port: None`) whatever its
 //!   protocol (its `proto` lists them, `TCP/UDP`).
-//! - `clients` / `servers` count the distinct flow sources / destinations
-//!   (Suricata's orientation: source = initiator), on both sides.
+//! - `servers` count the distinct hosts that own the port (the ones using
+//!   it), `clients` their peers: on the destination side and on the
+//!   éphémère row, servers = destinations and clients = sources; for a kept
+//!   source port (a DNS server answering from 53), servers = sources and
+//!   clients = destinations.
 //! - `service` is the bare name of [`service_label`] (`SMB`, `DNS`), empty
 //!   when the port has no name; the dominant `app_proto` (by flows) decides.
 //! - **New** (`is_new`): the pair is absent from the rollups of the previous
@@ -22,15 +25,15 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use duckdb::Connection;
 use duckdb::types::Value;
 use netmap_types::{PortHeatmap, PortStat, PortTalker, PortsKpis, ProtoStat};
 
-use super::host::timeline_grid;
+use super::host::{Reads, timeline_grid};
 use super::{
-    Family, Params, QResult, Sql, best_names, check_params, check_proto, from_micros, label_for,
-    proto_pred, rollup_rows, rollup_rows_in, service_label,
+    Family, Grain, Params, QResult, Span, Sql, best_names, check_params, check_proto, from_micros,
+    label_for, proto_pred, rollup_rows, rollup_rows_in, service_label,
 };
 use crate::net::ip_text;
 
@@ -83,8 +86,14 @@ fn service_name(proto: &str, port: u16, app: Option<&str>) -> String {
     }
 }
 
-/// The params of the window before `p` (see the module docs).
-fn previous(p: &Params) -> Params {
+/// The params of the window before `p` (see the module docs) and its rollup
+/// reads. When that window is read in hours but `start` is mid-hour (a
+/// minute-grain range whose previous window begins beyond the minute
+/// retention), the hour reads stop at the hour holding `start` and the rest
+/// of that hour, `[floor_hour(start), start)`, is read in minutes (within
+/// retention: it is adjacent to the current range), so the windows never
+/// overlap.
+fn previous(p: &Params) -> (Params, Reads) {
     let start = p
         .reads()
         .iter()
@@ -92,11 +101,26 @@ fn previous(p: &Params) -> Params {
         .min()
         .unwrap_or(p.from);
     let span = (p.to - p.from).min(TimeDelta::days(7));
-    Params {
+    let pv = Params {
         from: start - span,
         to: start,
         ..p.clone()
+    };
+    let mut reads = pv.reads();
+    let hour = start.duration_trunc(TimeDelta::hours(1)).unwrap_or(start);
+    if pv.grain() == Grain::Hour && hour < start {
+        let hours: Vec<Span> = reads
+            .iter()
+            .flat_map(|(_, spans)| spans.iter().copied())
+            .filter_map(|(a, b)| (a < hour).then_some((a, b.min(hour))))
+            .collect();
+        reads = Vec::new();
+        if !hours.is_empty() {
+            reads.push((Grain::Hour, hours));
+        }
+        reads.push((Grain::Minute, vec![(hour, start)]));
     }
+    (pv, reads)
 }
 
 /// Top `limit` (clamped to 1..=200) ports of one side, by bytes (in + out)
@@ -111,24 +135,30 @@ pub fn ports(
     let tx = c.unchecked_transaction()?;
     check_params(&tx, p)?;
     let col = by.col();
+    // The host that owns the port is its server: the source for a kept
+    // source port, else (destination side, éphémère row) the destination.
+    let (cl, sv) = match by {
+        PortSide::Dst => ("src_ip", "dst_ip"),
+        PortSide::Src => (
+            "CASE WHEN src_port IS NULL THEN src_ip ELSE dst_ip END",
+            "CASE WHEN src_port IS NULL THEN dst_ip ELSE src_ip END",
+        ),
+    };
     let has = Sql::new(HAS_PORTS);
     let mut q = Sql::new("WITH s AS NOT MATERIALIZED (");
     q.append(&rollup_rows(&tx, data_dir, p, Family::Conv, Some(&has))?);
     q.push("), pv AS (");
-    q.append(&rollup_rows(
-        &tx,
-        data_dir,
-        &previous(p),
-        Family::Conv,
-        Some(&has),
-    )?);
+    q.append(&{
+        let (pv, reads) = previous(p);
+        rollup_rows_in(&tx, data_dir, &pv, Family::Conv, reads, Some(&has))?
+    });
     // The key's proto is NULL on the éphémère row (one row for all protos).
     q.push(&format!(
         "), g AS (SELECT CASE WHEN {col} IS NULL THEN NULL ELSE upper(proto) END AS kp, \
          {col} AS port, \
          array_to_string(list_sort(list_distinct(list(upper(proto)))), '/') AS pr, \
          SUM(flows)::UBIGINT AS f, SUM(bytes_ts + bytes_tc)::UBIGINT AS b, \
-         count(DISTINCT src_ip)::UBIGINT AS cl, count(DISTINCT dst_ip)::UBIGINT AS sv \
+         count(DISTINCT {cl})::UBIGINT AS cl, count(DISTINCT {sv})::UBIGINT AS sv \
          FROM s GROUP BY kp, port ORDER BY b DESC, f DESC, kp, port LIMIT "
     ));
     q.bind(Value::UBigInt(limit.clamp(1, 200) as u64));
@@ -362,13 +392,10 @@ pub fn ports_kpis(c: &Connection, data_dir: &Path, p: &Params) -> QResult<PortsK
     let mut q = Sql::new("WITH s AS NOT MATERIALIZED (");
     q.append(&rollup_rows(&tx, data_dir, p, Family::Conv, None)?);
     q.push("), pv AS (");
-    q.append(&rollup_rows(
-        &tx,
-        data_dir,
-        &previous(p),
-        Family::Conv,
-        Some(&has),
-    )?);
+    q.append(&{
+        let (pv, reads) = previous(p);
+        rollup_rows_in(&tx, data_dir, &pv, Family::Conv, reads, Some(&has))?
+    });
     q.push(&format!(
         "), d AS (SELECT DISTINCT upper(proto) AS pr, dst_port FROM s WHERE {HAS_PORTS}) \
          SELECT (SELECT count(*) FROM d)::UBIGINT, \
@@ -424,6 +451,35 @@ mod tests {
         assert!(PortSide::parse("").is_err());
     }
 
+    /// Minute-grain range whose previous window starts beyond the minute
+    /// retention: the hour reads stop at the hour holding `start`, and the
+    /// rest of that hour is read in minutes, so nothing overlaps.
+    #[test]
+    fn previous_window_mixed_reads_at_retention_edge() {
+        let t = |s: &str| -> DateTime<Utc> { DateTime::parse_from_rfc3339(s).unwrap().into() };
+        let p = Params {
+            now: t("2026-12-09T12:00:00Z"),
+            ..Params::new("live", t("2026-12-02T12:30:00Z"), t("2026-12-04T12:00:00Z"))
+        };
+        assert_eq!(p.grain(), super::super::Grain::Minute);
+        let start = t("2026-12-02T12:30:00Z");
+        let (pv, reads) = previous(&p);
+        assert_eq!(pv.to, start);
+        assert_eq!(pv.grain(), super::super::Grain::Hour);
+        for (grain, spans) in &reads {
+            for (a, b) in spans {
+                assert!(a < b && *b <= start, "{grain:?} {a} {b}");
+                if *grain == super::super::Grain::Hour {
+                    assert!(*b <= t("2026-12-02T12:00:00Z"), "{a} {b}");
+                }
+            }
+        }
+        assert!(reads.contains(&(
+            super::super::Grain::Minute,
+            vec![(t("2026-12-02T12:00:00Z"), start)]
+        )));
+    }
+
     #[test]
     fn previous_window_never_overlaps() {
         let t = |s: &str| -> DateTime<Utc> { DateTime::parse_from_rfc3339(s).unwrap().into() };
@@ -431,11 +487,12 @@ mod tests {
             now: t("2026-12-09T12:00:00Z"),
             ..Params::new("live", t("2026-12-06T08:30:00Z"), t("2026-12-09T12:00:00Z"))
         };
-        let pv = previous(&p);
+        let (pv, _) = previous(&p);
         // Hour grain reads from 08:00: the previous window ends there.
         assert_eq!(pv.to, t("2026-12-06T08:00:00Z"));
         assert_eq!(pv.to - pv.from, p.to - p.from);
         let p = Params::new("live", t("2026-11-01T00:00:00Z"), t("2026-12-01T00:00:00Z"));
-        assert_eq!(previous(&p).to - previous(&p).from, TimeDelta::days(7));
+        let (pv, _) = previous(&p);
+        assert_eq!(pv.to - pv.from, TimeDelta::days(7));
     }
 }

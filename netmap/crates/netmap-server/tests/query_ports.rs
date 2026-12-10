@@ -30,6 +30,19 @@ fn conv_sum(f: &Fixture, p: &Params, expr: &str, pred: &str) -> u64 {
         .unwrap()
 }
 
+fn conv_count_distinct(f: &Fixture, p: &Params, col: &str, pred: &str) -> u64 {
+    f.conn()
+        .query_row(
+            &format!(
+                "SELECT count(DISTINCT {col})::UBIGINT FROM v_conv_1m \
+                 WHERE dataset = ? AND bucket >= ? AND bucket < ? AND ({pred})"
+            ),
+            duckdb::params![p.dataset, us(p.from), us(p.to)],
+            |r| r.get::<_, u64>(0),
+        )
+        .unwrap()
+}
+
 fn us(t: chrono::DateTime<chrono::Utc>) -> duckdb::types::Value {
     duckdb::types::Value::Timestamp(duckdb::types::TimeUnit::Microsecond, t.timestamp_micros())
 }
@@ -83,12 +96,24 @@ fn src_side_keeps_well_known_groups_ephemeral() {
         .find(|s| s.port == Some(53) && s.proto == "UDP")
         .unwrap();
     assert_eq!(dns.service, "DNS");
-    assert_eq!((dns.flows, dns.clients, dns.servers), (1, 1, 1));
+    // The port's owner (the source using it) is the server: 10.0.1.53
+    // answering 10.0.2.11..=13 and querying 9.9.9.9.
+    assert_eq!((dns.flows, dns.clients, dns.servers), (4, 4, 1));
     assert!(r.iter().any(|s| s.port == Some(123)));
     let eph: Vec<_> = r.iter().filter(|s| s.port.is_none()).collect();
     assert_eq!(eph.len(), 1, "{r:?}");
     assert_eq!(eph[0].proto, "TCP/UDP");
     assert!(!eph[0].is_new);
+    // The éphémère row keeps the flow's orientation: sources are clients.
+    let dst = ports(&f.conn(), f.dir.path(), &p, PortSide::Dst, 200).unwrap();
+    let dst_clients: u64 = conv_count_distinct(
+        &f,
+        &p,
+        "src_ip",
+        "src_port IS NULL AND dst_port IS NOT NULL",
+    );
+    assert_eq!(eph[0].clients, dst_clients);
+    assert!(!dst.is_empty());
     // Every flow with ports is in exactly one row.
     let total: u64 = r.iter().map(|s| s.flows).sum();
     assert_eq!(total, conv_sum(&f, &p, "flows", "dst_port IS NOT NULL"));
@@ -285,6 +310,15 @@ fn run_bench(profile: Profile) -> std::time::Duration {
     });
     report("ports/tcp/443/talkers", &mut || {
         port_talkers(&c, d, &p, "tcp", 443, 20).unwrap();
+    });
+    // The bench store holds the last 24 h only: over -12h the previous
+    // window (the 12 h before) is full, so the `is_new` scan is measured.
+    let half = params_in("live", now() - chrono::Duration::hours(12), now());
+    report("ports dst -12h (previous window full)", &mut || {
+        ports(&c, d, &half, PortSide::Dst, 50).unwrap();
+    });
+    report("ports/kpis -12h (previous window full)", &mut || {
+        ports_kpis(&c, d, &half).unwrap();
     });
     worst
 }

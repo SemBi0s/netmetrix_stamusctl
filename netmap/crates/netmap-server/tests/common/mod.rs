@@ -1,7 +1,7 @@
 //! Shared fixture store for the query tests (Tasks 7, 8 and 21).
 //!
-//! Task 21 uses `10.0.1.53` UDP 53→53 (a DNS server talking from source
-//! port 53) and the first-time port 4444.
+//! Task 21 uses `10.0.1.53` talking from source port 53 (to `9.9.9.9` and
+//! three clients) and the first-time port 4444.
 //!
 //! [`fixture_store`] builds a small but data-rich store through the real
 //! ingestion path (`Aggregator` → `Store::write_batch`), then archives the
@@ -28,6 +28,7 @@
 //! | `10.0.2.1..=40` → `10.0.1.53` | UDP →53 dns | 80 + 120 each | |
 //! | `10.0.2.1` → `10.0.1.53` | TCP 45000→53 dns | 5 000 + 50 000 | same `DNS/53` label as UDP |
 //! | `10.0.1.53` → `9.9.9.9` | UDP 53→53 dns | 100 + 300 | well-known src port kept |
+//! | `10.0.1.53` → `10.0.2.11..=13` | UDP 53→58231..=58233 dns | 100 + 40 each | resolver answering from sport 53 (09:41–09:43); kept under 200 B so `paths` over-fetch tests keep their order |
 //! | `10.0.2.1..=5` → `10.0.1.5` | TCP →88 krb5, TCP →389 ldap | 2 000 + 3 000 each | domain controller |
 //! | `10.0.2.5` → `10.0.1.1` | ICMP (no ports) | 3 × (98 + 98) | |
 //! | `fe80::1` → `fe80::2` | IPv6-ICMP (no ports) | 2 × (64 + 64) | link-local = internal |
@@ -438,6 +439,22 @@ fn live_today() -> Vec<Event> {
         100,
         300,
     ));
+    // The resolver answering from source port 53 to three clients'
+    // ephemeral ports (Suricata oriented these flows server-first).
+    for k in 1..=3u16 {
+        ev.push(flow(
+            "live",
+            at(9, 40 + u32::from(k)),
+            "10.0.1.53",
+            Some(53),
+            &format!("10.0.2.{}", 10 + k),
+            Some(58230 + k),
+            udp,
+            Some("dns"),
+            100,
+            40,
+        ));
+    }
     for m in 0..3 {
         ev.push(flow(
             "live",
