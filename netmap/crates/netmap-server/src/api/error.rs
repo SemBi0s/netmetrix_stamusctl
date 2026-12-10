@@ -1,0 +1,82 @@
+//! API errors: always `{"error": "<message en français>"}`.
+
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde_json::json;
+use tracing::error;
+
+use crate::query::QueryError;
+
+/// Body of every 500: internal details (SQL, paths, causes) are logged,
+/// never sent.
+pub const INTERNAL_MESSAGE: &str = "Erreur interne du serveur";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiError {
+    /// 400 with a French message.
+    BadRequest(String),
+    /// 404 with a French message (unknown host, dataset or route).
+    NotFound(String),
+    /// 405 (wrong method on an API route).
+    MethodNotAllowed,
+    /// 500; the cause was logged where it happened.
+    Internal,
+}
+
+impl ApiError {
+    pub fn bad(msg: impl Into<String>) -> ApiError {
+        ApiError::BadRequest(capitalise(msg.into()))
+    }
+
+    pub fn not_found(msg: impl Into<String>) -> ApiError {
+        ApiError::NotFound(capitalise(msg.into()))
+    }
+
+    /// Logs `cause` with its whole chain and returns [`ApiError::Internal`].
+    pub fn internal(cause: &anyhow::Error) -> ApiError {
+        error!(error = %format!("{cause:#}"), "API request failed");
+        ApiError::Internal
+    }
+
+    pub fn status(&self) -> StatusCode {
+        match self {
+            ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            ApiError::NotFound(_) => StatusCode::NOT_FOUND,
+            ApiError::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            ApiError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            ApiError::BadRequest(m) | ApiError::NotFound(m) => m,
+            ApiError::MethodNotAllowed => "Méthode non autorisée pour cette ressource",
+            ApiError::Internal => INTERNAL_MESSAGE,
+        }
+    }
+}
+
+impl From<QueryError> for ApiError {
+    fn from(e: QueryError) -> ApiError {
+        match e {
+            QueryError::Invalid(m) => ApiError::bad(m),
+            e @ QueryError::UnknownDataset(_) => ApiError::not_found(e.to_string()),
+            QueryError::Internal(cause) => ApiError::internal(&cause),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status(), Json(json!({ "error": self.message() }))).into_response()
+    }
+}
+
+fn capitalise(s: String) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) if f.is_lowercase() => f.to_uppercase().chain(c).collect(),
+        _ => s,
+    }
+}

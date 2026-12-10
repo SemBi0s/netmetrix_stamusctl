@@ -16,6 +16,11 @@ chrono = { version = "0.4", features = ["serde"] }
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tower = { version = "0.5", features = ["util"] }
+sha2 = "0.10"
+base64 = "0.22"
+futures-util = { version = "0.3", default-features = false }
 # No default features: drops download-lib (ureq/rustls). Extensions netmap
 # needs are linked statically; nothing is fetched at build or run time.
 duckdb = { version = "1", default-features = false, features = ["bundled", "parquet", "bundled-icu"] }

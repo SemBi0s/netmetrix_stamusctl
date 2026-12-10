@@ -1,0 +1,347 @@
+//! Route handlers. Each parses its parameters (French 400 on a bad one),
+//! then runs its query on the reader pool.
+
+use axum::Json;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use duckdb::{Connection, OptionalExt};
+use netmap_types::Dir;
+use serde::Serialize;
+
+use super::error::ApiError;
+use super::extract::{ApiQuery, P, Q, host_ip};
+use super::{AppState, with_store};
+use crate::net::ip_text;
+use crate::query::host::{self, FLOW_PAGE, FlowFilter, timeline_step};
+use crate::query::{Params, QResult, check_params, dashboards, datasets, ip_val};
+
+type ApiResult = Result<Response, ApiError>;
+
+fn json<T: Serialize>(v: T) -> ApiResult {
+    Ok(Json(v).into_response())
+}
+
+fn params(st: &AppState, q: &ApiQuery) -> Result<Params, ApiError> {
+    q.params((st.clock)(), &st.retention)
+}
+
+pub async fn api_not_found() -> ApiError {
+    ApiError::not_found("ressource d'API inconnue")
+}
+
+pub async fn api_method_not_allowed() -> ApiError {
+    ApiError::MethodNotAllowed
+}
+
+// ------------------------------------------------------------- datasets
+
+pub async fn datasets(State(st): State<AppState>) -> ApiResult {
+    json(st.reader_pool.run(|c, _| datasets::datasets(c)).await?)
+}
+
+/// Deletes a replay dataset (rows and archive parts, through the store):
+/// 204; `live` or a malformed id 400; an unknown id 404.
+pub async fn delete_dataset(State(st): State<AppState>, P(id): P<String>) -> ApiResult {
+    let check = id.clone();
+    st.reader_pool
+        .run(move |c, _| datasets::check_deletable(c, &check))
+        .await?;
+    with_store(st.store.clone(), move |s| s.delete_dataset(&id)).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+// ------------------------------------------------------------ dashboards
+
+pub async fn graph(State(st): State<AppState>, Q(q): Q<ApiQuery>) -> ApiResult {
+    let p = params(&st, &q)?;
+    let limit = q.limit.unwrap_or(300);
+    let nets = st.nets.clone();
+    json(
+        st.reader_pool
+            .run(move |c, d| dashboards::graph(c, d, &p, &nets, limit))
+            .await?,
+    )
+}
+
+pub async fn networks(State(st): State<AppState>, Q(q): Q<ApiQuery>) -> ApiResult {
+    let p = params(&st, &q)?;
+    let nets = st.nets.clone();
+    let group = q.group.clone();
+    json(
+        st.reader_pool
+            .run(move |c, d| dashboards::networks(c, d, &p, &nets, group.as_deref()))
+            .await?,
+    )
+}
+
+pub async fn paths(State(st): State<AppState>, Q(q): Q<ApiQuery>) -> ApiResult {
+    let p = params(&st, &q)?;
+    let limit = q.limit.unwrap_or(20);
+    json(
+        st.reader_pool
+            .run(move |c, d| dashboards::paths(c, d, &p, limit))
+            .await?,
+    )
+}
+
+/// A bare JSON array of [`netmap_types::TopTalker`].
+pub async fn top_talkers(State(st): State<AppState>, Q(q): Q<ApiQuery>) -> ApiResult {
+    let p = params(&st, &q)?;
+    let limit = q.limit.unwrap_or(10);
+    json(
+        st.reader_pool
+            .run(move |c, d| dashboards::top_talkers(c, d, &p, limit))
+            .await?,
+    )
+}
+
+pub async fn search(State(st): State<AppState>, Q(q): Q<ApiQuery>) -> ApiResult {
+    let p = params(&st, &q)?;
+    let text = q.q.clone().unwrap_or_default();
+    json(
+        st.reader_pool
+            .run(move |c, d| dashboards::search(c, d, &p, &text))
+            .await?,
+    )
+}
+
+/// Collector health; never touches the store or its lock.
+pub async fn health(State(st): State<AppState>) -> ApiResult {
+    let h = st.health.clone();
+    match tokio::task::spawn_blocking(move || h.snapshot()).await {
+        Ok(s) => json(s),
+        Err(e) => Err(ApiError::internal(&e.into())),
+    }
+}
+
+// ----------------------------------------------------------------- hosts
+
+pub fn unknown_host(ip: u128) -> ApiError {
+    ApiError::not_found(format!(
+        "hôte inconnu dans ce jeu de données : {}",
+        ip_text(ip)
+    ))
+}
+
+/// Whether `ip` was ever seen in the dataset (a `hosts` row). Checks the
+/// params first (unknown dataset → 404, bad range or proto → 400).
+pub fn host_known(c: &Connection, p: &Params, ip: u128) -> QResult<bool> {
+    check_params(c, p)?;
+    Ok(c.query_row(
+        "SELECT 1 FROM hosts WHERE dataset = ? AND ip = ?",
+        duckdb::params![p.dataset, ip_val(ip)],
+        |_| Ok(()),
+    )
+    .optional()?
+    .is_some())
+}
+
+/// Runs a host query after checking that the host exists (404 otherwise).
+async fn host_query<T, F>(st: &AppState, ip: u128, p: Params, f: F) -> ApiResult
+where
+    T: Serialize + Send + 'static,
+    F: FnOnce(&Connection, &std::path::Path, &Params) -> QResult<T> + Send + 'static,
+{
+    let r = st
+        .reader_pool
+        .run(move |c, d| {
+            if !host_known(c, &p, ip)? {
+                return Ok(None);
+            }
+            f(c, d, &p).map(Some)
+        })
+        .await?;
+    match r {
+        Some(v) => json(v),
+        None => Err(unknown_host(ip)),
+    }
+}
+
+pub async fn host_summary(
+    State(st): State<AppState>,
+    P(ip): P<String>,
+    Q(q): Q<ApiQuery>,
+) -> ApiResult {
+    let ip = host_ip(&ip)?;
+    let p = params(&st, &q)?;
+    let nets = st.nets.clone();
+    match st
+        .reader_pool
+        .run(move |c, d| host::host_summary(c, d, &p, &nets, ip))
+        .await?
+    {
+        Some(s) => json(s),
+        None => Err(unknown_host(ip)),
+    }
+}
+
+/// `step=auto` (what the web sends) or the explicit step the range gets
+/// anyway (`1m`, `5m`, `1h`, `1d`, see [`timeline_step`]); the server
+/// picks the step, so any other value is refused rather than ignored.
+fn check_step(step: Option<&str>, p: &Params) -> Result<(), ApiError> {
+    let Some(step) = step else { return Ok(()) };
+    if step == "auto" {
+        return Ok(());
+    }
+    let s = timeline_step(p.from, p.to);
+    let expected = match s.num_minutes() {
+        1 => "1m",
+        5 => "5m",
+        60 => "1h",
+        _ => "1d",
+    };
+    if !["1m", "5m", "1h", "1d"].contains(&step) {
+        return Err(ApiError::bad(
+            "paramètre « step » invalide : auto, 1m, 5m, 1h ou 1d",
+        ));
+    }
+    if step != expected {
+        return Err(ApiError::bad(format!(
+            "pas « {step} » non pris en charge pour cette période : utilisez auto ({expected})"
+        )));
+    }
+    Ok(())
+}
+
+pub async fn host_timeline(
+    State(st): State<AppState>,
+    P(ip): P<String>,
+    Q(q): Q<ApiQuery>,
+) -> ApiResult {
+    let ip = host_ip(&ip)?;
+    let p = params(&st, &q)?;
+    check_step(q.step.as_deref(), &p)?;
+    host_query(&st, ip, p, move |c, d, p| host::host_timeline(c, d, p, ip)).await
+}
+
+pub async fn host_peers(
+    State(st): State<AppState>,
+    P(ip): P<String>,
+    Q(q): Q<ApiQuery>,
+) -> ApiResult {
+    let ip = host_ip(&ip)?;
+    let p = params(&st, &q)?;
+    let limit = q.limit.unwrap_or(50);
+    host_query(&st, ip, p, move |c, d, p| {
+        host::host_peers(c, d, p, ip, limit)
+    })
+    .await
+}
+
+pub async fn host_services(
+    State(st): State<AppState>,
+    P(ip): P<String>,
+    Q(q): Q<ApiQuery>,
+) -> ApiResult {
+    let ip = host_ip(&ip)?;
+    let p = params(&st, &q)?;
+    host_query(&st, ip, p, move |c, d, p| host::host_services(c, d, p, ip)).await
+}
+
+pub async fn host_neighbours(
+    State(st): State<AppState>,
+    P(ip): P<String>,
+    Q(q): Q<ApiQuery>,
+) -> ApiResult {
+    let ip = host_ip(&ip)?;
+    let p = params(&st, &q)?;
+    let limit = q.limit.unwrap_or(30);
+    let nets = st.nets.clone();
+    host_query(&st, ip, p, move |c, d, p| {
+        host::host_neighbours(c, d, p, &nets, ip, limit)
+    })
+    .await
+}
+
+pub async fn host_names(
+    State(st): State<AppState>,
+    P(ip): P<String>,
+    Q(q): Q<ApiQuery>,
+) -> ApiResult {
+    let ip = host_ip(&ip)?;
+    let p = params(&st, &q)?;
+    let limit = q.limit;
+    host_query(&st, ip, p, move |c, d, p| {
+        host::host_names(c, d, p, ip, limit)
+    })
+    .await
+}
+
+pub async fn host_alerts(
+    State(st): State<AppState>,
+    P(ip): P<String>,
+    Q(q): Q<ApiQuery>,
+) -> ApiResult {
+    let ip = host_ip(&ip)?;
+    let p = params(&st, &q)?;
+    let limit = q.limit;
+    host_query(&st, ip, p, move |c, d, p| {
+        host::host_alerts(c, d, p, ip, limit)
+    })
+    .await
+}
+
+pub async fn host_files(
+    State(st): State<AppState>,
+    P(ip): P<String>,
+    Q(q): Q<ApiQuery>,
+) -> ApiResult {
+    let ip = host_ip(&ip)?;
+    let p = params(&st, &q)?;
+    let limit = q.limit;
+    host_query(&st, ip, p, move |c, d, p| {
+        host::host_files(c, d, p, ip, limit)
+    })
+    .await
+}
+
+/// Flow table page (JSON) or CSV export (`format=csv`). `dir`, `peer`,
+/// `port` and `proto` are the table's own filters (the web sends no global
+/// filter here), so they are not applied as global filters.
+pub async fn host_flows(
+    State(st): State<AppState>,
+    P(ip): P<String>,
+    Q(q): Q<ApiQuery>,
+) -> ApiResult {
+    let ip = host_ip(&ip)?;
+    let mut p = params(&st, &q)?;
+    p.proto = None;
+    p.port = None;
+    let dir = match q.dir.as_deref() {
+        None => None,
+        Some("out") => Some(Dir::Out),
+        Some("in") => Some(Dir::In),
+        Some("both") => Some(Dir::Both),
+        Some(_) => {
+            return Err(ApiError::bad(
+                "paramètre « dir » invalide : out, in ou both",
+            ));
+        }
+    };
+    let peer = q
+        .peer
+        .as_deref()
+        .map(|s| {
+            crate::net::parse_ip(s)
+                .ok_or_else(|| ApiError::bad("paramètre « peer » invalide : adresse IP attendue"))
+        })
+        .transpose()?;
+    let filter = FlowFilter {
+        dir,
+        peer,
+        port: q.port,
+        proto: q.proto.clone(),
+    };
+    match q.format.as_deref() {
+        None | Some("json") => {
+            let cursor = q.cursor.clone();
+            host_query(&st, ip, p, move |c, d, p| {
+                host::host_flows(c, d, p, ip, &filter, cursor.as_deref(), FLOW_PAGE)
+            })
+            .await
+        }
+        Some("csv") => Ok(super::csv::export(&st, p, ip, filter).await),
+        Some(_) => Err(ApiError::bad("paramètre « format » invalide : json ou csv")),
+    }
+}

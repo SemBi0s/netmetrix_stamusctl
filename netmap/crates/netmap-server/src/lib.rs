@@ -1,3 +1,4 @@
+pub mod api;
 pub mod collector;
 pub mod config;
 pub mod eve;
@@ -6,4 +7,5 @@ pub mod net;
 pub mod oui;
 pub mod query;
 pub mod rollup;
+pub mod server;
 pub mod store;

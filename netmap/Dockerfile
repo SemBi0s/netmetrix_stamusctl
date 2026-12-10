@@ -120,8 +120,7 @@ ENV NETMAP_LISTEN=0.0.0.0:8080 \
 USER 10001:10001
 VOLUME /data
 EXPOSE 8080
-# TODO(Task 9): replace with a binary `netmap --healthcheck` flag and drop the bash dependency.
-# For now: plain HTTP/1.0 request over bash's /dev/tcp (no curl in the image).
+# The binary probes its own /netmap/api/health on NETMAP_LISTEN (exit 0 on HTTP 200); no shell or curl.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD ["bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /netmap/api/health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && head -n1 <&3 | grep -q ' 200 '"]
+  CMD ["/usr/local/bin/netmap", "--healthcheck"]
 ENTRYPOINT ["/usr/local/bin/netmap"]
