@@ -845,7 +845,8 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
     let mut lines = Vec::new();
     let mut bytes = 0;
     let mut oversized = 0;
-    let checkpoint = loop {
+    // `at_eof`: the last read found nothing more (end of the file).
+    let (checkpoint, at_eof) = loop {
         match t.read_available(sh.batch_lines - lines.len(), sh.batch_max_bytes - bytes) {
             Ok(c) => {
                 let empty = c.lines.is_empty() && c.oversized == 0;
@@ -861,7 +862,7 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
                     || bytes >= sh.batch_max_bytes
                     || Instant::now() >= deadline
                 {
-                    break c.checkpoint;
+                    break (c.checkpoint, empty);
                 }
             }
             Err(e) => {
@@ -880,6 +881,7 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
         .store(t.path_present(), Ordering::Relaxed);
     let read_something = !lines.is_empty() || oversized > 0;
     if !read_something && st.committed.as_ref() == Some(&checkpoint) {
+        sh.health.record_caught_up();
         return Tick::Idle;
     }
 
@@ -919,6 +921,9 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
     };
     if !commit(st, sh, batch, newest_live) {
         return Tick::Retry;
+    }
+    if at_eof {
+        sh.health.record_caught_up();
     }
     if read_something {
         Tick::Busy

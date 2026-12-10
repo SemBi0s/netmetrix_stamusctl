@@ -94,7 +94,11 @@ Host page, target ≤ 500 ms (`10.0.0.1` / scanner `10.0.19.100`):
 | `/top-talkers` 7 d | 104 | – | pass |
 
 Ingest lag at a 1 000 lines/s burst (`evegen --rate 1000 --out -` appended to the
-watched file, `/health` polled every second, first 10 s dropped), target ≤ 5 s p95:
+watched file, `/health` polled every second, first 10 s dropped), target ≤ 5 s p95.
+These runs predate the final review's health ruling: they read what is now
+`last_event_age_secs` (now − newest event read). Since then `ingest_lag_secs` is 0
+while the collector is caught up at the end of the file, and the event age otherwise,
+so it can only be lower than the figures below.
 
 | Run | Samples | p50 | p95 | max |
 |---|---|---|---|---|

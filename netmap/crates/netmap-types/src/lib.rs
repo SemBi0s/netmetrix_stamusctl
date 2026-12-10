@@ -253,8 +253,19 @@ pub struct FlowPage {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub struct Health {
+    /// `eve.json` exists at its configured path.
     pub eve_present: bool,
+    /// netmap's own delay: 0 while the collector is caught up (it reached
+    /// the end of `eve.json` within the last 2 s), else now − the newest
+    /// live event read. `None` before any live event.
     pub ingest_lag_secs: Option<f64>,
+    /// now − the newest live event read, of any type (`stats` included):
+    /// how long Suricata has been quiet, not a delay of netmap.
+    #[serde(default)]
+    pub last_event_age_secs: Option<f64>,
+    /// The collector reached the end of `eve.json` within the last 2 s.
+    #[serde(default)]
+    pub caught_up: bool,
     pub events_per_sec: f64,
     pub skipped_lines: u64,
     pub db_bytes: u64,

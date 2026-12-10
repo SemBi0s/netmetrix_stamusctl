@@ -172,7 +172,7 @@ All endpoints take `from`, `to` (RFC 3339 or relative like `-24h`) and optional 
 | `GET /protocols` | breakdown by transport protocol (TCP, UDP, ICMP, IPv6-ICMP, …) and by application protocol (dns, tls, http, smb, …): flows, bytes, hosts. |
 | `GET /ports/{proto}/{port}/talkers?limit=20` | top client → server pairs for one port, with bytes, flows, first/last seen. |
 | `GET /ports/heatmap?limit=12` | flows per time bucket for the top N destination ports (same auto step as the host timeline). |
-| `GET /health` | ingest lag (now − last event ts), events/s, skipped lines, DB size, Parquet size, memory use. |
+| `GET /health` | `eve_present`; `caught_up` (the collector reached the end of `eve.json` within the last 2 s); `ingest_lag_secs` = 0 when caught up, else now − newest event ts; `last_event_age_secs` = now − newest event ts (any type, `stats` included; informational: an idle link writes `stats` every 8 s); events/s, skipped lines, DB size, Parquet size, memory use. The web shows a top-bar chip: « À jour », « Retard d'ingestion : N s » (only above 10 s) or « Aucun eve.json trouvé ». *(Final-review ruling.)* |
 
 Dashboards auto-refresh every 30 s when the time range is relative ("dernière heure"); fixed ranges never refresh.
 

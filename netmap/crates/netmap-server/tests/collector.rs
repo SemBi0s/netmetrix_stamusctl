@@ -425,6 +425,7 @@ async fn missing_file_reports_absent() {
     e.health.eve_present.store(true, Ordering::Relaxed);
     let (tx, h) = e.spawn(None, 10_000);
     wait_for(|| !e.health.snapshot().eve_present).await;
+    assert!(!e.health.snapshot().caught_up, "no eve.json: not caught up");
 
     // A file that appears later is read from its start.
     fs::write(&e.eve, flows(0..2)).unwrap();
@@ -472,7 +473,9 @@ fn empty_health_snapshot() {
     let h = HealthCounters::new(e._dir.path().join("data"));
     let s = h.snapshot();
     assert!(!s.eve_present);
+    assert!(!s.caught_up);
     assert_eq!(s.ingest_lag_secs, None);
+    assert_eq!(s.last_event_age_secs, None);
     assert_eq!(s.events_per_sec, 0.0);
     assert_eq!(s.skipped_lines, 0);
     assert_eq!(s.parquet_bytes, 0);
@@ -638,25 +641,31 @@ async fn batch_byte_budget_caps_and_never_stalls() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ingest_lag_grows_when_nothing_is_read() {
+async fn caught_up_collector_has_no_lag_while_the_event_age_grows() {
     let e = env();
-    // Only a `stats` line (ignored type) from the live sensor, stamped now.
-    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6f%z");
+    // Only a `stats` line (ignored type) from the live sensor, 6 s old:
+    // Suricata is quiet, netmap is not late (review M5).
+    let old = (chrono::Utc::now() - chrono::Duration::seconds(6)).format("%Y-%m-%dT%H:%M:%S%.6f%z");
     fs::write(
         &e.eve,
         format!(
-            "{{\"timestamp\":\"{now}\",\"event_type\":\"stats\",\"host\":\"suricata\",\"stats\":{{}}}}\n"
+            "{{\"timestamp\":\"{old}\",\"event_type\":\"stats\",\"host\":\"suricata\",\"stats\":{{}}}}\n"
         ),
     )
     .unwrap();
     let (tx, h) = e.spawn(Some(StartAt::Beginning), 10_000);
-    wait_for(|| e.health.snapshot().ingest_lag_secs.is_some()).await;
-    let first = e.health.snapshot().ingest_lag_secs.unwrap();
-    assert!(first < 5.0, "stats lines keep the lag low: {first}");
+    wait_for(|| e.health.snapshot().caught_up).await;
+    let s = e.health.snapshot();
+    assert_eq!(s.ingest_lag_secs, Some(0.0), "at the end of the file");
+    let first = s.last_event_age_secs.unwrap();
+    assert!((5.0..10.0).contains(&first), "{first}");
     assert_eq!(e.health.events_total.load(Ordering::Relaxed), 0);
-    // Nothing more is written: the lag keeps growing.
+    // Nothing more is written: the age keeps growing, the lag stays 0.
     tokio::time::sleep(Duration::from_millis(400)).await;
-    let later = e.health.snapshot().ingest_lag_secs.unwrap();
+    let s = e.health.snapshot();
+    assert!(s.caught_up);
+    assert_eq!(s.ingest_lag_secs, Some(0.0));
+    let later = s.last_event_age_secs.unwrap();
     assert!(later >= first + 0.35, "{first} -> {later}");
     tx.send(true).unwrap();
     h.await.unwrap();
@@ -793,9 +802,12 @@ fn future_dated_line_does_not_hide_a_stall() {
     let h = HealthCounters::new(dir.path());
     // Clock skew: a live line one hour ahead.
     h.record_commit(0, Some(chrono::Utc::now() + chrono::Duration::hours(1)));
-    let first = h.snapshot().ingest_lag_secs.unwrap();
+    let first = h.snapshot().last_event_age_secs.unwrap();
     assert!(first < 1.0, "{first}");
     std::thread::sleep(Duration::from_millis(300));
-    let later = h.snapshot().ingest_lag_secs.unwrap();
+    let snap = h.snapshot();
+    assert!(!snap.caught_up);
+    assert_eq!(snap.ingest_lag_secs, snap.last_event_age_secs);
+    let later = snap.last_event_age_secs.unwrap();
     assert!(later >= first + 0.25, "{first} -> {later}");
 }

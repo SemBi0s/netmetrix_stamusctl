@@ -18,6 +18,10 @@ const MAX_EXAMPLE: usize = 200;
 /// Sentinel for "no live line yet" in [`HealthCounters::last_event_ts`].
 const NONE: i64 = i64::MIN;
 
+/// The collector counts as caught up when it reached the end of `eve.json`
+/// this recently (it polls every 250 ms when idle).
+pub const CAUGHT_UP_WINDOW: Duration = Duration::from_secs(2);
+
 /// Counters updated by the collector, read by the API. Plain atomics except
 /// the rate window and the parse-error example; [`HealthCounters::snapshot`]
 /// never touches the store (nor its lock).
@@ -27,9 +31,9 @@ pub struct HealthCounters {
     /// Timestamp (µs since epoch) of the newest committed line from the live
     /// sensor, of any event type (`stats` included, every 8 s on ClearNDR).
     pub last_event_ts: AtomicI64,
-    /// Diagnostic: commit time minus the newest live timestamp of the last
-    /// batch that had one, in ms.
-    pub last_commit_lag_ms: AtomicU64,
+    /// When the collector last reached the end of `eve.json`, everything
+    /// before it committed.
+    at_eof: Mutex<Option<Instant>>,
     /// Events committed to the store (all datasets).
     pub events_total: AtomicU64,
     /// Lines skipped: unparsable, or longer than the line limit.
@@ -48,7 +52,7 @@ impl HealthCounters {
         HealthCounters {
             eve_present: AtomicBool::new(false),
             last_event_ts: AtomicI64::new(NONE),
-            last_commit_lag_ms: AtomicU64::new(0),
+            at_eof: Mutex::new(None),
             events_total: AtomicU64::new(0),
             skipped_lines: AtomicU64::new(0),
             last_skip: Mutex::new(None),
@@ -81,14 +85,11 @@ impl HealthCounters {
     pub fn record_commit(&self, events: u64, newest_live: Option<DateTime<Utc>>) {
         self.events_total.fetch_add(events, Ordering::Relaxed);
         if let Some(ts) = newest_live {
-            // A future-dated line (clock skew) would pin the lag at 0 and
+            // A future-dated line (clock skew) would pin the age at 0 and
             // hide a later stall: count it as read now.
-            let now = Utc::now();
-            let ts = ts.min(now);
+            let ts = ts.min(Utc::now());
             self.last_event_ts
                 .fetch_max(ts.timestamp_micros(), Ordering::Relaxed);
-            let lag = (now - ts).num_milliseconds().max(0) as u64;
-            self.last_commit_lag_ms.store(lag, Ordering::Relaxed);
         }
         if events > 0 {
             let mut r = lock(&self.rate);
@@ -96,6 +97,21 @@ impl HealthCounters {
             r.push_back((t, events));
             trim(&mut r, t);
         }
+    }
+
+    /// The collector read up to the end of `eve.json` and committed it all.
+    pub fn record_caught_up(&self) {
+        self.record_caught_up_at(Instant::now());
+    }
+
+    /// [`HealthCounters::record_caught_up`] at a given instant (tests).
+    pub fn record_caught_up_at(&self, at: Instant) {
+        *lock(&self.at_eof) = Some(at);
+    }
+
+    fn caught_up(&self) -> bool {
+        self.eve_present.load(Ordering::Relaxed)
+            && lock(&self.at_eof).is_some_and(|t| t.elapsed() <= CAUGHT_UP_WINDOW)
     }
 
     fn events_per_sec(&self) -> f64 {
@@ -111,9 +127,9 @@ impl HealthCounters {
         total as f64 / span
     }
 
-    /// Ingest lag as the spec defines it for `/health`: now − the newest live line committed. It
-    /// keeps growing while nothing is read, so a stalled collector shows.
-    fn ingest_lag_secs(&self) -> Option<f64> {
+    /// now − the newest live line committed. It keeps growing while
+    /// nothing is read, whether Suricata is quiet or the collector stalled.
+    fn last_event_age_secs(&self) -> Option<f64> {
         let last = self.last_event_ts.load(Ordering::Relaxed);
         if last == NONE {
             return None;
@@ -125,9 +141,15 @@ impl HealthCounters {
     pub fn snapshot(&self) -> Health {
         let db = self.data_dir.join("netmap.duckdb");
         let wal = self.data_dir.join("netmap.duckdb.wal");
+        let caught_up = self.caught_up();
+        let age = self.last_event_age_secs();
         Health {
             eve_present: self.eve_present.load(Ordering::Relaxed),
-            ingest_lag_secs: self.ingest_lag_secs(),
+            // Caught up: nothing is waiting to be read, whatever the age of
+            // the last line (an idle link writes a `stats` line every 8 s).
+            ingest_lag_secs: if caught_up { Some(0.0) } else { age },
+            last_event_age_secs: age,
+            caught_up,
             events_per_sec: self.events_per_sec(),
             skipped_lines: self.skipped_lines.load(Ordering::Relaxed),
             db_bytes: file_len(&db) + file_len(&wal),
@@ -202,6 +224,34 @@ fn rss_bytes() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lag_is_zero_only_while_caught_up() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let h = HealthCounters::new(dir.path());
+        h.eve_present.store(true, Ordering::Relaxed);
+        h.record_commit(0, Some(Utc::now() - chrono::Duration::seconds(20)));
+        // Never at the end of the file yet: the lag is the event's age.
+        let s = h.snapshot();
+        assert!(!s.caught_up);
+        let lag = s.ingest_lag_secs.unwrap();
+        assert!((19.0..30.0).contains(&lag), "{lag}");
+        // At the end of the file: nothing waits, the lag is 0, the age stays.
+        h.record_caught_up();
+        let s = h.snapshot();
+        assert!(s.caught_up);
+        assert_eq!(s.ingest_lag_secs, Some(0.0));
+        assert!(s.last_event_age_secs.unwrap() >= 19.0);
+        // The end of the file was last reached long ago: a stall shows.
+        h.record_caught_up_at(Instant::now() - CAUGHT_UP_WINDOW - Duration::from_millis(100));
+        let s = h.snapshot();
+        assert!(!s.caught_up);
+        assert!(s.ingest_lag_secs.unwrap() >= 19.0);
+        // No eve.json: never caught up.
+        h.record_caught_up();
+        h.eve_present.store(false, Ordering::Relaxed);
+        assert!(!h.snapshot().caught_up);
+    }
 
     #[test]
     fn example_is_truncated_on_a_char_boundary() {
