@@ -185,7 +185,7 @@ Dashboards auto-refresh every 30 s when the time range is relative ("dernière h
 - `tokens.css` vendored from the artifact (version recorded in `VERSION`), with the font families overridden:
   - `--font-display: 'Aptos Display', 'Aptos', 'Segoe UI', system-ui, sans-serif`
   - `--font-body: 'Aptos', 'Segoe UI', system-ui, sans-serif`
-  - `--font-mono: 'Aptos Mono', 'JetBrains Mono', ui-monospace, monospace` (JetBrains Mono, OFL, is embedded as the fallback so numbers stay monospaced everywhere).
+  - `--font-mono: 'Aptos Mono', 'JetBrains Mono', ui-monospace, monospace`. No font file is shipped (font ruling): JetBrains Mono is used when installed, else the system monospace font, so numbers stay monospaced everywhere.
   - Sora and Manrope files are not shipped.
 - The 8 components re-implemented as Leptos components with the same names, props and look as the React originals: `Button`, `Badge`, `Card`, `MetricStat`, `StatusDot`, `Input`, `Switch`, `Tabs`, each with its CSS in `nmx-ds/styles/` built on the tokens.
 - A visual check page (`/netmap/_ds`, dev builds only) shows every component and variant, to compare side by side with the artifact's previews.
