@@ -879,7 +879,8 @@ fn archive_next_converges_one_part_per_call() {
         flow(y, 1),
         flow(y - Duration::days(1), 2),
         dns("live", y),
-        flow(t("2026-12-09T10:00:00Z"), 3),
+        // Today by the wall clock (archiving below uses it): stays hot.
+        flow(Utc::now(), 3),
         flow_in(
             "r.pcap",
             "10.0.0.5",
