@@ -1,5 +1,6 @@
 pub mod common;
 pub mod datasets;
+pub mod health;
 pub mod range;
 pub mod search;
 pub mod side_panel;

@@ -44,7 +44,14 @@ pub enum Class {
     Failed,
 }
 
-/// Pure response classification. `content_type` is `None` when the body type is irrelevant (DELETE).
+/// The content type [`classify`] checks: always for JSON requests; for the
+/// others (DELETE, answered 204 without a body) only when the answer has
+/// one, so a login page served in place of the 204 is caught.
+pub fn checked_type(want_json: bool, ct: &str) -> Option<&str> {
+    (want_json || !ct.is_empty()).then_some(ct)
+}
+
+/// Pure response classification. `content_type` is `None` when the body type is irrelevant.
 pub fn classify(
     status: u16,
     redirected: bool,
@@ -111,7 +118,7 @@ async fn check(resp: &Response, want_json: bool) -> Result<(), ApiError> {
         resp.status(),
         resp.redirected(),
         &resp.url(),
-        want_json.then_some(ct.as_str()),
+        checked_type(want_json, &ct),
     ) {
         Class::Ok => Ok(()),
         Class::Unauthenticated => {
@@ -206,6 +213,20 @@ mod tests {
         assert_eq!(
             classify(200, true, "https://h/netmap/api/x", json),
             Class::Ok
+        );
+    }
+
+    #[test]
+    fn a_delete_answered_by_the_login_page_is_auth_loss() {
+        // nginx turns a logged-out DELETE into a GET of the login page:
+        // 200 text/html, never a success (review M1).
+        let html = checked_type(false, "text/html; charset=utf-8");
+        assert_eq!(classify(200, false, "", html), Class::Unauthenticated);
+        assert_eq!(classify(204, false, "", checked_type(false, "")), Class::Ok);
+        assert_eq!(checked_type(true, ""), Some(""));
+        assert_eq!(
+            classify(200, false, "", checked_type(true, "")),
+            Class::Unauthenticated
         );
     }
 

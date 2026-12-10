@@ -5,7 +5,7 @@ use super::{More, Res, host_click, link_state, loaded, raw_line};
 use crate::api;
 use crate::i18n::fmt_count;
 use crate::pages::host_vm::{self as vm, FlowsList, Load};
-use crate::shell::use_app;
+use crate::shell::{health, use_app};
 use crate::state::FlowDir;
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
@@ -136,6 +136,26 @@ pub fn FlowsCard(
         ("Octets →/←", true),
         ("État", false),
     ];
+    // The export is a plain link (the browser streams the file); a lost
+    // session would save the login page as the CSV. Check the session
+    // first, then click the link again, this time letting it through.
+    let csv_link = NodeRef::<leptos::html::A>::new();
+    let csv_checked = StoredValue::new(false);
+    let csv_click = move |ev: leptos::ev::MouseEvent| {
+        if csv_checked.get_value() {
+            csv_checked.set_value(false);
+            return;
+        }
+        ev.prevent_default();
+        health::fetch_health(Box::new(move |r| {
+            if health::session_alive(&r)
+                && let Some(a) = csv_link.get_untracked()
+            {
+                csv_checked.set_value(true);
+                a.click();
+            }
+        }));
+    };
     let fs = link_state();
     let html = Signal::derive(move || {
         let st = fs.get();
@@ -166,7 +186,8 @@ pub fn FlowsCard(
             <Input label="Pair" placeholder="Adresse IP" value=peer error=peer_err />
             <Input label="Port" placeholder="443" value=port error=port_err />
             <Input label="Protocole" placeholder="TCP" value=proto />
-            <a class="nmx-btn nmx-btn--outline nmx-btn--sm flows-tools__csv" href=csv download="flux.csv">
+            <a class="nmx-btn nmx-btn--outline nmx-btn--sm flows-tools__csv" href=csv download="flux.csv"
+                node_ref=csv_link on:click=csv_click>
                 "Exporter CSV"
             </a>
         </div>

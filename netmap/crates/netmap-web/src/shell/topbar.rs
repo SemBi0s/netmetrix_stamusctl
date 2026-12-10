@@ -1,6 +1,6 @@
 use super::{
-    datasets::DatasetPicker, range::RangeChips, relative_path, search::SearchBox,
-    theme::ThemeSwitch, use_app,
+    datasets::DatasetPicker, health::HealthChip, range::RangeChips, relative_path,
+    search::SearchBox, theme::ThemeSwitch, use_app,
 };
 use crate::state::LIVE;
 use leptos::prelude::*;
@@ -116,6 +116,8 @@ pub fn TopBar() -> impl IntoView {
                             view! { <Badge tone=Tone::Info>{format!("Rejeu : {name}")}</Badge> }
                         })
                 }}
+                <div class="topbar__spacer"></div>
+                <HealthChip />
             </div>
         </header>
     }
