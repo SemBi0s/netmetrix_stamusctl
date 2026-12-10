@@ -11,7 +11,7 @@
 //! | `NETMAP_RETENTION_MINUTE_DAYS` | 7 |
 //! | `NETMAP_RETENTION_HOUR_DAYS` | 365 |
 //! | `NETMAP_RETENTION_REPLAY_DAYS` | 30 |
-//! | `NETMAP_DUCKDB_MEMORY_LIMIT` (or the template's `NETMAP_MEMORY_LIMIT`) | `256MB` |
+//! | `NETMAP_DUCKDB_MEMORY_LIMIT` (or the template's `NETMAP_MEMORY_LIMIT`) | `512MB` |
 //! | `NETMAP_GRAPH_MAX_EDGES` | 2500 |
 //! | `NETMAP_BACKFILL` | `false` |
 //! | `NETMAP_LISTEN` | `0.0.0.0:8080` |
@@ -21,13 +21,15 @@
 //! Logging verbosity follows `RUST_LOG` (default `info`). An empty variable
 //! counts as unset.
 //!
-//! `NETMAP_DUCKDB_MEMORY_LIMIT` is DuckDB's `memory_limit`: its buffer
-//! cache keeps blocks up to it after queries. When both names are set, the
-//! DuckDB-specific one wins. Most of the idle RSS after use was freed
-//! memory kept by glibc, though: see `server::MMAP_THRESHOLD`.
-//! `NETMAP_GRAPH_MAX_EDGES` caps the
-//! edges of `/graph` (top by bytes; fold edges and each node's heaviest are
-//! kept); its answers are cached for 30 s (`api::graph_cache`).
+//! `NETMAP_DUCKDB_MEMORY_LIMIT` is DuckDB's `memory_limit` (when both names
+//! are set, the DuckDB-specific one wins). The idle RSS after use was not
+//! its buffer cache but freed memory kept by glibc (see
+//! `server::MMAP_THRESHOLD`): with that fixed the container idles at
+//! ~190 MiB after use at 512MB, while 256MB or 384MB made the 7-day
+//! `/networks` spill and double to ~1.9 s (Task 19b), so 512MB stays.
+//! `NETMAP_GRAPH_MAX_EDGES` caps the edges of `/graph` (top by bytes; fold
+//! edges and each node's heaviest are kept); its answers are cached for
+//! 30 s (`api::graph_cache`).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -45,7 +47,7 @@ pub const DEFAULT_DATA_DIR: &str = "/data";
 /// Suricata's default `HOME_NET` (spec §5.2).
 pub const DEFAULT_HOMENET: &str = "192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
 pub const DEFAULT_LIVE_SENSOR: &str = "suricata";
-pub const DEFAULT_MEMORY_LIMIT: &str = "256MB";
+pub const DEFAULT_MEMORY_LIMIT: &str = "512MB";
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
 /// DuckDB worker threads (spec §5.2; not configurable).
 pub const DUCKDB_THREADS: u32 = 2;
@@ -168,7 +170,7 @@ fn check_memory_limit(k: &str, v: &str) -> Result<()> {
     let digits = v.chars().take_while(char::is_ascii_digit).count();
     let unit = v[digits..].trim_start();
     if digits == 0 || unit.is_empty() || !unit.chars().all(|c| c.is_ascii_alphabetic()) {
-        bail!("{k}={v:?}: expected a size such as 256MB");
+        bail!("{k}={v:?}: expected a size such as 512MB");
     }
     Ok(())
 }

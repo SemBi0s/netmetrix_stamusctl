@@ -1223,7 +1223,7 @@ fn config_defaults_and_overrides() {
         ),
         (30, 7, 365, 30)
     );
-    assert_eq!(c.memory_limit, "256MB");
+    assert_eq!(c.memory_limit, "512MB");
     assert_eq!(c.graph_max_edges, 2500);
     assert_eq!(c.threads, 2);
     assert!(!c.backfill);

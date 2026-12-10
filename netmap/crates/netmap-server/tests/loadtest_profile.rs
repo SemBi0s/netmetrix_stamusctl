@@ -17,7 +17,7 @@ fn profile_real_store() {
     let dir = PathBuf::from(std::env::var("NETMAP_PROFILE_DIR").expect("NETMAP_PROFILE_DIR"));
     let store = Store::open(&StoreConfig {
         data_dir: dir.clone(),
-        memory_limit: "256MB".into(),
+        memory_limit: "512MB".into(),
         threads: 2,
     })
     .unwrap();
