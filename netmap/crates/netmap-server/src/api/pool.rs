@@ -71,8 +71,10 @@ impl Cancel {
     /// (DuckDB may clear the flag when a statement starts), or between two
     /// statements of one closure, is not lost.
     pub fn cancel(&self) {
-        self.0.cancelled.store(true, Ordering::SeqCst);
-        if !self.interrupt_running() {
+        // Only the first cancel starts the retry loop; later ones (the
+        // export's deadline timer, then its body drop) interrupt once.
+        let again = self.0.cancelled.swap(true, Ordering::SeqCst);
+        if !self.interrupt_running() || again {
             return;
         }
         let me = self.clone();
