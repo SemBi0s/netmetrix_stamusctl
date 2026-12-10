@@ -49,6 +49,11 @@ pub struct Store {
     /// Parts unlisted by retention/`delete_dataset`, unlinked at the next
     /// maintenance call (lost on exit: the open-time cleanup removes them).
     pending_unlink: Vec<String>,
+    /// Archive parts `(table, dataset, day)` whose export failed, with the
+    /// time they may be tried again; skipped until then so one bad part
+    /// never blocks the others (see `archive`).
+    failed_parts:
+        std::collections::HashMap<(String, String, String), chrono::DateTime<chrono::Utc>>,
 }
 
 impl Store {
@@ -82,6 +87,7 @@ impl Store {
             conn,
             data_dir: cfg.data_dir.clone(),
             pending_unlink: Vec::new(),
+            failed_parts: std::collections::HashMap::new(),
         })
     }
 

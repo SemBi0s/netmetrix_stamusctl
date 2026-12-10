@@ -50,6 +50,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use duckdb::types::Value;
 use duckdb::{Connection, params};
+use tracing::{error, info};
 
 use super::{Store, ts};
 
@@ -57,6 +58,8 @@ use super::{Store, ts};
 const GRACE: TimeDelta = TimeDelta::minutes(10);
 /// A replay with no new event for this long is sealed to Parquet.
 const REPLAY_IDLE: TimeDelta = TimeDelta::minutes(10);
+/// A part whose export failed is skipped for this long, then tried again.
+pub const PART_RETRY: TimeDelta = TimeDelta::minutes(10);
 /// `hosts` / `host_names` rows unseen for this many days are dropped.
 pub const HOST_RETENTION_DAYS: i64 = 365;
 
@@ -482,22 +485,31 @@ fn fsync_dir(dir: &Path) {
     }
 }
 
-/// Oldest hot day of `dataset` in `table`, optionally only days `< before`.
-fn first_day(
+/// Hot days of `dataset` in `table`, oldest first, optionally only days
+/// `< before`.
+fn hot_days(
     conn: &Connection,
     table: &str,
     dataset: &str,
     before: Option<&str>,
-) -> Result<Option<String>> {
-    let day = conn.query_row(
-        &format!(
-            "SELECT min(day)::VARCHAR FROM {table} WHERE dataset = ? \
-             AND (?::DATE IS NULL OR day < ?::DATE)"
-        ),
-        params![dataset, before, before],
-        |r| r.get(0),
-    )?;
-    Ok(day)
+) -> Result<Vec<String>> {
+    let days = conn
+        .prepare(&format!(
+            "SELECT DISTINCT day::VARCHAR AS d FROM {table} WHERE dataset = ? \
+             AND (?::DATE IS NULL OR day < ?::DATE) ORDER BY d"
+        ))?
+        .query_map(params![dataset, before, before], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(days)
+}
+
+/// What [`Store::next_part`] did.
+enum Step {
+    /// A part was archived, or its failure recorded.
+    Did,
+    /// Nothing to archive, but parts that failed are waiting for a retry.
+    Waiting,
+    Nothing,
 }
 
 impl Store {
@@ -536,13 +548,10 @@ impl Store {
 
     fn next_live(&mut self, now: DateTime<Utc>) -> Result<bool> {
         let cutoff = (now - GRACE).date_naive().to_string();
-        for t in TABLES {
-            if let Some(day) = first_day(&self.conn, t.name, "live", Some(&cutoff))? {
-                self.archive_part(t, "live", &day)?;
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(matches!(
+            self.next_part("live", Some(&cutoff), now)?,
+            Step::Did
+        ))
     }
 
     fn next_replay(&mut self, now: DateTime<Utc>) -> Result<bool> {
@@ -554,20 +563,69 @@ impl Store {
             )?
             .query_map([ts(now - REPLAY_IDLE)], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
-        if let Some(id) = ids.into_iter().next() {
-            for t in TABLES {
-                if let Some(day) = first_day(&self.conn, t.name, &id, None)? {
-                    self.archive_part(t, &id, &day)?;
+        for id in ids {
+            match self.next_part(&id, None, now)? {
+                Step::Did => return Ok(true),
+                // Not sealed while a part is still hot: the next replay.
+                Step::Waiting => continue,
+                Step::Nothing => {
+                    self.conn.execute(
+                        "UPDATE datasets SET sealed_at = ? WHERE id = ? AND sealed_at IS NULL",
+                        params![ts(now), id],
+                    )?;
                     return Ok(true);
                 }
             }
-            self.conn.execute(
-                "UPDATE datasets SET sealed_at = ? WHERE id = ? AND sealed_at IS NULL",
-                params![ts(now), id],
-            )?;
-            return Ok(true);
         }
         Ok(false)
+    }
+
+    /// Archives the oldest hot part of `dataset` (days `< before`), skipping
+    /// parts that failed less than [`PART_RETRY`] ago. A failing part is
+    /// logged and skipped, so it never blocks the parts after it (nor the
+    /// hot file's size); it is tried again once its delay has passed.
+    fn next_part(
+        &mut self,
+        dataset: &str,
+        before: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Step> {
+        let mut waiting = false;
+        for t in TABLES {
+            for day in hot_days(&self.conn, t.name, dataset, before)? {
+                let k = (t.name.to_owned(), dataset.to_owned(), day.clone());
+                if self.failed_parts.get(&k).is_some_and(|at| now < *at) {
+                    waiting = true;
+                    continue;
+                }
+                match self.archive_part(t, dataset, &day) {
+                    Ok(()) => {
+                        if self.failed_parts.remove(&k).is_some() {
+                            info!(
+                                table = t.name,
+                                dataset, day, "archive part retried successfully"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        error!(
+                            table = t.name,
+                            dataset,
+                            day,
+                            "archiving a part failed: {e:#}; skipped, retried in {} min",
+                            PART_RETRY.num_minutes()
+                        );
+                        self.failed_parts.insert(k, now + PART_RETRY);
+                    }
+                }
+                return Ok(Step::Did);
+            }
+        }
+        Ok(if waiting {
+            Step::Waiting
+        } else {
+            Step::Nothing
+        })
     }
 
     /// Deletes live days older than each table's window, replays imported
@@ -649,6 +707,7 @@ impl Store {
     }
 
     fn unlist_dataset(&mut self, id: &str) -> Result<()> {
+        self.failed_parts.retain(|(_, ds, _), _| ds != id);
         let tx = self.conn.transaction()?;
         let files: Vec<String> = tx
             .prepare("SELECT file FROM archive_parts WHERE dataset = ?")?

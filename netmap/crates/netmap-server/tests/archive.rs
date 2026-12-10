@@ -1040,3 +1040,45 @@ fn listed_part_missing_at_open_is_forgotten() {
         1
     );
 }
+
+#[test]
+fn a_failing_part_is_skipped_then_retried() {
+    // One part that cannot be exported must not block the parts after it,
+    // and is tried again later (review M8c).
+    let dir = TempDir::new().unwrap();
+    let mut s = open(&dir);
+    let y = t("2026-12-08T10:00:00Z");
+    s.write_batch(&batch(vec![flow(y - Duration::days(1), 1), flow(y, 2)]))
+        .unwrap();
+    // A file where the 2026-12-07 flows part directory must go.
+    let blocker = dir.path().join("flows/dataset=live/day=2026-12-07");
+    std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+    std::fs::write(&blocker, b"").unwrap();
+    let drain = |s: &mut Store, at: DateTime<Utc>| {
+        for _ in 0..100 {
+            if !s.archive_next(at).unwrap() {
+                return;
+            }
+        }
+        panic!("archive_next does not converge");
+    };
+    let flows_day = |s: &Store, day: &str| {
+        count_p(
+            s,
+            "SELECT count(*) FROM archive_parts WHERE table_name = 'flows' AND day = ?::DATE",
+            day,
+        )
+    };
+    drain(&mut s, now());
+    assert_eq!(flows_day(&s, "2026-12-07"), 0, "the bad part stays hot");
+    assert_eq!(flows_day(&s, "2026-12-08"), 1, "the next day is archived");
+    assert_eq!(count(&s, "SELECT count(*) FROM flows"), 1);
+    // The cause goes away: not retried before its delay, then archived.
+    std::fs::remove_file(&blocker).unwrap();
+    drain(&mut s, now() + Duration::minutes(5));
+    assert_eq!(flows_day(&s, "2026-12-07"), 0);
+    drain(&mut s, now() + Duration::minutes(11));
+    assert_eq!(flows_day(&s, "2026-12-07"), 1);
+    assert_eq!(count(&s, "SELECT count(*) FROM flows"), 0);
+    assert_eq!(count(&s, "SELECT count(*) FROM v_flows"), 2);
+}
