@@ -3,7 +3,8 @@
 Date: 2026-12-10. Branch `feat/netmap`. Machine: WSL2, 16 vCPU, 15 GiB RAM, ext4 disk.
 Server: `cargo build --release -p netmap-server` on the host, then the
 `netmap:dev` image (distroless) for a confirmation subset. DuckDB defaults:
-`memory_limit=512MB`, `threads=2`.
+`memory_limit=512MB`, `threads=2`. Task 19b (graph edge cap, graph cache,
+idle RSS) re-ran the 7-day set: see "Task 19b" below.
 
 ## Data
 
@@ -127,6 +128,83 @@ Resources (`docker stats`, container on the 7-day store):
 After queries, the DuckDB buffer manager keeps cached blocks up to
 `memory_limit` (512 MB), so idle RSS stays high until the process restarts.
 
+## Task 19b: graph edge cap, graph cache, idle RSS
+
+Same machine, a fresh 7-day set (same `evegen` command, `--seed 7`, ending at
+generation time, same named networks), the `measure.py` keep-alive client of
+run D. "Before" is the Task 19 binary (`c65bedc`) on this store in this
+session (a slower phase than run D). Changes, in order:
+
+1. `/graph` keeps at most `NETMAP_GRAPH_MAX_EDGES` edges (default 2 500): the
+   heaviest by bytes (ties on `src`, `dst`), plus every edge touching a fold
+   and the heaviest edge of every node. The answer carries `edges_total` and
+   `edges_truncated`; the graph card shows "2 500 liens les plus volumineux
+   affichés sur 19 571". Done in Rust after aggregation: a phase timing of the
+   7-day graph gave SQL ~820 ms, Rust ~160 ms, so moving the cap into SQL
+   could not reach 1 s, and the edge-level cap needs the whole aggregate.
+2. `/graph` answers are cached 30 s in process, keyed by dataset, window
+   rounded out to whole minutes (the query runs on that window), filters,
+   limit and edge cap. A dataset delete clears the cache. Chosen over a
+   day-grain rollup: simpler, and evegen conversations barely compress from
+   minute to hour grain, so a day grain would gain little.
+3. Idle RSS: most of it was not DuckDB's buffer cache but glibc keeping the
+   large freed query buffers in its arenas. The server now fixes the mmap
+   threshold at 1 MiB at startup (`mallopt`) and calls `malloc_trim` after each
+   maintenance tick. `memory_limit` stays 512MB: 256MB or 384MB did not lower
+   the idle RSS further but made the 7-day `/networks` spill (container: 1.0 s
+   to 1.9 s). It is now `NETMAP_DUCKDB_MEMORY_LIMIT` (`NETMAP_MEMORY_LIMIT`
+   still works; the new name wins).
+
+Graph p95 / median / max in ms; the max is the cache miss (cold query):
+
+| Graph | Before | Cap only (no cache) | Final, host | Final, container |
+|---|---|---|---|---|
+| 24 h, p95 | 685 | 357 | **24** | **15** |
+| 24 h, median | 474 | 294 | 5 | 9 |
+| 24 h, miss (max) | 773 | 363 | 229 | 242 |
+| 24 h, body | 2 027 845 B | 305 853 B | 305 622 B | 305 435 B |
+| 7 d, p95 | 1 407 (20 req.) | 1 117 (20 req.) | **12** | **35** |
+| 7 d, median | 1 212 | 1 042 | 5 | 9 |
+| 7 d, miss (max) | 1 407 | 1 117 | 873 | 945 |
+| 7 d, body | 3 375 899 B | 311 351 B | 311 294 B | 311 294 B |
+
+The 24 h answer kept 2 500 of 19 571–20 283 edges, among 302 nodes.
+With 50 requests a run sees two or three misses (one per 30 s), so the p95
+is a cache hit; a first load still costs the miss column: 0.23–0.36 s for
+24 h, 0.87–1.17 s for 7 days.
+
+No regression elsewhere (final host run, p95 ms): every 24 h dashboard and
+port endpoint 4–194 (`/networks` 194, `ports dst` 172, `paths` 155); host
+pages ≤ 151 (flows first page 118 / 151); full CSV body 564 (26 MB) / 171. Container: 24 h
+dashboards 15–360 in a noisier phase (`ports dst` 360, `networks` 316 and
+Serveurs 321, against 252/247/207 on the host minutes before), host pages
+≤ 240. 7-day `/networks`: 1 047 on the host, 971 in the container (Task 19:
+606, faster phase); 7-day `/top-talkers` 86 / 99.
+
+Resident memory (host `ps` RSS, container `docker stats`):
+
+| State | Before (512MB) | 256MB | 256MB, `MALLOC_ARENA_MAX=2` | Final (512MB, mmap 1 MiB + trim) |
+|---|---|---|---|---|
+| Host, idle after start | 120 MiB | 120 MiB | 120 MiB | 135 MiB |
+| Host, idle 60 s after the full run | **389 MiB** | **399 MiB** | 266 MiB | **271 MiB** |
+| Container, idle after start | 147 MiB (Task 19) | – | – | 96 MiB |
+| Container, idle 70–130 s after the full run | 418–484 MiB (Task 19) | – | – | **223 MiB** |
+
+`MALLOC_ARENA_MAX=2` saved as much but slowed `/networks` from ~250 to
+400–490 ms in A/B runs; the fixed mmap threshold did not (268 ms in A/B).
+The < 150 MB idle budget of spec §6 still holds only before the first
+queries; after use it is ~220–270 MiB, below the 300 MiB of the Task 19b
+ruling.
+
+Backfill of the 7-day set (15.1 M lines, host binary, final code): 466 s,
+peak RSS (`VmHWM`) **664 MiB** (Task 19: 644 MiB). Not redesigned (ruling).
+
+Tests and gates: `query_dashboards` 19, `api` 30, `query_host` 17,
+`query_ports` 9, server lib 19, web unit 230; clippy `-D warnings` native and
+wasm32 clean; fmt clean; web bundle 595 345 B gzip (< 600 000). Playwright
+smoke on the rebuilt `netmap:dev`: 9/9 passed; both fold nodes are labelled
+in `graphe-light.png` / `graphe-dark.png`.
+
 ## Benches (`#[ignore]`, release, `--test-threads=1`, slow machine phase)
 
 | Bench | Result |
@@ -161,26 +239,23 @@ Graph SQL went from 232 to 118 ms and the /24 drill-down from 338 to 140 ms
 (harness medians, 1-day store). The responses are unchanged: 302 nodes and
 20 096 edges, byte-identical size.
 
-## Remaining misses (not fixed: each needs a design decision)
+## Remaining misses
 
-1. **24 h graph p95 415–554 ms** (median ~300–475 depending on the machine phase).
-   On this data the hour rollups barely compress: conv_1h has ~27 k rows/h
-   against 36 k in conv_1m, so a 24 h graph reads ~611 k rows. The answer
-   holds 20 096 edges among 302 nodes (2 MB of JSON), which also draws as a
-   hairball. Options:
-   - (a) cap the edges, e.g. the top 2 000–3 000 by bytes plus the fold edges;
-   - (b) a day-grain conversation rollup;
-   - (c) a short-TTL response cache keyed on minute-truncated bounds.
-2. **7-day graph p95 1.2 s (host binary), 1.8 s (container).** Hour grain over
-   7 days is ~4.5 M rows; same options (a) and (b).
-3. **Idle RSS after use ~420–480 MiB** (DuckDB buffer cache). Options: a lower
-   default `memory_limit`, or `PRAGMA` cache trimming when idle.
-4. **Peak RSS 644 MiB during a 7-day backfill** (not in live operation: the
-   burst peaks at 469 MiB).
+Items 1–3 were the Task 19 misses; Task 19b addressed them (see above).
+
+1. ~~24 h graph p95 415–554 ms~~: 15–24 ms with the edge cap and the 30 s
+   cache; a cold load (cache miss) takes 0.23–0.36 s.
+2. ~~7-day graph p95 1.2 s (host), 1.8 s (container)~~: 12–35 ms with the
+   cache; a cold load still takes 0.87–1.17 s. If cold 7-day loads matter, the
+   next step is a day-grain conversation rollup.
+3. ~~Idle RSS after use ~420–480 MiB~~: 223 MiB (container), 271 MiB (host).
+4. **Peak RSS 644–664 MiB during a 7-day backfill** (not in live operation:
+   the burst peaks at 469 MiB). Reported, not redesigned.
 5. **Disk 13.9 % right after a 7-day backfill**: the file keeps its high-water
-   mark. About 10 % in live operation, by estimate (see above). Option: a
-   one-off `COPY FROM DATABASE` compaction after a backfill.
-6. CSV export of the top host's full day (28 MB) takes 1.0–1.9 s to
+   mark. About 10 % in live operation, by estimate (see above). Known, not in
+   scope: a one-off `COPY FROM DATABASE` compaction after a backfill would fix
+   it.
+6. CSV export of the top host's full day (28 MB) takes 0.6–1.9 s to
    download. The first byte arrives in under 430 ms.
 
 Endpoints marked marginal are under 300 ms in run C and 305–366 ms in run D,
