@@ -144,3 +144,41 @@ fn schema_applies_twice() {
         .unwrap();
     assert_eq!(n, 1);
 }
+
+#[test]
+fn zero_floors_are_accepted() {
+    let d = settings::env_defaults(&env_of(&[
+        ("NETMAP_BASELINE_SPIKE_FLOOR_BYTES", "0"),
+        ("NETMAP_BASELINE_SPIKE_FLOOR_FLOWS", "0"),
+    ]))
+    .unwrap();
+    assert_eq!((d.spike_floor_bytes, d.spike_floor_flows), (0, 0));
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(&cfg(&dir)).unwrap();
+    let conn = store.reader().unwrap();
+    let v = settings::save(
+        &conn,
+        &json!({"spike_floor_bytes": 0, "spike_floor_flows": 0}),
+        &defaults(),
+    )
+    .unwrap();
+    assert_eq!(
+        (v.values.spike_floor_bytes, v.values.spike_floor_flows),
+        (0, 0)
+    );
+}
+
+#[test]
+fn type_errors_are_french() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(&cfg(&dir)).unwrap();
+    let conn = store.reader().unwrap();
+    let e = settings::save(&conn, &json!({"spike_factor": "x"}), &defaults()).unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "Valeur invalide pour spike_factor : nombre attendu."
+    );
+    let e = settings::save(&conn, &json!({"enabled": {"foo": true}}), &defaults()).unwrap_err();
+    assert_eq!(e.to_string(), "Type d'alerte inconnu : foo");
+    assert!(settings::load(&conn, &defaults()).unwrap().saved.is_empty());
+}

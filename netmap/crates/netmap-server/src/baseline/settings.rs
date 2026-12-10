@@ -139,24 +139,9 @@ pub fn validate(s: &BaselineSettings) -> Result<(), String> {
         "1,5",
         "20",
     )?;
-    range(
-        s.spike_floor_bytes >= 1,
-        "Plancher d'octets d'un pic",
-        "1",
-        "2^64",
-    )?;
-    range(
-        s.spike_floor_flows >= 1,
-        "Plancher de flux d'un pic",
-        "1",
-        "2^64",
-    )?;
-    range(
-        s.silence_min_flows >= 1,
-        "Flux minimum avant un silence",
-        "1",
-        "2^64",
-    )?;
+    if s.silence_min_flows < 1 {
+        return Err("Flux minimum avant un silence : valeur attendue d'au moins 1.".into());
+    }
     range(
         (5..=10_000).contains(&s.scan_min_ports),
         "Nombre minimal de ports d'un balayage",
@@ -219,6 +204,46 @@ fn overlay(base: &BaselineSettings, patch: &BTreeMap<String, Value>) -> Result<B
     Ok(serde_json::from_value(Value::Object(obj))?)
 }
 
+/// Type checks of a patch, with French messages naming the setting.
+fn check_types(patch: &BTreeMap<String, Value>) -> Result<(), SettingsError> {
+    let bad = |k: &str, what: &str| {
+        SettingsError::Invalid(format!("Valeur invalide pour {k} : {what} attendu."))
+    };
+    for (k, v) in patch {
+        match k.as_str() {
+            "enabled" => {
+                let Value::Object(m) = v else {
+                    return Err(bad(k, "objet"));
+                };
+                for (kind, b) in m {
+                    if serde_json::from_value::<AlertKind>(Value::String(kind.clone())).is_err() {
+                        return Err(SettingsError::Invalid(format!(
+                            "Type d'alerte inconnu : {kind}"
+                        )));
+                    }
+                    if !b.is_boolean() {
+                        return Err(bad(&format!("enabled.{kind}"), "booléen"));
+                    }
+                }
+            }
+            "new_host_ipv6" if !v.is_boolean() => return Err(bad(k, "booléen")),
+            "spike_factor" if !v.is_number() => return Err(bad(k, "nombre")),
+            "spike_factor" | "new_host_ipv6" => {}
+            "spike_floor_bytes" | "spike_floor_flows" | "silence_min_flows" => {
+                if v.as_u64().is_none() {
+                    return Err(bad(k, "nombre entier positif"));
+                }
+            }
+            _ => {
+                if v.as_u64().and_then(|n| u32::try_from(n).ok()).is_none() {
+                    return Err(bad(k, "nombre entier positif"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Effective values: `defaults` overlaid with what the UI saved.
 pub fn load(conn: &Connection, defaults: &BaselineSettings) -> Result<SettingsView> {
     let saved = saved_rows(conn)?;
@@ -248,6 +273,7 @@ pub fn save(
     let current = load(conn, defaults)?;
     let patch_map: BTreeMap<String, Value> =
         map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    check_types(&patch_map)?;
     let candidate = overlay(&current.values, &patch_map)
         .map_err(|e| SettingsError::Invalid(format!("Valeur invalide : {e}")))?;
     validate(&candidate).map_err(SettingsError::Invalid)?;
