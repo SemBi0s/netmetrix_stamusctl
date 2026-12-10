@@ -1,6 +1,7 @@
-//! Top-bar ingestion chip, from `/health` (polled with the 30 s refresh).
+//! Top-bar ingestion chip, from `/health`, polled every 30 s whatever the
+//! view (a fixed range never refreshes the pages).
 
-use super::use_app;
+use super::REFRESH_MS;
 use crate::api::{self, ApiError};
 use crate::i18n::fmt_count;
 use leptos::prelude::*;
@@ -13,6 +14,8 @@ use serde::Deserialize;
 pub struct Health {
     pub eve_present: bool,
     pub ingest_lag_secs: Option<f64>,
+    #[serde(default)]
+    pub caught_up: bool,
 }
 
 /// Lag (s) above which the chip says the collector is behind.
@@ -24,6 +27,9 @@ pub enum Ingest {
     /// Behind by this many whole seconds.
     Behind(u64),
     NoEve,
+    /// Reading a back-log with no live event yet (first back-fill, a
+    /// replay import): the lag is unknown.
+    CatchingUp,
 }
 
 pub fn ingest_status(h: &Health) -> Ingest {
@@ -32,6 +38,7 @@ pub fn ingest_status(h: &Health) -> Ingest {
     }
     match h.ingest_lag_secs {
         Some(l) if l > BEHIND_SECS => Ingest::Behind(l.round() as u64),
+        None if !h.caught_up => Ingest::CatchingUp,
         _ => Ingest::UpToDate,
     }
 }
@@ -50,12 +57,11 @@ pub fn session_alive(r: &Result<Health, ApiError>) -> bool {
 
 #[component]
 pub fn HealthChip() -> impl IntoView {
-    let app = use_app();
     let health = RwSignal::new(None::<Health>);
-    Effect::new(move |_| {
-        app.tick.track();
-        fetch_health(Box::new(move |r| health.set(r.ok())));
-    });
+    let poll = move || fetch_health(Box::new(move |r| health.set(r.ok())));
+    poll();
+    // The top bar is never unmounted: the timer lives as long as the page.
+    gloo_timers::callback::Interval::new(REFRESH_MS, poll).forget();
     move || {
         health.get().map(|h| {
             let (class, text, n) = match ingest_status(&h) {
@@ -66,6 +72,7 @@ pub fn HealthChip() -> impl IntoView {
                     Some(fmt_count(s)),
                 ),
                 Ingest::NoEve => ("nmx-status nmx-status--crit", "Aucun eve.json trouvé", None),
+                Ingest::CatchingUp => ("nmx-status nmx-status--idle", "Rattrapage en cours…", None),
             };
             // nmx-ds StatusDot markup, without its formatted size.
             view! {
@@ -87,10 +94,12 @@ pub fn HealthChip() -> impl IntoView {
 mod tests {
     use super::*;
 
+    /// `caught_up` as the server sets it: a lag of 0 means caught up.
     fn health(eve: bool, lag: Option<f64>) -> Health {
         Health {
             eve_present: eve,
             ingest_lag_secs: lag,
+            caught_up: lag == Some(0.0),
         }
     }
 
@@ -115,7 +124,14 @@ mod tests {
     #[test]
     fn chip_states() {
         assert_eq!(ingest_status(&health(true, Some(0.0))), Ingest::UpToDate);
-        assert_eq!(ingest_status(&health(true, None)), Ingest::UpToDate);
+        // Caught up, no live event ever (replay-only file): nothing waits.
+        let idle = Health {
+            caught_up: true,
+            ..health(true, None)
+        };
+        assert_eq!(ingest_status(&idle), Ingest::UpToDate);
+        // Reading a back-log with no live event yet: the lag is unknown.
+        assert_eq!(ingest_status(&health(true, None)), Ingest::CatchingUp);
         // A few seconds behind is normal under load: not shown.
         assert_eq!(ingest_status(&health(true, Some(9.6))), Ingest::UpToDate);
         assert_eq!(ingest_status(&health(true, Some(42.4))), Ingest::Behind(42));
