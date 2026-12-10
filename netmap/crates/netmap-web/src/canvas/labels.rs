@@ -17,7 +17,8 @@ pub const CHAR_WIDTH: f64 = 6.2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
     Normal = 0,
-    /// A fold node: never dropped (see the module docs).
+    /// A fold node with no stronger reason (its label is never dropped:
+    /// see [`Candidate::fold`]).
     Fold = 1,
     Alerted = 2,
     Top = 3,
@@ -64,6 +65,9 @@ pub struct Candidate {
     /// Label length in characters.
     pub chars: usize,
     pub priority: Priority,
+    /// A fold node: its label is never dropped, whatever its priority
+    /// (hovered or selected folds included).
+    pub fold: bool,
 }
 
 /// A placed label: text box top-left corner and size, in CSS pixels.
@@ -110,7 +114,7 @@ pub fn cull(mut cands: Vec<Candidate>, w: f64, h: f64, zoom: f64, max: usize) ->
     };
     let mut placed: Vec<Placed> = Vec::new();
     for c in cands {
-        let fold = c.priority == Priority::Fold;
+        let fold = c.fold;
         if placed.len() >= max && !fold {
             continue;
         }
@@ -167,6 +171,7 @@ mod tests {
             r,
             chars: 10,
             priority,
+            fold: priority == Priority::Fold,
         }
     }
 
@@ -304,6 +309,24 @@ mod tests {
         // Off screen, a fold has nothing to label.
         let off = vec![cand(0, -500.0, 100.0, 20.0, Priority::Fold)];
         assert!(cull(off, 800.0, 600.0, 1.0, 10).is_empty());
+    }
+
+    #[test]
+    fn hovered_or_selected_fold_keeps_its_label() {
+        // Review M4: hovering "Autres (internes)" while a selected node's
+        // label covers the spot under it must not drop the fold label.
+        for p in [Priority::Hovered, Priority::Selected] {
+            let mut fold = cand(1, 200.0, 200.0, 25.0, p);
+            fold.fold = true;
+            let other = Priority::Selected.max(p);
+            let c = vec![
+                cand(0, 200.0, 210.0, 4.0, other),
+                cand(2, 200.0, 160.0, 4.0, Priority::Top),
+                fold,
+            ];
+            let got = nodes(&cull(c, 800.0, 600.0, 1.0, 1));
+            assert!(got.contains(&1), "{p:?}: {got:?}");
+        }
     }
 
     #[test]

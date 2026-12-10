@@ -10,7 +10,9 @@ pub const TOP_RANKS: u32 = 10;
 pub const EDGE_SEP: char = '→';
 
 /// Shown and total edge counts (French groups) when `/graph` capped the
-/// edges: "2 500 liens les plus volumineux affichés sur 20 096".
+/// edges: "2 500 liens affichés sur 20 096 (les plus volumineux)". Not
+/// "les 2 500 plus volumineux": fold edges and each node's heaviest edge
+/// are kept beyond the cap.
 pub fn edges_note(g: &GraphResponse) -> Option<(String, String)> {
     g.edges_truncated.then(|| {
         (

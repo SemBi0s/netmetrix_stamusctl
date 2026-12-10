@@ -749,8 +749,9 @@ pub fn GraphView(
                         view! {
                             <p class="graph-view__note">
                                 <span class="mono">{shown}</span>
-                                " liens les plus volumineux affichés sur "
+                                " liens affichés sur "
                                 <span class="mono">{total}</span>
+                                " (les plus volumineux)"
                             </p>
                         }
                     })

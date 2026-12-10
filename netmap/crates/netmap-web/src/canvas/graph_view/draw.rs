@@ -153,10 +153,11 @@ pub(super) fn scene(e: &mut Graph, st: &Stage, g: &CanvasRenderingContext2d) {
         .iter()
         .enumerate()
         .filter_map(|(i, nd)| {
+            let fold = labels::is_fold(&nd.id);
             let priority = labels::priority(
                 e.selected == Some(Target::Node(i)),
                 e.hover == Some(Target::Node(i)),
-                labels::is_fold(&nd.id),
+                fold,
                 nd.rank.is_some(),
                 nd.alerted,
             );
@@ -172,6 +173,7 @@ pub(super) fn scene(e: &mut Graph, st: &Stage, g: &CanvasRenderingContext2d) {
                 r,
                 chars: nd.label.chars().count() + extra,
                 priority,
+                fold,
             })
         })
         .collect();
