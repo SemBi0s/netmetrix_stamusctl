@@ -109,9 +109,28 @@ impl HealthCounters {
         *lock(&self.at_eof) = Some(at);
     }
 
+    /// Time since the collector last reached the end of `eve.json`.
+    fn since_eof(&self) -> Option<Duration> {
+        lock(&self.at_eof).map(|t| t.elapsed())
+    }
+
     fn caught_up(&self) -> bool {
         self.eve_present.load(Ordering::Relaxed)
-            && lock(&self.at_eof).is_some_and(|t| t.elapsed() <= CAUGHT_UP_WINDOW)
+            && self.since_eof().is_some_and(|d| d <= CAUGHT_UP_WINDOW)
+    }
+
+    /// 0 when caught up; else the age of the newest live event, bounded by
+    /// the time since the end of the file was last reached (netmap cannot
+    /// be later than that: a quiet sensor's hour-old last event says
+    /// nothing about a commit waiting 3 s on the store lock).
+    fn ingest_lag_secs(&self, caught_up: bool, age: Option<f64>) -> Option<f64> {
+        if caught_up {
+            return Some(0.0);
+        }
+        match (age, self.since_eof()) {
+            (Some(a), Some(d)) => Some(a.min(d.as_secs_f64())),
+            (a, _) => a,
+        }
     }
 
     fn events_per_sec(&self) -> f64 {
@@ -147,7 +166,7 @@ impl HealthCounters {
             eve_present: self.eve_present.load(Ordering::Relaxed),
             // Caught up: nothing is waiting to be read, whatever the age of
             // the last line (an idle link writes a `stats` line every 8 s).
-            ingest_lag_secs: if caught_up { Some(0.0) } else { age },
+            ingest_lag_secs: self.ingest_lag_secs(caught_up, age),
             last_event_age_secs: age,
             caught_up,
             events_per_sec: self.events_per_sec(),
@@ -243,7 +262,7 @@ mod tests {
         assert_eq!(s.ingest_lag_secs, Some(0.0));
         assert!(s.last_event_age_secs.unwrap() >= 19.0);
         // The end of the file was last reached long ago: a stall shows.
-        h.record_caught_up_at(Instant::now() - CAUGHT_UP_WINDOW - Duration::from_millis(100));
+        h.record_caught_up_at(Instant::now() - Duration::from_secs(60));
         let s = h.snapshot();
         assert!(!s.caught_up);
         assert!(s.ingest_lag_secs.unwrap() >= 19.0);
@@ -251,6 +270,23 @@ mod tests {
         h.record_caught_up();
         h.eve_present.store(false, Ordering::Relaxed);
         assert!(!h.snapshot().caught_up);
+    }
+
+    #[test]
+    fn lag_is_bounded_by_the_time_since_the_end_of_the_file() {
+        // Review F-2: the last live event is an hour old, a new line is
+        // being committed (the commit waits on the store lock). netmap is
+        // at most as late as the time since it last reached the end.
+        let dir = tempfile::TempDir::new().unwrap();
+        let h = HealthCounters::new(dir.path());
+        h.eve_present.store(true, Ordering::Relaxed);
+        h.record_commit(0, Some(Utc::now() - chrono::Duration::hours(1)));
+        h.record_caught_up_at(Instant::now() - Duration::from_secs(3));
+        let s = h.snapshot();
+        assert!(!s.caught_up);
+        let lag = s.ingest_lag_secs.unwrap();
+        assert!((3.0..4.0).contains(&lag), "{lag}");
+        assert!(s.last_event_age_secs.unwrap() >= 3599.0);
     }
 
     #[test]

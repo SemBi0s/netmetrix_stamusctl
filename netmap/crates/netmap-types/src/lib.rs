@@ -257,7 +257,9 @@ pub struct Health {
     pub eve_present: bool,
     /// netmap's own delay: 0 while the collector is caught up (it reached
     /// the end of `eve.json` within the last 2 s), else now − the newest
-    /// live event read. `None` before any live event.
+    /// live event read, bounded by the time since it last reached the end
+    /// of the file. `None` when not caught up and no live event was read
+    /// yet (a first back-fill, a replay-only file).
     pub ingest_lag_secs: Option<f64>,
     /// now − the newest live event read, of any type (`stats` included):
     /// how long Suricata has been quiet, not a delay of netmap.
