@@ -1,9 +1,12 @@
 //! Label culling: which node labels to draw this frame. Pure: no web-sys.
 //!
 //! Labels go under their node. Candidates are taken by priority (selected,
-//! hovered, top-10 talker, alerted, then larger nodes first); a label is
-//! dropped when it would overlap one already placed, when its node is off
-//! screen, or when its node is too small at the current zoom.
+//! hovered, top-10 talker, alerted, fold, then larger nodes first); a label
+//! is dropped when it would overlap one already placed, when its node is off
+//! screen, or when its node is too small at the current zoom. Fold nodes
+//! ("Autres (internes)" / "Autres (externes)") are always labelled: above
+//! their disc when the spot under it is taken, under it regardless when
+//! both are, and outside the label budget.
 
 /// Height of a label box in CSS pixels (11 px text plus padding).
 pub const LABEL_HEIGHT: f64 = 14.0;
@@ -14,10 +17,40 @@ pub const CHAR_WIDTH: f64 = 6.2;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
     Normal = 0,
-    Alerted = 1,
-    Top = 2,
-    Hovered = 3,
-    Selected = 4,
+    /// A fold node: never dropped (see the module docs).
+    Fold = 1,
+    Alerted = 2,
+    Top = 3,
+    Hovered = 4,
+    Selected = 5,
+}
+
+/// Whether a graph node id is a fold (`autres:internal` / `autres:external`).
+pub fn is_fold(id: &str) -> bool {
+    id.starts_with("autres:")
+}
+
+/// Label priority of a node from its state, strongest reason first.
+pub fn priority(
+    selected: bool,
+    hovered: bool,
+    fold: bool,
+    ranked: bool,
+    alerted: bool,
+) -> Priority {
+    if selected {
+        Priority::Selected
+    } else if hovered {
+        Priority::Hovered
+    } else if ranked {
+        Priority::Top
+    } else if alerted {
+        Priority::Alerted
+    } else if fold {
+        Priority::Fold
+    } else {
+        Priority::Normal
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,29 +110,41 @@ pub fn cull(mut cands: Vec<Candidate>, w: f64, h: f64, zoom: f64, max: usize) ->
     };
     let mut placed: Vec<Placed> = Vec::new();
     for c in cands {
-        if placed.len() >= max {
-            break;
+        let fold = c.priority == Priority::Fold;
+        if placed.len() >= max && !fold {
+            continue;
         }
         let bw = c.chars as f64 * CHAR_WIDTH;
-        let b = Placed {
+        let below = Placed {
             node: c.node,
             x: c.x - bw / 2.0,
             y: c.y + c.r + 2.0,
             w: bw,
             h: LABEL_HEIGHT,
         };
-        let (cx, cy) = (range(b.x, b.x + b.w, cols), range(b.y, b.y + b.h, rows));
-        let overlaps = cy.clone().any(|r| {
-            cx.clone().any(|col| {
-                occ[r * cols + col].iter().any(|&k| {
-                    let o = &placed[k];
-                    b.x < o.x + o.w && o.x < b.x + b.w && b.y < o.y + o.h && o.y < b.y + b.h
+        let overlaps = |b: &Placed| {
+            let (cx, cy) = (range(b.x, b.x + b.w, cols), range(b.y, b.y + b.h, rows));
+            cy.clone().any(|r| {
+                cx.clone().any(|col| {
+                    occ[r * cols + col].iter().any(|&k| {
+                        let o = &placed[k];
+                        b.x < o.x + o.w && o.x < b.x + b.w && b.y < o.y + o.h && o.y < b.y + b.h
+                    })
                 })
             })
-        });
-        if overlaps {
+        };
+        let b = if !overlaps(&below) {
+            below
+        } else if fold {
+            let above = Placed {
+                y: c.y - c.r - 2.0 - LABEL_HEIGHT,
+                ..below
+            };
+            if overlaps(&above) { below } else { above }
+        } else {
             continue;
-        }
+        };
+        let (cx, cy) = (range(b.x, b.x + b.w, cols), range(b.y, b.y + b.h, rows));
         for r in cy {
             for col in cx.clone() {
                 occ[r * cols + col].push(placed.len());
@@ -202,6 +247,63 @@ mod tests {
         assert!((p.x + p.w / 2.0 - 200.0).abs() < 1e-9, "centred");
         assert!(p.y >= 110.0 && p.y <= 116.0, "just below the disc");
         assert_eq!(p.h, LABEL_HEIGHT);
+    }
+
+    #[test]
+    fn fold_ids_get_the_fold_priority_below_hosts_with_a_reason() {
+        assert!(is_fold("autres:internal") && is_fold("autres:external"));
+        assert!(!is_fold("10.0.0.1") && !is_fold("autres"));
+        assert_eq!(priority(false, false, true, false, false), Priority::Fold);
+        assert_eq!(
+            priority(true, false, true, false, false),
+            Priority::Selected
+        );
+        assert_eq!(priority(false, true, true, false, false), Priority::Hovered);
+        assert_eq!(priority(false, false, false, true, false), Priority::Top);
+        assert_eq!(
+            priority(false, false, false, false, true),
+            Priority::Alerted
+        );
+        assert_eq!(
+            priority(false, false, false, false, false),
+            Priority::Normal
+        );
+        assert!(Priority::Fold > Priority::Normal && Priority::Fold < Priority::Alerted);
+    }
+
+    #[test]
+    fn fold_next_to_a_top_talker_is_labelled_above() {
+        // Graph screenshot bug: the internal fold sits right by #1, whose
+        // label took the spot under it. The fold label moves above.
+        let c = vec![
+            cand(0, 200.0, 200.0, 20.0, Priority::Top),
+            cand(1, 205.0, 190.0, 30.0, Priority::Fold),
+        ];
+        let p = cull(c, 800.0, 600.0, 1.0, 100);
+        assert_eq!(nodes(&p), vec![0, 1]);
+        let fold = p[1];
+        assert!(fold.y + fold.h <= 190.0 - 30.0, "above the disc: {fold:?}");
+    }
+
+    #[test]
+    fn fold_is_labelled_even_when_crowded_or_over_max() {
+        // Labels both under and above the fold are taken: it is drawn
+        // anyway (under its disc), and the label budget does not apply.
+        let c = vec![
+            cand(0, 200.0, 210.0, 4.0, Priority::Selected),
+            cand(1, 200.0, 160.0, 4.0, Priority::Top),
+            cand(2, 200.0, 200.0, 25.0, Priority::Fold),
+            cand(3, 600.0, 200.0, 25.0, Priority::Fold),
+        ];
+        let p = cull(c, 800.0, 600.0, 1.0, 2);
+        let mut got = nodes(&p);
+        got.sort();
+        assert_eq!(got, vec![0, 1, 2, 3]);
+        let f = p.iter().find(|p| p.node == 2).unwrap();
+        assert!(f.y >= 225.0, "under the disc: {f:?}");
+        // Off screen, a fold has nothing to label.
+        let off = vec![cand(0, -500.0, 100.0, 20.0, Priority::Fold)];
+        assert!(cull(off, 800.0, 600.0, 1.0, 10).is_empty());
     }
 
     #[test]

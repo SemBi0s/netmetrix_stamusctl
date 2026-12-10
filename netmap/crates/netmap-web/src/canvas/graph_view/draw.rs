@@ -153,17 +153,13 @@ pub(super) fn scene(e: &mut Graph, st: &Stage, g: &CanvasRenderingContext2d) {
         .iter()
         .enumerate()
         .filter_map(|(i, nd)| {
-            let priority = if e.selected == Some(Target::Node(i)) {
-                Priority::Selected
-            } else if e.hover == Some(Target::Node(i)) {
-                Priority::Hovered
-            } else if nd.rank.is_some() {
-                Priority::Top
-            } else if nd.alerted {
-                Priority::Alerted
-            } else {
-                Priority::Normal
-            };
+            let priority = labels::priority(
+                e.selected == Some(Target::Node(i)),
+                e.hover == Some(Target::Node(i)),
+                labels::is_fold(&nd.id),
+                nd.rank.is_some(),
+                nd.alerted,
+            );
             let (p, r) = (screen[i], radius(i));
             if (priority == Priority::Normal && r < min_r) || !visible(p, r) {
                 return None;
