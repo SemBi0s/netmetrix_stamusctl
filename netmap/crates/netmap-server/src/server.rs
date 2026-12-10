@@ -22,9 +22,9 @@ use crate::store::{Retention, Store, StoreConfig};
 pub const MAINTENANCE_EVERY: Duration = Duration::from_secs(60);
 /// Hour (UTC) after which the daily retention runs.
 pub const RETENTION_HOUR: u32 = 3;
-/// Longest graceful shutdown, `CHECKPOINT` included (under Docker's 10 s
-/// stop grace period).
-pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(9);
+/// Longest graceful shutdown, `CHECKPOINT` included. With `main`'s 1 s
+/// runtime shutdown timeout this stays under Docker's 10 s stop grace.
+pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(8);
 /// Longest wait for open HTTP requests once the server stops accepting.
 pub const SERVER_DRAIN: Duration = Duration::from_secs(5);
 /// Time kept for the final `CHECKPOINT` within [`SHUTDOWN_DEADLINE`].
@@ -103,17 +103,29 @@ pub async fn run(cfg: Config) -> Result<()> {
         }
     };
     let workers = tokio::time::timeout_at(deadline - CHECKPOINT_BUDGET, async {
-        let _ = collector.await;
-        let _ = maintenance.await;
+        let collector = collector.await;
+        if let Err(e) = maintenance.await {
+            warn!("the maintenance task ended abnormally: {e}");
+        }
+        collector
     });
     let ((), workers) = tokio::join!(server_drain, workers);
-    if workers.is_err() {
-        warn!(
-            "the collector did not stop in time; its last batch is lost, the checkpoint keeps it re-readable"
-        );
-        return Ok(());
+    match workers {
+        Err(_) => {
+            warn!(
+                "the collector did not stop in time; its last batch is lost, the checkpoint keeps it re-readable"
+            );
+            return Ok(());
+        }
+        Ok(Err(e)) => {
+            // Panicked or cancelled: no claim about its last batch, and no
+            // CHECKPOINT on a store it may have left mid-write (the WAL is
+            // replayed at the next start).
+            error!("the collector task failed: {e}; skipping the final checkpoint");
+            return Ok(());
+        }
+        Ok(Ok(())) => info!("collector stopped after committing its batch"),
     }
-    info!("collector stopped after committing its batch");
     // Flush: checkpoint the WAL into the database file.
     let flush = tokio::task::spawn_blocking(move || {
         with_store_blocking(&store, |s| {

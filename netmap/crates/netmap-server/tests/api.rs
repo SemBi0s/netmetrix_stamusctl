@@ -563,7 +563,7 @@ fn scanner_csv() -> String {
 
 /// Waits until every export slot and pooled connection is free again.
 async fn permits_return(app: &App) {
-    for _ in 0..100 {
+    for _ in 0..300 {
         if app.state.exports.available_permits() == app.state.limits.export_slots
             && app.state.reader_pool.available() == POOL_SIZE
         {
@@ -602,7 +602,7 @@ async fn csv_export_stops_on_client_disconnect() {
 
 #[tokio::test]
 async fn csv_export_aborts_a_stalled_reader() {
-    for (chunk, deadline) in [(200, 60_000), (30_000, 400)] {
+    for (chunk, deadline) in [(200, 60_000), (30_000, 2_500)] {
         let app = small_export_app(|l| {
             l.export_chunk_timeout = std::time::Duration::from_millis(chunk);
             l.export_deadline = std::time::Duration::from_millis(deadline);
@@ -660,8 +660,49 @@ async fn json_routes_time_out_in_french() {
     assert_eq!(s, StatusCode::GATEWAY_TIMEOUT, "{v}");
     assert!(error_text(&v).contains("Délai"), "{v}");
     drop(held);
-    let (s, _) = app.json(&format!("/netmap/api/top-talkers?{WIN}")).await;
+    // Recovery: every connection is free again, and the same pool answers
+    // under the normal timeout (a real query never runs under 200 ms here).
+    permits_return(&app).await;
+    let normal = App {
+        _dir: None,
+        state: app.state.clone().with_limits(Limits::default()),
+    };
+    let (s, _) = normal.json(&format!("/netmap/api/top-talkers?{WIN}")).await;
     assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn abandoned_queries_are_interrupted() {
+    let app = fixture_app();
+    // Far too heavy to finish on its own within the test.
+    let heavy = app.state.reader_pool.run(|c, _| {
+        Ok(
+            c.query_row("SELECT sum(range) FROM range(100000000000)", [], |r| {
+                r.get::<_, i128>(0)
+            })?,
+        )
+    });
+    let t0 = std::time::Instant::now();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(500), heavy)
+            .await
+            .is_err(),
+        "the query is abandoned"
+    );
+    // Dropping the caller interrupts the query: its connection is free
+    // again within seconds, not after the full scan.
+    while app.state.reader_pool.available() < POOL_SIZE {
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "the abandoned query still holds its connection"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // A late interrupt never hits the next query on that connection.
+    for _ in 0..(2 * POOL_SIZE) {
+        let (s, _) = app.json(&format!("/netmap/api/top-talkers?{WIN}")).await;
+        assert_eq!(s, StatusCode::OK);
+    }
 }
 
 #[tokio::test]

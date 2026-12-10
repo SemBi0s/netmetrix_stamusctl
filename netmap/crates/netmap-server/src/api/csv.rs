@@ -15,8 +15,10 @@
 //!   JSON, since nothing has been written yet. An export cut short later
 //!   (stalled client, deadline, error) aborts the body, so the client never
 //!   mistakes it for a complete file.
-//! - **Disconnect:** dropping the body closes the channel; the producer's
-//!   next write fails and the export stops.
+//! - **Disconnect:** dropping the body (or the handler, before the first
+//!   chunk) closes the channel and interrupts the query; the producer stops.
+//! - **Deadline:** a timer interrupts the query at `export_deadline` even
+//!   when it has not written anything yet.
 
 use std::io::{self, BufWriter, Write};
 use std::sync::Arc;
@@ -37,7 +39,7 @@ use tracing::{debug, error, warn};
 use super::AppState;
 use super::error::{ApiError, EXPORTS_BUSY_MESSAGE};
 use super::handlers::{host_known, unknown_host};
-use super::pool::Panicked;
+use super::pool::{Cancel, Panicked};
 use crate::net::ip_text;
 use crate::query::Params;
 use crate::query::host::{FlowFilter, host_flows_csv};
@@ -116,6 +118,18 @@ pub async fn export(state: &AppState, p: Params, ip: u128, f: FlowFilter) -> Res
     };
     let (tx, mut rx) = mpsc::channel::<Msg>(limits.export_depth.max(1));
     let rt = Handle::current();
+    let cancel = Cancel::new();
+    // Interrupts the query when the handler or, later, the body is dropped.
+    let guard = cancel.on_drop();
+    // Interrupts it at the deadline, written anything yet or not.
+    let timer = {
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(deadline.into()).await;
+            cancel.cancel();
+        })
+    };
+    let producer_cancel = cancel.clone();
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let rt_done = rt.clone();
@@ -128,7 +142,7 @@ pub async fn export(state: &AppState, p: Params, ip: u128, f: FlowFilter) -> Res
             state: why.clone(),
         };
         let chunk = limits.export_chunk.max(1);
-        let r = pool.run_blocking(permit, move |c, d| {
+        let r = pool.run_blocking(permit, &producer_cancel, move |c, d| {
             if !host_known(c, &p, ip)? {
                 return Ok(None);
             }
@@ -136,6 +150,12 @@ pub async fn export(state: &AppState, p: Params, ip: u128, f: FlowFilter) -> Res
             let notice = host_flows_csv(c, d, &p, ip, &f, &mut out)?;
             Ok(Some(notice))
         });
+        timer.abort();
+        if why.load(Ordering::Relaxed) == OPEN && producer_cancel.is_cancelled() {
+            // Interrupted from outside: deadline or a dropped receiver.
+            let late = Instant::now() >= deadline;
+            why.store(if late { DEADLINE } else { CLIENT_GONE }, Ordering::Relaxed);
+        }
         match why.load(Ordering::Relaxed) {
             CLIENT_GONE => {
                 debug!("CSV export stopped: the client went away");
@@ -179,23 +199,29 @@ pub async fn export(state: &AppState, p: Params, ip: u128, f: FlowFilter) -> Res
             return ApiError::Internal.into_response();
         }
     };
-    // (pending chunk, receiver, finished)
+    // (pending chunk, receiver, finished, cancel-on-drop guard: the body
+    // owns it, so a client disconnect interrupts the query)
     let stream = futures_util::stream::unfold(
-        (Some(first), rx, false),
-        |(pending, mut rx, finished)| async move {
+        (Some(first), rx, false, guard),
+        |(pending, mut rx, finished, guard)| async move {
             if finished {
                 return None;
             }
             if let Some(b) = pending {
-                return Some((Ok::<Bytes, io::Error>(b), (None, rx, false)));
+                return Some((Ok::<Bytes, io::Error>(b), (None, rx, false, guard)));
             }
             let interrupted = || io::Error::other("export CSV interrompu");
             match rx.recv().await {
-                Some(Msg::Chunk(b)) => Some((Ok(b), (None, rx, false))),
-                Some(Msg::Done(Ok(_))) => None,
+                Some(Msg::Chunk(b)) => Some((Ok(b), (None, rx, false, guard))),
+                Some(Msg::Done(Ok(_))) => {
+                    guard.disarm();
+                    None
+                }
                 // An error after the first bytes, or a producer that gave
                 // up (stalled, deadline) without a final message.
-                Some(Msg::Done(Err(_))) | None => Some((Err(interrupted()), (None, rx, true))),
+                Some(Msg::Done(Err(_))) | None => {
+                    Some((Err(interrupted()), (None, rx, true, guard)))
+                }
             }
         },
     );

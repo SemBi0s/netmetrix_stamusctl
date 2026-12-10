@@ -7,13 +7,22 @@
 //! transaction rolls back as the panic unwinds) and replaced by a fresh
 //! clone, so the next request never sees a half-used connection. No lock is
 //! held while the closure runs, so nothing can be poisoned.
+//!
+//! **Abandoned queries.** A caller that goes away (API timeout, client
+//! disconnect, export deadline) fires its [`Cancel`], which interrupts the
+//! DuckDB query through the connection's interrupt handle. The handle is
+//! only reachable while the closure runs (the "running" slot is cleared,
+//! under its lock, before the connection is given back), so a late cancel
+//! can never interrupt the next user's query; and a connection whose run
+//! was cancelled is dropped and replaced rather than reused.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::Result;
-use duckdb::Connection;
+use duckdb::{Connection, InterruptHandle};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::error;
 
@@ -35,6 +44,59 @@ pub struct ReaderPool {
 /// The query closure panicked (already logged).
 #[derive(Debug)]
 pub struct Panicked;
+
+/// Cancels one pooled run: interrupts its query if it is running, and
+/// keeps it from starting otherwise. Cheap to clone.
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<CancelInner>);
+
+#[derive(Default)]
+struct CancelInner {
+    cancelled: AtomicBool,
+    /// The running connection's interrupt handle; `None` when not running.
+    running: Mutex<Option<Arc<InterruptHandle>>>,
+}
+
+impl Cancel {
+    pub fn new() -> Cancel {
+        Cancel::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.cancelled.store(true, Ordering::SeqCst);
+        // Interrupt under the lock: the run cannot clear its slot (and
+        // hand the connection to someone else) in between.
+        if let Some(h) = lock(&self.0.running).as_ref() {
+            h.interrupt();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// A guard that cancels on drop unless [`CancelOnDrop::disarm`]ed.
+    pub fn on_drop(&self) -> CancelOnDrop {
+        CancelOnDrop(Some(self.clone()))
+    }
+}
+
+/// Fires its [`Cancel`] when dropped (the caller went away).
+pub struct CancelOnDrop(Option<Cancel>);
+
+impl CancelOnDrop {
+    pub fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(c) = self.0.take() {
+            c.cancel();
+        }
+    }
+}
 
 impl ReaderPool {
     pub fn new(store: &Store, size: usize) -> Result<ReaderPool> {
@@ -74,7 +136,12 @@ impl ReaderPool {
     {
         let permit = self.permit().await;
         let pool = self.clone();
-        match tokio::task::spawn_blocking(move || pool.run_blocking(permit, f)).await {
+        let cancel = Cancel::new();
+        // Dropped with this future (API timeout, client gone): interrupts.
+        let guard = cancel.on_drop();
+        let r = tokio::task::spawn_blocking(move || pool.run_blocking(permit, &cancel, f)).await;
+        guard.disarm();
+        match r {
             Ok(Ok(r)) => r.map_err(ApiError::from),
             Ok(Err(Panicked)) => Err(ApiError::Internal),
             Err(e) => Err(ApiError::internal(&anyhow::Error::from(e))),
@@ -82,20 +149,38 @@ impl ReaderPool {
     }
 
     /// Runs `f` on a pooled connection on the current (blocking) thread,
-    /// holding `permit` until it returns.
+    /// holding `permit` until it returns; `cancel` interrupts it.
     pub fn run_blocking<T>(
         &self,
         permit: OwnedSemaphorePermit,
+        cancel: &Cancel,
         f: impl FnOnce(&Connection, &Path) -> QResult<T>,
     ) -> Result<QResult<T>, Panicked> {
+        if cancel.is_cancelled() {
+            return Ok(Err(
+                anyhow::anyhow!("query cancelled before it started").into()
+            ));
+        }
         let conn = match self.take() {
             Ok(c) => c,
             Err(e) => return Ok(Err(e.into())),
         };
+        *lock(&cancel.0.running) = Some(conn.interrupt_handle());
+        // A cancel that came before the handle was published.
+        if cancel.is_cancelled() {
+            conn.interrupt_handle().interrupt();
+        }
         let out = catch_unwind(AssertUnwindSafe(|| f(&conn, &self.data_dir)));
+        // Not interruptible any more from here on.
+        *lock(&cancel.0.running) = None;
         match out {
             Ok(r) => {
-                lock(&self.idle).push(conn);
+                if cancel.is_cancelled() {
+                    // Its interrupt state is unknown: never reuse it.
+                    drop(conn);
+                } else {
+                    lock(&self.idle).push(conn);
+                }
                 drop(permit);
                 Ok(r)
             }
