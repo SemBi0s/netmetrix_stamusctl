@@ -15,6 +15,10 @@ ARG WASM_BINDGEN_VERSION=0.2.130
 # Chosen over downloading release tarballs: crates.io checksums are verified through each tool's own
 # Cargo.lock, so there is no hash to maintain per architecture. The layer is cached until a version changes.
 FROM rust:1.100-slim-trixie AS tools
+# Cap build parallelism: DuckDB C++ units need 1-2 GB each (a 16-way
+# build exhausted a 16 GB WSL VM). Override with --build-arg CARGO_BUILD_JOBS=n.
+ARG CARGO_BUILD_JOBS=4
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} NUM_JOBS=${CARGO_BUILD_JOBS}
 ARG TRUNK_VERSION
 ARG WASM_BINDGEN_VERSION
 RUN apt-get update \
@@ -28,6 +32,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # Only manifests are copied here, so the dependency layers below are rebuilt only when
 # Cargo.toml/Cargo.lock/a manifest changes, not when sources change.
 FROM rust:1.100-slim-trixie AS deps-base
+# Cap build parallelism: DuckDB C++ units need 1-2 GB each (a 16-way
+# build exhausted a 16 GB WSL VM). Override with --build-arg CARGO_BUILD_JOBS=n.
+ARG CARGO_BUILD_JOBS=4
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS} NUM_JOBS=${CARGO_BUILD_JOBS}
 RUN apt-get update \
  && apt-get install -y --no-install-recommends g++ make pkg-config \
  && rm -rf /var/lib/apt/lists/*
