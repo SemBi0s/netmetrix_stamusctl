@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
 # Netmap Network Map Viewer image. Build context: netmap/ (cd netmap && docker build -t netmap:dev .)
 #
-# Base images are pinned by tag. To pin by digest, resolve it with
-# `docker buildx imagetools inspect rust:1.100-slim-trixie` and append `@sha256:<digest>`
-# (placeholder: FROM rust:1.100-slim-trixie@sha256:<digest>). Dependabot (docker ecosystem) keeps them current.
+# Base images are pinned by tag and digest (the multi-arch index digest, resolved on 2026-12-10 with
+# `docker buildx imagetools inspect <image:tag>`); the tag is for readers. Dependabot (docker ecosystem)
+# keeps both current.
 # rust:*-trixie and distroless cc-debian13 share glibc 2.41 and libstdc++, so the binary links the same libraries at run time.
 
 # Build tool versions. WASM_BINDGEN_VERSION must equal the `wasm-bindgen` version in Cargo.lock
@@ -14,7 +14,7 @@ ARG WASM_BINDGEN_VERSION=0.2.130
 # ---- tools: trunk + wasm-bindgen-cli, compiled from crates.io with --locked ----------------------
 # Chosen over downloading release tarballs: crates.io checksums are verified through each tool's own
 # Cargo.lock, so there is no hash to maintain per architecture. The layer is cached until a version changes.
-FROM rust:1.100-slim-trixie AS tools
+FROM rust:1.100-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS tools
 # Cap build parallelism: DuckDB C++ units need 1-2 GB each (a 16-way
 # build exhausted a 16 GB WSL VM). Override with --build-arg CARGO_BUILD_JOBS=n.
 ARG CARGO_BUILD_JOBS=4
@@ -31,7 +31,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # ---- deps-base: workspace manifests and empty stub sources --------------------------------------
 # Only manifests are copied here, so the dependency layers below are rebuilt only when
 # Cargo.toml/Cargo.lock/a manifest changes, not when sources change.
-FROM rust:1.100-slim-trixie AS deps-base
+FROM rust:1.100-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS deps-base
 # Cap build parallelism: DuckDB C++ units need 1-2 GB each (a 16-way
 # build exhausted a 16 GB WSL VM). Override with --build-arg CARGO_BUILD_JOBS=n.
 ARG CARGO_BUILD_JOBS=4
@@ -116,7 +116,7 @@ RUN find crates -name '*.rs' -exec touch {} + \
 # ---- runtime ---------------------------------------------------------------------------------------
 # distroless cc (debian13/trixie, same glibc as the build stage): glibc, libgcc, libstdc++ (the bundled DuckDB is
 # C++), ca-certificates. No shell, no package manager; only the binary is added.
-FROM gcr.io/distroless/cc-debian13:nonroot AS runtime
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd AS runtime
 COPY --from=server /out/netmap /usr/local/bin/netmap
 # Empty /data owned by uid 10001 (created in the server stage; distroless has no shell to mkdir/chown).
 COPY --from=server --chown=10001:10001 /out/data /data
