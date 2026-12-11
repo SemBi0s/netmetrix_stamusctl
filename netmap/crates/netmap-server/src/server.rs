@@ -65,7 +65,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         graph_max_edges: cfg.graph_max_edges,
         ..Limits::default()
     })
-    .with_baseline_settings(baseline_settings.clone());
+    .with_baseline_settings(baseline_settings.clone(), cfg.baseline.clone());
 
     let (stop_tx, stop_rx) = watch::channel(false);
     // Seeding from the stored live history (§6.5): planned before the

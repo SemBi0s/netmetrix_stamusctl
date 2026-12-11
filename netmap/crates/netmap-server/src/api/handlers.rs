@@ -14,9 +14,10 @@ use netmap_types::Dir;
 use serde::Serialize;
 
 use super::error::ApiError;
-use super::extract::{ApiQuery, P, Q, host_ip};
+use super::extract::{ApiQuery, JsonBody, P, Q, host_ip};
 use super::graph_cache::{GraphKey, round_window};
 use super::{AppState, with_store};
+use crate::baseline::settings::{self, SettingsError};
 use crate::net::ip_text;
 use crate::query::host::{self, FLOW_PAGE, FlowFilter, timeline_step};
 use crate::query::ports::{self, PortSide};
@@ -459,4 +460,71 @@ pub async fn host_flows(
         Some("csv") => Ok(super::csv::export(&st, p, ip, filter).await),
         Some(_) => Err(ApiError::bad("paramètre « format » invalide : json ou csv")),
     }
+}
+
+// -------------------------------------------------------------- settings
+
+/// The settings with their read-only facts (learning, env retention).
+fn settings_view(
+    c: &Connection,
+    defaults: &netmap_types::BaselineSettings,
+    retention: &crate::store::Retention,
+) -> anyhow::Result<netmap_types::SettingsView> {
+    let mut v = settings::load(c, defaults)?;
+    v.facts = netmap_types::SettingsFacts {
+        learning: super::alerts::learning_status(c, v.values.min_learning_hours)?,
+        retention_raw_days: retention.raw_days,
+        retention_minute_days: retention.minute_days,
+        retention_hour_days: retention.hour_days,
+        retention_replay_days: retention.replay_days,
+    };
+    Ok(v)
+}
+
+async fn settings_answer(st: &AppState) -> ApiResult {
+    let defaults = st.baseline_defaults.clone();
+    let retention = st.retention;
+    json(
+        st.reader_pool
+            .run(move |c, _| Ok(settings_view(c, &defaults, &retention)?))
+            .await?,
+    )
+}
+
+/// Makes `values` the effective settings (collector, maintenance, API).
+/// Called with the store lock released (see `AppState::baseline_settings`).
+fn publish_settings(st: &AppState, values: netmap_types::BaselineSettings) {
+    *st.baseline_settings
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = values;
+}
+
+pub async fn get_settings(State(st): State<AppState>) -> ApiResult {
+    settings_answer(&st).await
+}
+
+/// `PUT /settings`: a partial object; unknown keys, wrong types and out of
+/// range values are a French 400 and nothing is saved.
+pub async fn put_settings(State(st): State<AppState>, JsonBody(patch): JsonBody) -> ApiResult {
+    let _turn = st.settings_write.lock().await;
+    let defaults = st.baseline_defaults.clone();
+    let saved = with_store(st.store.clone(), move |s| {
+        match settings::save(s.writer(), &patch, &defaults) {
+            Ok(v) => Ok(Ok(v.values)),
+            Err(SettingsError::Db(e)) => Err(e),
+            Err(e) => Ok(Err(ApiError::bad(e.to_string()))),
+        }
+    })
+    .await??;
+    // The store lock is released: only now the settings write lock.
+    publish_settings(&st, saved);
+    settings_answer(&st).await
+}
+
+/// `DELETE /settings`: forgets every saved value, back to the defaults.
+pub async fn reset_settings(State(st): State<AppState>) -> ApiResult {
+    let _turn = st.settings_write.lock().await;
+    with_store(st.store.clone(), |s| settings::reset(s.writer())).await?;
+    publish_settings(&st, (*st.baseline_defaults).clone());
+    settings_answer(&st).await
 }

@@ -1,7 +1,9 @@
 //! Typed extractors whose rejections are the API's French 400 JSON (never
 //! axum's plain-text bodies), and the shared query parameters.
 
-use axum::extract::{FromRequestParts, Path, Query};
+use axum::body::Bytes;
+use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
+use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -38,6 +40,42 @@ impl<T: DeserializeOwned + Send, S: Send + Sync> FromRequestParts<S> for P<T> {
             Ok(Path(v)) => Ok(P(v)),
             Err(_) => Err(ApiError::bad("chemin de la requête invalide")),
         }
+    }
+}
+
+/// A JSON request body. The request must declare `Content-Type:
+/// application/json` (parameters such as `charset` allowed), else 415
+/// "Le corps doit être du JSON": a cross-site page cannot send that type
+/// without a CORS preflight, which fails as no CORS header is ever sent
+/// (the CSRF defence behind nginx, spec §8). A body that is not JSON is a
+/// French 400. Typed checks are the handler's (French messages per field).
+pub struct JsonBody(pub serde_json::Value);
+
+/// Whether the request declares a JSON body.
+pub fn is_json(parts: &Parts) -> bool {
+    parts
+        .headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
+}
+
+impl<S: Send + Sync> FromRequest<S> for JsonBody {
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, ApiError> {
+        let (parts, body) = req.into_parts();
+        if !is_json(&parts) {
+            return Err(ApiError::UnsupportedMediaType);
+        }
+        let req = Request::from_parts(parts, body);
+        let bytes = Bytes::from_request(req, state)
+            .await
+            .map_err(|_| ApiError::bad("corps de la requête illisible ou trop grand"))?;
+        serde_json::from_slice(&bytes)
+            .map(JsonBody)
+            .map_err(|_| ApiError::bad("corps de la requête invalide : JSON attendu"))
     }
 }
 

@@ -1407,3 +1407,1007 @@ fn config_defaults_and_overrides() {
         assert!(e.contains(var), "{k}={v}: {e}");
     }
 }
+
+// ------------------------------------------- baseline alerts and settings
+
+mod baseline_api {
+    use std::sync::Arc;
+    use std::time::{Duration as StdDuration, Instant};
+
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use chrono::{DateTime, Duration, SecondsFormat, Utc};
+    use netmap_server::api::lock_store;
+    use netmap_server::baseline::state::{BaselineDelta, BaselineState};
+    use netmap_server::baseline::store::meta_set;
+    use netmap_server::collector::{CollectorConfig, StartAt, run_collector};
+    use netmap_server::eve::FlowEv;
+    use netmap_server::health::HealthCounters;
+    use netmap_server::net::{Networks, parse_ip};
+    use netmap_server::store::{Batch, Checkpoint, Store};
+    use netmap_types::{AlertPage, AlertsSummary, BaselineSettings, SettingsView};
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use super::{App, empty_app, error_text};
+
+    const HOST: &str = "10.0.0.2";
+
+    fn ip(s: &str) -> u128 {
+        parse_ip(s).unwrap()
+    }
+
+    fn nets() -> Arc<Networks> {
+        Arc::new(Networks::parse("10.0.0.0/8,fd00::/8", "").unwrap())
+    }
+
+    fn rfc(t: DateTime<Utc>) -> String {
+        t.to_rfc3339_opts(SecondsFormat::Micros, true)
+    }
+
+    /// 2026-12-09T10:00:00Z + `min` minutes.
+    fn t(min: i64) -> DateTime<Utc> {
+        "2026-12-09T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + Duration::minutes(min)
+    }
+
+    async fn call(
+        app: &App,
+        method: Method,
+        uri: &str,
+        body: Option<(&str, &str)>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(uri);
+        let body = match body {
+            Some((ct, b)) => {
+                req = req.header("content-type", ct);
+                Body::from(b.to_owned())
+            }
+            None => Body::empty(),
+        };
+        let res = app.router().oneshot(req.body(body).unwrap()).await.unwrap();
+        let s = res.status();
+        let b = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v = if b.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&b).unwrap_or_else(|_| panic!("{uri}: not JSON: {b:?}"))
+        };
+        (s, v)
+    }
+
+    async fn get(app: &App, uri: &str) -> (StatusCode, Value) {
+        call(app, Method::GET, &format!("/netmap/api{uri}"), None).await
+    }
+
+    async fn send_json(app: &App, method: Method, uri: &str, body: Value) -> (StatusCode, Value) {
+        call(
+            app,
+            method,
+            &format!("/netmap/api{uri}"),
+            Some(("application/json", &body.to_string())),
+        )
+        .await
+    }
+
+    fn exec(app: &App, sql: &str) {
+        lock_store(&app.state.store)
+            .reader()
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    }
+
+    fn count(app: &App, sql: &str) -> i64 {
+        lock_store(&app.state.store)
+            .reader()
+            .unwrap()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// One `baseline_alerts` row.
+    #[allow(clippy::too_many_arguments)]
+    fn alert(
+        app: &App,
+        id: i64,
+        host: &str,
+        kind: &str,
+        key: &str,
+        status: &str,
+        last: DateTime<Utc>,
+        evidence: &str,
+    ) {
+        let c = lock_store(&app.state.store).reader().unwrap();
+        c.execute(
+            "INSERT INTO baseline_alerts VALUES (?, ?::UHUGEINT, ?, ?, ?, ?::TIMESTAMPTZ,
+               ?::TIMESTAMPTZ, 1, ?, NULL, ?::TIMESTAMPTZ)",
+            duckdb::params![
+                id,
+                ip(host).to_string(),
+                kind,
+                key,
+                status,
+                rfc(last - Duration::minutes(5)),
+                rfc(last),
+                evidence,
+                rfc(last)
+            ],
+        )
+        .unwrap();
+    }
+
+    fn seen(app: &App, host: &str, kind: &str, key: &str, origin: &str) {
+        let c = lock_store(&app.state.store).reader().unwrap();
+        c.execute(
+            "INSERT INTO baseline_seen VALUES (?::UHUGEINT, ?, ?, now(), now(), ?)",
+            duckdb::params![ip(host).to_string(), kind, key, origin],
+        )
+        .unwrap();
+    }
+
+    fn origin(app: &App, host: &str, kind: &str, key: &str) -> String {
+        lock_store(&app.state.store)
+            .reader()
+            .unwrap()
+            .query_row(
+                "SELECT origin FROM baseline_seen WHERE host = ?::UHUGEINT AND kind = ? AND key = ?",
+                duckdb::params![ip(host).to_string(), kind, key],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    const FLOW_EV: &str = r#"[{"ts":"2026-12-09T10:00:00Z","src_ip":"10.0.0.1","dst_ip":"10.0.0.2"},
+{"ts":"2026-12-09T10:05:00Z","src_ip":"10.0.0.1","dst_ip":"10.0.0.2"}]"#;
+
+    /// Five alerts: 1 new_service (nouvelle), 2 new_dst_port (vue),
+    /// 3 port_scan (traitee), 4 volume_spike (acceptee, another host),
+    /// 5 new_service (nouvelle, same last_ts as 1).
+    fn five(app: &App) {
+        alert(
+            app,
+            1,
+            HOST,
+            "new_service",
+            "tcp/445",
+            "nouvelle",
+            t(10),
+            FLOW_EV,
+        );
+        alert(
+            app,
+            2,
+            HOST,
+            "new_dst_port",
+            "udp/123",
+            "vue",
+            t(20),
+            "[{}]",
+        );
+        alert(app, 3, HOST, "port_scan", "", "traitee", t(30), "[{}]");
+        alert(
+            app,
+            4,
+            "10.0.0.3",
+            "volume_spike",
+            "",
+            "acceptee",
+            t(40),
+            "[{}]",
+        );
+        alert(
+            app,
+            5,
+            HOST,
+            "new_service",
+            "tcp/22",
+            "nouvelle",
+            t(10),
+            "[{}]",
+        );
+    }
+
+    fn ids(v: &Value) -> Vec<i64> {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_i64().unwrap())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn alerts_list_newest_first_with_filters_and_cursor() {
+        let app = empty_app();
+        five(&app);
+        let (s, v) = get(&app, "/alerts").await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(ids(&v), [4, 3, 2, 5, 1]);
+        assert_eq!(v["next_cursor"], Value::Null);
+        let page: AlertPage = serde_json::from_value(v.clone()).unwrap();
+        let a1 = page.items.iter().find(|a| a.id == 1).unwrap();
+        assert_eq!(a1.host, HOST);
+        assert_eq!(a1.key, "tcp/445");
+        // Evidence comes back parsed: first and latest.
+        assert_eq!(a1.evidence.len(), 2);
+        assert_eq!(a1.evidence[1]["ts"], "2026-12-09T10:05:00Z");
+
+        // Comma-separated status and kind lists (R3), host, range.
+        let (_, v) = get(&app, "/alerts?status=nouvelle,vue").await;
+        assert_eq!(ids(&v), [2, 5, 1]);
+        let (_, v) = get(&app, "/alerts?kind=port_scan,volume_spike").await;
+        assert_eq!(ids(&v), [4, 3]);
+        let (_, v) = get(&app, "/alerts?host=10.0.0.3").await;
+        assert_eq!(ids(&v), [4]);
+        let (_, v) = get(
+            &app,
+            "/alerts?from=2026-12-09T10:15:00Z&to=2026-12-09T10:35:00Z",
+        )
+        .await;
+        assert_eq!(ids(&v), [3, 2]);
+
+        // Keyset pages of 2: ties on last_ts are ordered by id.
+        let (_, p1) = get(&app, "/alerts?limit=2").await;
+        assert_eq!(ids(&p1), [4, 3]);
+        let c = p1["next_cursor"].as_str().unwrap().to_owned();
+        let (_, p2) = get(&app, &format!("/alerts?limit=2&cursor={c}")).await;
+        assert_eq!(ids(&p2), [2, 5]);
+        let c = p2["next_cursor"].as_str().unwrap().to_owned();
+        let (_, p3) = get(&app, &format!("/alerts?limit=2&cursor={c}")).await;
+        assert_eq!(ids(&p3), [1]);
+        assert_eq!(p3["next_cursor"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn alerts_bad_filters_are_400_french() {
+        let app = empty_app();
+        for q in [
+            "status=ouverte",
+            "status=nouvelle,",
+            "kind=new_thing",
+            "host=pas-une-ip",
+            "limit=0",
+            "limit=501",
+            "cursor=nimporte",
+            "from=hier",
+            "from=2026-12-09T11:00:00Z&to=2026-12-09T10:00:00Z",
+        ] {
+            let (s, v) = get(&app, &format!("/alerts?{q}")).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{q}: {v}");
+            let e = error_text(&v);
+            // French, never serde's or axum's English.
+            assert!(
+                e.contains("invalide") || e.contains("période") || e.contains("date"),
+                "{q}: {e}"
+            );
+            assert!(!e.contains("expected") && !e.contains("Failed"), "{q}: {e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn alerts_summary_counts_and_learning() {
+        let app = empty_app();
+        five(&app);
+        seen(&app, HOST, "host", "", "learned");
+        seen(&app, HOST, "service", "tcp/445", "alerted");
+        {
+            let c = lock_store(&app.state.store).reader().unwrap();
+            for h in 0..5 {
+                meta_set(&c, &format!("learned_hour:2026-12-0{}T0{h}:00:00Z", 8), "1").unwrap();
+            }
+            meta_set(&c, "seed_until", "2026-12-09T00:00:00Z").unwrap();
+            meta_set(&c, "seed_days", "2026-12-07,2026-12-08").unwrap();
+            meta_set(&c, "seed_done_days", "1").unwrap();
+        }
+        let (s, v) = get(&app, "/alerts/summary").await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let sum: AlertsSummary = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(
+            v["by_status"],
+            json!({"nouvelle": 2, "vue": 1, "traitee": 1, "acceptee": 1})
+        );
+        assert_eq!(v["by_kind"]["new_service"], 2);
+        assert_eq!(v["by_kind"]["volume_spike"], 1);
+        assert_eq!(sum.learning.learned_hours, 5);
+        assert_eq!(sum.learning.min_hours, 72);
+        assert_eq!(sum.learning.seeding, Some((1, 2)));
+        assert_eq!((sum.learning.hosts, sum.learning.keys), (1, 2));
+        // Seeding done: no progress any more.
+        exec(
+            &app,
+            "INSERT INTO baseline_meta VALUES ('seed_state', 'done')",
+        );
+        let (_, v) = get(&app, "/alerts/summary").await;
+        assert_eq!(v["learning"]["seeding"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn alert_by_id_and_unknown_alert_404() {
+        let app = empty_app();
+        five(&app);
+        let (s, v) = get(&app, "/alerts/1").await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["kind"], "new_service");
+        assert_eq!(v["status"], "nouvelle");
+        assert_eq!(v["evidence"].as_array().unwrap().len(), 2);
+        for m in [Method::GET, Method::PATCH] {
+            let body = (m == Method::PATCH).then_some(("application/json", r#"{"status":"vue"}"#));
+            let (s, v) = call(&app, m, "/netmap/api/alerts/999", body).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+            assert_eq!(error_text(&v), "Alerte introuvable");
+        }
+        let (s, v) = send_json(&app, Method::POST, "/alerts/999/accept", json!({})).await;
+        assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+        let (s, _) = get(&app, "/alerts/abc").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn patch_vue_then_traitee_moves_novelty_key_to_learned() {
+        let app = empty_app();
+        five(&app);
+        seen(&app, HOST, "service", "tcp/445", "alerted");
+        let (s, v) = send_json(&app, Method::PATCH, "/alerts/1", json!({"status": "vue"})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["status"], "vue");
+        assert_eq!(origin(&app, HOST, "service", "tcp/445"), "alerted");
+        let (s, v) = send_json(
+            &app,
+            Method::PATCH,
+            "/alerts/1",
+            json!({"status": "traitee"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["status"], "traitee");
+        // R14: a handled novelty is learned (never reopens).
+        assert_eq!(origin(&app, HOST, "service", "tcp/445"), "learned");
+        // A recurring kind changes its status only.
+        let (s, v) = send_json(
+            &app,
+            Method::PATCH,
+            "/alerts/2",
+            json!({"status": "traitee"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        // Bad bodies.
+        for b in [
+            json!({"status": "acceptee"}),
+            json!({"status": 3}),
+            json!({}),
+        ] {
+            let (s, v) = send_json(&app, Method::PATCH, "/alerts/5", b.clone()).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{b}: {v}");
+            assert!(!error_text(&v).contains("expected"), "{v}");
+        }
+        let (s, v) = call(
+            &app,
+            Method::PATCH,
+            "/netmap/api/alerts/5",
+            Some(("application/json", "{pas du json")),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    }
+
+    #[tokio::test]
+    async fn patch_requires_json_content_type() {
+        let app = empty_app();
+        five(&app);
+        for ct in [
+            Some("application/x-www-form-urlencoded"),
+            Some("text/plain"),
+            None,
+        ] {
+            let body = ct.map(|c| (c, "status=vue"));
+            let (s, v) = call(&app, Method::PATCH, "/netmap/api/alerts/1", body).await;
+            assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{ct:?}: {v}");
+            assert_eq!(error_text(&v), "Le corps doit être du JSON");
+        }
+        for (m, uri) in [
+            (Method::POST, "/netmap/api/alerts/bulk"),
+            (Method::PUT, "/netmap/api/settings"),
+        ] {
+            let (s, _) = call(&app, m, uri, Some(("text/plain", "{}"))).await;
+            assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{uri}");
+        }
+        // With a charset it is JSON.
+        let (s, v) = call(
+            &app,
+            Method::PATCH,
+            "/netmap/api/alerts/1",
+            Some(("application/json; charset=utf-8", r#"{"status":"vue"}"#)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(
+            count(
+                &app,
+                "SELECT count(*) FROM baseline_alerts WHERE id = 1 AND status = 'vue'"
+            ),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn accept_novelty_marks_key_accepted() {
+        let app = empty_app();
+        five(&app);
+        seen(&app, HOST, "service", "tcp/445", "alerted");
+        seen(&app, HOST, "host", "", "learned");
+        let (s, v) = send_json(&app, Method::POST, "/alerts/1/accept", json!({})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["status"], "acceptee");
+        assert_eq!(origin(&app, HOST, "service", "tcp/445"), "accepted");
+        assert_eq!(origin(&app, HOST, "host", ""), "learned");
+        // Accept is a write: a body-less form POST is refused (CSRF).
+        let (s, v) = call(&app, Method::POST, "/netmap/api/alerts/5/accept", None).await;
+        assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{v}");
+        let (s, v) = call(
+            &app,
+            Method::POST,
+            "/netmap/api/alerts/5/accept",
+            Some(("application/x-www-form-urlencoded", "")),
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{v}");
+        let (s, v) = send_json(&app, Method::POST, "/alerts/5/accept", json!({})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        // The key had no row (forgotten): the API never inserts one (the
+        // collector appends keys it believes absent).
+        assert_eq!(
+            count(
+                &app,
+                "SELECT count(*) FROM baseline_seen WHERE key = 'tcp/22'"
+            ),
+            0
+        );
+        // Accepting again changes nothing.
+        let (s, v) = send_json(&app, Method::POST, "/alerts/1/accept", json!({})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["status"], "acceptee");
+    }
+
+    #[tokio::test]
+    async fn accept_volume_alert_pushes_value_and_rebaselines() {
+        let app = empty_app();
+        let ev = r#"[{"hour":"2026-12-09T10:00:00Z","observed_bytes":2000,"observed_flows":20,"expected":"0–1 Ko","top_peers":[]}]"#;
+        alert(&app, 7, HOST, "volume_spike", "", "vue", t(60), ev);
+        alert(&app, 8, HOST, "port_scan", "", "nouvelle", t(60), "[{}]");
+        let (s, v) = send_json(&app, Method::POST, "/alerts/7/accept", json!({})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["status"], "acceptee");
+        let h = ip(HOST);
+        assert_eq!(
+            count(
+                &app,
+                &format!(
+                    "SELECT count(*) FROM baseline_volume WHERE host = {h} AND key = '' \
+                     AND hour = 10 AND flows = [20]::UBIGINT[] AND bytes = [2000]::UBIGINT[]"
+                )
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &app,
+                &format!("SELECT count(*) FROM baseline_rebaseline WHERE host = {h}")
+            ),
+            1
+        );
+        // A scan: status only.
+        let (s, v) = send_json(&app, Method::POST, "/alerts/8/accept", json!({})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(count(&app, "SELECT count(*) FROM baseline_seen"), 0);
+    }
+
+    #[tokio::test]
+    async fn accept_then_patch_is_409() {
+        let app = empty_app();
+        five(&app);
+        let (s, _) = send_json(&app, Method::POST, "/alerts/1/accept", json!({})).await;
+        assert_eq!(s, StatusCode::OK);
+        for st in ["vue", "traitee"] {
+            let (s, v) = send_json(&app, Method::PATCH, "/alerts/1", json!({"status": st})).await;
+            assert_eq!(s, StatusCode::CONFLICT, "{v}");
+            assert_eq!(error_text(&v), "Alerte déjà acceptée");
+        }
+        assert_eq!(
+            count(
+                &app,
+                "SELECT count(*) FROM baseline_alerts WHERE id = 1 AND status = 'acceptee'"
+            ),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_actions_update_and_skip() {
+        let app = empty_app();
+        five(&app);
+        seen(&app, HOST, "service", "tcp/445", "alerted");
+        seen(&app, HOST, "dst_port", "udp/123", "alerted");
+        let (s, v) = send_json(
+            &app,
+            Method::POST,
+            "/alerts/bulk",
+            json!({"ids": [1, 2, 4, 999], "action": "vue"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        // 1 moves; 2 already vue, 4 accepted, 999 unknown.
+        assert_eq!(v, json!({"updated": 1, "skipped": 3}));
+        let (_, v) = send_json(
+            &app,
+            Method::POST,
+            "/alerts/bulk",
+            json!({"ids": [1, 5], "action": "traitee"}),
+        )
+        .await;
+        assert_eq!(v, json!({"updated": 2, "skipped": 0}));
+        assert_eq!(origin(&app, HOST, "service", "tcp/445"), "learned");
+        let (_, v) = send_json(
+            &app,
+            Method::POST,
+            "/alerts/bulk",
+            json!({"ids": [1, 2, 3, 4], "action": "accept"}),
+        )
+        .await;
+        assert_eq!(v, json!({"updated": 3, "skipped": 1}));
+        assert_eq!(origin(&app, HOST, "service", "tcp/445"), "accepted");
+        assert_eq!(origin(&app, HOST, "dst_port", "udp/123"), "accepted");
+        assert_eq!(
+            count(
+                &app,
+                "SELECT count(*) FROM baseline_alerts WHERE status = 'acceptee'"
+            ),
+            4
+        );
+        let (s, v) = send_json(
+            &app,
+            Method::POST,
+            "/alerts/bulk",
+            json!({"ids": [1], "action": "supprimer"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    }
+
+    #[tokio::test]
+    async fn bulk_over_500_is_400() {
+        let app = empty_app();
+        five(&app);
+        let ids: Vec<i64> = (1..=501).collect();
+        let (s, v) = send_json(
+            &app,
+            Method::POST,
+            "/alerts/bulk",
+            json!({"ids": ids, "action": "vue"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert!(error_text(&v).contains("500"), "{v}");
+        assert_eq!(
+            count(
+                &app,
+                "SELECT count(*) FROM baseline_alerts WHERE status = 'vue'"
+            ),
+            1
+        );
+        let ids: Vec<i64> = (1..=500).collect();
+        let (s, v) = send_json(
+            &app,
+            Method::POST,
+            "/alerts/bulk",
+            json!({"ids": ids, "action": "vue"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v, json!({"updated": 2, "skipped": 498}));
+    }
+
+    #[tokio::test]
+    async fn fifty_thousand_alerts_page_without_duplicates() {
+        let app = empty_app();
+        // 50 000 alerts, 1 000 distinct last_ts (50 per instant: ties).
+        exec(
+            &app,
+            "INSERT INTO baseline_alerts
+             SELECT i, 167772160 + (i % 300), 'new_service', 'tcp/' || (i % 1000),
+                    CASE i % 4 WHEN 0 THEN 'nouvelle' WHEN 1 THEN 'vue'
+                               WHEN 2 THEN 'traitee' ELSE 'acceptee' END,
+                    TIMESTAMPTZ '2026-12-01 00:00:00+00' + to_seconds(i % 1000),
+                    TIMESTAMPTZ '2026-12-01 00:00:00+00' + to_seconds(i % 1000),
+                    1, '[{\"ts\":\"x\"}]', NULL, TIMESTAMPTZ '2026-12-01 00:00:00+00'
+             FROM range(1, 50001) t(i)",
+        );
+        let expected: Vec<i64> = {
+            let c = lock_store(&app.state.store).reader().unwrap();
+            let mut st = c
+                .prepare("SELECT id FROM baseline_alerts ORDER BY last_ts DESC, id DESC LIMIT 1000")
+                .unwrap();
+            st.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let (s, p1) = get(&app, "/alerts?limit=500").await;
+        assert_eq!(s, StatusCode::OK);
+        let c = p1["next_cursor"].as_str().unwrap().to_owned();
+        let (_, p2) = get(&app, &format!("/alerts?limit=500&cursor={c}")).await;
+        let mut got = ids(&p1);
+        got.extend(ids(&p2));
+        assert_eq!(got.len(), 1000);
+        assert_eq!(got, expected);
+        let mut uniq = got.clone();
+        uniq.sort_unstable();
+        uniq.dedup();
+        assert_eq!(uniq.len(), 1000);
+        // Filtered pages too (status list + cursor).
+        let (_, f1) = get(&app, "/alerts?limit=500&status=nouvelle,vue").await;
+        let c = f1["next_cursor"].as_str().unwrap().to_owned();
+        let (_, f2) = get(
+            &app,
+            &format!("/alerts?limit=500&status=nouvelle,vue&cursor={c}"),
+        )
+        .await;
+        let a = ids(&f1);
+        let b = ids(&f2);
+        assert!(a.iter().all(|i| i % 4 <= 1) && b.iter().all(|i| i % 4 <= 1));
+        assert!(a.iter().all(|i| !b.contains(i)));
+
+        // Warm once, then time the summary.
+        let _ = get(&app, "/alerts/summary").await;
+        let started = Instant::now();
+        let (s, v) = get(&app, "/alerts/summary").await;
+        let took = started.elapsed();
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["by_kind"]["new_service"], 50_000);
+        assert_eq!(v["by_status"]["nouvelle"], 12_500);
+        assert!(
+            took < StdDuration::from_millis(300),
+            "summary took {took:?}"
+        );
+        eprintln!("summary on 50 000 alerts: {took:?}");
+        let started = Instant::now();
+        let _ = get(&app, &format!("/alerts?limit=500&cursor={c}")).await;
+        eprintln!("page of 500 after a cursor: {:?}", started.elapsed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn alerts_are_read_without_the_store_lock() {
+        let app = empty_app();
+        five(&app);
+        // Another thread holds the store lock for the whole test.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let store = app.state.store.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = lock_store(&store);
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        let r = tokio::time::timeout(StdDuration::from_secs(5), async {
+            let (s, _) = get(&app, "/alerts").await;
+            let (s2, _) = get(&app, "/alerts/summary").await;
+            let (s3, _) = get(&app, "/alerts/1").await;
+            let (s4, _) = get(&app, "/settings").await;
+            (s, s2, s3, s4)
+        })
+        .await
+        .expect("reads waited for the store lock");
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(
+            r,
+            (
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::OK,
+                StatusCode::OK
+            )
+        );
+    }
+
+    // ------------------------------------------------------- settings
+
+    fn shared(app: &App) -> BaselineSettings {
+        app.state.baseline_settings.read().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn settings_get_put_delete() {
+        let app = empty_app();
+        let (s, v) = get(&app, "/settings").await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let view: SettingsView = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(view.values.min_learning_hours, 72);
+        assert!(view.saved.is_empty());
+        assert_eq!(view.facts.retention_raw_days, 30);
+        assert_eq!(view.facts.retention_minute_days, 7);
+        assert_eq!(view.facts.retention_hour_days, 365);
+        assert_eq!(view.facts.retention_replay_days, 30);
+        assert_eq!(view.facts.learning.min_hours, 72);
+
+        let (s, v) = send_json(
+            &app,
+            Method::PUT,
+            "/settings",
+            json!({"min_learning_hours": 96, "enabled": {"port_scan": false}}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let view: SettingsView = serde_json::from_value(v).unwrap();
+        assert_eq!(view.values.min_learning_hours, 96);
+        assert_eq!(view.facts.learning.min_hours, 96);
+        assert_eq!(view.saved, ["enabled", "min_learning_hours"]);
+        // The shared settings changed at once.
+        let sh = shared(&app);
+        assert_eq!(sh.min_learning_hours, 96);
+        assert!(!sh.enabled[&netmap_types::AlertKind::PortScan]);
+        assert_eq!(
+            get(&app, "/settings").await.1["values"]["min_learning_hours"],
+            96
+        );
+
+        let (s, v) = call(&app, Method::DELETE, "/netmap/api/settings", None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let view: SettingsView = serde_json::from_value(v).unwrap();
+        assert_eq!(view.values, view.defaults);
+        assert!(view.saved.is_empty());
+        assert_eq!(shared(&app).min_learning_hours, 72);
+    }
+
+    #[tokio::test]
+    async fn put_settings_out_of_range_400_french() {
+        let app = empty_app();
+        for (body, needle) in [
+            (
+                json!({"min_learning_hours": 10}),
+                "Durée minimale d'apprentissage",
+            ),
+            (json!({"spike_factor": 50}), "Facteur de pic"),
+            (json!({"scan_min_ports": "beaucoup"}), "scan_min_ports"),
+            (json!({"couleur": "bleu"}), "Paramètre inconnu"),
+            (
+                json!({"enabled": {"new_thing": true}}),
+                "Type d'alerte inconnu",
+            ),
+            (json!([1, 2]), "objet JSON"),
+        ] {
+            let (s, v) = send_json(&app, Method::PUT, "/settings", body.clone()).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {v}");
+            assert!(error_text(&v).contains(needle), "{body}: {v}");
+        }
+        // Nothing was saved, nothing changed.
+        assert_eq!(count(&app, "SELECT count(*) FROM settings"), 0);
+        assert_eq!(shared(&app).min_learning_hours, 72);
+    }
+
+    #[tokio::test]
+    async fn disabling_kind_keeps_open_alerts() {
+        let app = empty_app();
+        five(&app);
+        let (s, v) = send_json(
+            &app,
+            Method::PUT,
+            "/settings",
+            json!({"enabled": {"new_service": false, "new_dst_port": false}}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let (_, v) = get(&app, "/alerts?status=nouvelle,vue").await;
+        assert_eq!(ids(&v), [2, 5, 1]);
+        let (_, v) = get(&app, "/alerts/summary").await;
+        assert_eq!(v["by_kind"]["new_service"], 2);
+    }
+
+    // ---------------------------------------- settings vs. detection
+
+    fn flow(src: &str, dst: &str, port: u16, ts: DateTime<Utc>) -> FlowEv {
+        FlowEv {
+            dataset: "live".into(),
+            ts,
+            ts_start: ts - Duration::seconds(2),
+            ts_end: ts,
+            src_ip: ip(src),
+            dst_ip: ip(dst),
+            flow_id: None,
+            src_port: Some(51000),
+            dst_port: Some(port),
+            proto: "TCP".into(),
+            app_proto: None,
+            pkts_ts: 5,
+            pkts_tc: 4,
+            bytes_ts: 1200,
+            bytes_tc: 3400,
+            state: None,
+            reason: None,
+            alerted: false,
+            community_id: None,
+            src_mac: None,
+            dst_mac: None,
+        }
+    }
+
+    /// Seeded, 72 learned hours from 9 days ago, two known hosts.
+    fn past_learning(store: &Store, now: DateTime<Utc>) {
+        let c = store.reader().unwrap();
+        meta_set(&c, "seed_state", "done").unwrap();
+        for h in 0..72 {
+            let t = (now - Duration::days(9) + Duration::hours(h))
+                .format("%Y-%m-%dT%H:00:00Z")
+                .to_string();
+            meta_set(&c, &format!("learned_hour:{t}"), "1").unwrap();
+        }
+        for h in ["10.0.0.1", "10.0.0.2"] {
+            c.execute(
+                "INSERT INTO baseline_seen VALUES (?::UHUGEINT, 'host', '', ?::TIMESTAMPTZ,
+                   ?::TIMESTAMPTZ, 'learned')",
+                duckdb::params![
+                    ip(h).to_string(),
+                    rfc(now - Duration::days(10)),
+                    rfc(now - Duration::days(10))
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    fn feed(app: &App, st: &mut BaselineState, n: &mut u64, f: FlowEv, now: DateTime<Utc>) {
+        let mut delta = BaselineDelta::default();
+        st.observe(&f, now, false, &mut delta);
+        st.finish_batch(now, &mut delta);
+        *n += 1;
+        let b = Batch {
+            events: Vec::new(),
+            rollups: Default::default(),
+            checkpoint: Checkpoint {
+                path: "eve.json".into(),
+                inode: 1,
+                offset: *n,
+            },
+            baseline: delta,
+        };
+        lock_store(&app.state.store).write_batch(&b).unwrap();
+        st.on_committed(&b.baseline);
+    }
+
+    #[tokio::test]
+    async fn raising_learning_pauses_new_alerts() {
+        let app = empty_app();
+        let now = Utc::now();
+        past_learning(&lock_store(&app.state.store), now);
+        let mut st = BaselineState::load(
+            &lock_store(&app.state.store).reader().unwrap(),
+            app.state.baseline_settings.clone(),
+            nets(),
+        )
+        .unwrap();
+        st.set_alert_fold_every(Duration::zero());
+        let mut n = 0;
+        // 72 h learned: past learning. Raise the minimum to 96 h.
+        let (s, v) = send_json(
+            &app,
+            Method::PUT,
+            "/settings",
+            json!({"min_learning_hours": 96}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        feed(
+            &app,
+            &mut st,
+            &mut n,
+            flow("10.0.0.1", "10.0.0.2", 445, now),
+            now,
+        );
+        assert_eq!(count(&app, "SELECT count(*) FROM baseline_alerts"), 0);
+        let (_, v) = get(&app, "/alerts/summary").await;
+        assert_eq!(v["learning"]["min_hours"], 96);
+        assert_eq!(v["learning"]["learned_hours"], 73);
+        // Back to the defaults: the next novelty alerts.
+        let (s, _) = call(&app, Method::DELETE, "/netmap/api/settings", None).await;
+        assert_eq!(s, StatusCode::OK);
+        feed(
+            &app,
+            &mut st,
+            &mut n,
+            flow("10.0.0.1", "10.0.0.2", 446, now),
+            now,
+        );
+        assert_eq!(
+            count(
+                &app,
+                "SELECT count(*) FROM baseline_alerts WHERE key = 'tcp/446'"
+            ),
+            2
+        );
+        assert_eq!(
+            count(
+                &app,
+                "SELECT count(*) FROM baseline_alerts WHERE key = 'tcp/445'"
+            ),
+            0
+        );
+    }
+
+    fn eve_flow(src: &str, dst: &str, port: u16, ts: DateTime<Utc>) -> String {
+        let t = ts.format("%Y-%m-%dT%H:%M:%S%.6f+0000");
+        format!(
+            concat!(
+                r#"{{"timestamp":"{t}","flow_id":1,"event_type":"flow","src_ip":"{src}","#,
+                r#""src_port":51000,"dest_ip":"{dst}","dest_port":{port},"proto":"TCP","#,
+                r#""flow":{{"pkts_toserver":5,"pkts_toclient":4,"bytes_toserver":100,"#,
+                r#""bytes_toclient":200,"start":"{t}","end":"{t}","age":0,"state":"closed","#,
+                r#""reason":"shutdown","alerted":false}},"host":"suricata"}}"#,
+                "\n"
+            ),
+            t = t,
+            src = src,
+            dst = dst,
+            port = port
+        )
+    }
+
+    /// Lock order (Task 3 forward constraint): the collector's observer
+    /// reads the settings while the collector holds the store lock; a PUT
+    /// must never hold the settings write lock while it waits for the store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn put_settings_while_collector_ingests_does_not_deadlock() {
+        let app = empty_app();
+        let now = Utc::now();
+        past_learning(&lock_store(&app.state.store), now);
+        let dir = tempfile::TempDir::new().unwrap();
+        let eve = dir.path().join("eve.json");
+        let mut lines = String::new();
+        // Large batches: the observer thread reads the settings for long
+        // stretches while the collector holds the store lock.
+        for i in 0..40_000u32 {
+            let ts = now - Duration::seconds(i64::from(40_000 - i));
+            lines.push_str(&eve_flow("10.0.0.1", "10.0.0.2", 1 + (i % 2000) as u16, ts));
+        }
+        std::fs::write(&eve, lines).unwrap();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let mut cfg = CollectorConfig::new(eve.clone(), "suricata".into(), nets());
+        cfg.start = Some(StartAt::Beginning);
+        cfg.batch_lines = 2000;
+        cfg.idle_sleep = StdDuration::from_millis(5);
+        cfg.missing_retry = StdDuration::from_millis(20);
+        cfg.stop = Some(rx);
+        cfg.alert_fold_every = Duration::zero();
+        cfg.baseline_settings = app.state.baseline_settings.clone();
+        let health = Arc::new(HealthCounters::new(dir.path()));
+        let h = tokio::spawn(run_collector(cfg, app.state.store.clone(), health));
+        let puts = async {
+            for i in 0..60u32 {
+                let f = if i % 2 == 0 { 3.0 } else { 4.0 };
+                let (s, v) =
+                    send_json(&app, Method::PUT, "/settings", json!({"spike_factor": f})).await;
+                assert_eq!(s, StatusCode::OK, "{v}");
+                tokio::time::sleep(StdDuration::from_millis(5)).await;
+            }
+        };
+        if tokio::time::timeout(StdDuration::from_secs(60), puts)
+            .await
+            .is_err()
+        {
+            // Deadlocked threads would keep the runtime (and the test run)
+            // from ever finishing: end the process.
+            eprintln!("PUT /settings deadlocked against the collector");
+            std::process::exit(101);
+        }
+        let ingested = count(&app, "SELECT count(*) FROM flows");
+        assert!(ingested > 0, "the collector ingested nothing meanwhile");
+        tx.send(true).unwrap();
+        tokio::time::timeout(StdDuration::from_secs(30), h)
+            .await
+            .expect("collector did not stop")
+            .unwrap();
+        assert_eq!(shared(&app).spike_factor, 4.0);
+    }
+}

@@ -663,6 +663,9 @@ pub struct CollectorConfig {
     /// progress is committed.
     pub stop: Option<watch::Receiver<bool>>,
     /// Baseline settings, shared with the API (built-in defaults if unset).
+    /// Read by the observer thread while the store lock is held: writers
+    /// must not hold its write side while taking the store lock (see
+    /// `AppState::baseline_settings`).
     pub baseline_settings: Arc<RwLock<BaselineSettings>>,
     /// How often logged alert occurrences are folded into `baseline_alerts`
     /// (`ALERT_FOLD_EVERY`, 30 s).

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use duckdb::Connection;
-use netmap_types::{AlertKind, BaselineSettings, SettingsView};
+use netmap_types::{AlertKind, BaselineSettings, SettingsFacts, SettingsView};
 use serde_json::{Map, Value};
 
 /// Keys accepted by [`save`], one per [`BaselineSettings`] field.
@@ -252,6 +252,8 @@ pub fn load(conn: &Connection, defaults: &BaselineSettings) -> Result<SettingsVi
         values,
         defaults: defaults.clone(),
         saved: saved.keys().cloned().collect(),
+        // Filled by the API (`GET /settings`).
+        facts: SettingsFacts::default(),
     })
 }
 

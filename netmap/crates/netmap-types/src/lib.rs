@@ -464,10 +464,83 @@ pub struct BaselineSettings {
     pub new_host_ipv6: bool,
 }
 
-/// Effective settings, the defaults (env or built-in) and the keys saved in the UI.
+/// Effective settings, the defaults (env or built-in), the keys saved in the
+/// UI and read-only facts (spec §7).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SettingsView {
     pub values: BaselineSettings,
     pub defaults: BaselineSettings,
     pub saved: Vec<String>,
+    pub facts: SettingsFacts,
+}
+
+/// Read-only facts shown with the settings: learning progress and the
+/// retention windows from the environment (days).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct SettingsFacts {
+    pub learning: LearningStatus,
+    pub retention_raw_days: u32,
+    pub retention_minute_days: u32,
+    pub retention_hour_days: u32,
+    pub retention_replay_days: u32,
+}
+
+/// Baseline learning progress (spec §6.1, §6.5).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct LearningStatus {
+    /// Hours holding at least one live flow (at most 720).
+    pub learned_hours: u32,
+    /// `min_learning_hours` in effect: no alert before `learned_hours` reaches it.
+    pub min_hours: u32,
+    /// `(days done, days in all)` while the history seeding runs, `None` once done.
+    pub seeding: Option<(u32, u32)>,
+    /// Internal hosts in the baseline.
+    pub hosts: u64,
+    /// Every key of the baseline (hosts included).
+    pub keys: u64,
+}
+
+/// One baseline alert (spec §6.4).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Alert {
+    pub id: i64,
+    /// The internal host, as IP text.
+    pub host: String,
+    pub kind: AlertKind,
+    /// `tcp/445`, `smb`, … (empty for host-level kinds).
+    pub key: String,
+    pub status: AlertStatus,
+    pub first_ts: DateTime<Utc>,
+    pub last_ts: DateTime<Utc>,
+    pub count: u64,
+    /// The first triggering event, then the latest one (at most 2): a flow
+    /// for novelties, `{ports, targets, sample}` for scans, `{hour,
+    /// observed_bytes, observed_flows, expected, top_peers}` for volume.
+    pub evidence: Vec<serde_json::Value>,
+    /// What was normal, in words (volume alerts).
+    pub expected: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// One page of alerts, newest `last_ts` first; `next_cursor` is `None` on
+/// the last page.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AlertPage {
+    pub items: Vec<Alert>,
+    pub next_cursor: Option<String>,
+}
+
+/// Alert counts (page header, nav badge) and learning progress.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct AlertsSummary {
+    pub by_status: BTreeMap<AlertStatus, u64>,
+    pub by_kind: BTreeMap<AlertKind, u64>,
+    pub learning: LearningStatus,
+}
+
+/// `POST /alerts/bulk` answer.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct BulkResult {
+    pub updated: u64,
+    pub skipped: u64,
 }

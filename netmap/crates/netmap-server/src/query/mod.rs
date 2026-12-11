@@ -196,7 +196,7 @@ pub fn parse_range(
     Ok((from, to))
 }
 
-fn parse_instant(s: &str, now: DateTime<Utc>) -> QResult<DateTime<Utc>> {
+pub(crate) fn parse_instant(s: &str, now: DateTime<Utc>) -> QResult<DateTime<Utc>> {
     let s = s.trim();
     if let Some(rel) = s.strip_prefix('-') {
         let bad = || QueryError::Invalid(format!("durée relative invalide : « {s} »"));

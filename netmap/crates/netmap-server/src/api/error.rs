@@ -16,10 +16,14 @@ pub const INTERNAL_MESSAGE: &str = "Erreur interne du serveur";
 pub enum ApiError {
     /// 400 with a French message.
     BadRequest(String),
-    /// 404 with a French message (unknown host, dataset or route).
+    /// 404 with a French message (unknown host, dataset, alert or route).
     NotFound(String),
     /// 405 (wrong method on an API route).
     MethodNotAllowed,
+    /// 409 with a French message (a change the resource's state forbids).
+    Conflict(String),
+    /// 415: a write whose body is not declared `application/json`.
+    UnsupportedMediaType,
     /// 503 with a French message (too many CSV exports at once).
     Unavailable(String),
     /// 504: the request took longer than the API timeout.
@@ -28,6 +32,8 @@ pub enum ApiError {
     Internal,
 }
 
+/// Body of a 415.
+pub const NOT_JSON_MESSAGE: &str = "Le corps doit être du JSON";
 /// Body of a 504.
 pub const TIMEOUT_MESSAGE: &str =
     "Délai de réponse dépassé : réduisez la période ou réessayez dans un instant";
@@ -54,6 +60,8 @@ impl ApiError {
             ApiError::BadRequest(_) => StatusCode::BAD_REQUEST,
             ApiError::NotFound(_) => StatusCode::NOT_FOUND,
             ApiError::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
+            ApiError::Conflict(_) => StatusCode::CONFLICT,
+            ApiError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ApiError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Timeout => StatusCode::GATEWAY_TIMEOUT,
             ApiError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
@@ -62,7 +70,11 @@ impl ApiError {
 
     pub fn message(&self) -> &str {
         match self {
-            ApiError::BadRequest(m) | ApiError::NotFound(m) | ApiError::Unavailable(m) => m,
+            ApiError::BadRequest(m)
+            | ApiError::NotFound(m)
+            | ApiError::Conflict(m)
+            | ApiError::Unavailable(m) => m,
+            ApiError::UnsupportedMediaType => NOT_JSON_MESSAGE,
             ApiError::Timeout => TIMEOUT_MESSAGE,
             ApiError::MethodNotAllowed => "Méthode non autorisée pour cette ressource",
             ApiError::Internal => INTERNAL_MESSAGE,

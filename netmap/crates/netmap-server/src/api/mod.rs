@@ -4,8 +4,11 @@
 //!   `{"error": "<français>"}`: 400 bad parameter, 404 unknown host, dataset
 //!   or route, 500 with a generic message (the cause is logged only).
 //! - Queries run on the [`ReaderPool`] (cloned connections, blocking pool),
-//!   never under the collector's store lock; only `DELETE /datasets/{id}`
-//!   takes that lock.
+//!   never under the collector's store lock; only the writes take that
+//!   lock (`DELETE /datasets/{id}`, alert triage, settings), on the store's
+//!   write connection.
+//! - Writes with a body (and `POST /alerts/{id}/accept`) require
+//!   `Content-Type: application/json`, else 415 ([`extract::JsonBody`]).
 //! - Every response carries the security headers of [`security_headers`]. No
 //!   CORS header is ever sent: the app is same-origin only, so a cross-site
 //!   `DELETE` fails its CORS preflight (our CSRF defence behind nginx
@@ -20,6 +23,7 @@
 //! the deferred-unlink list, at worst forgets files that the next open
 //! removes.
 
+pub mod alerts;
 pub mod assets;
 pub mod csv;
 pub mod error;
@@ -42,7 +46,7 @@ use axum::http::{HeaderName, HeaderValue};
 use axum::middleware::Next;
 use axum::response::IntoResponse;
 use axum::response::Response;
-use axum::routing::{delete, get};
+use axum::routing::{delete, get, post};
 use tokio::sync::Semaphore;
 use tracing::error;
 
@@ -75,7 +79,21 @@ pub struct AppState {
     /// Recent `/graph` answers (`limits.graph_cache_ttl*`).
     pub graph_cache: Arc<GraphCache>,
     /// Effective baseline settings, shared with the collector.
+    ///
+    /// **Lock order.** The collector's observer thread takes this lock for
+    /// reading while the collector holds the store lock (the novelty check
+    /// overlaps the batch write). A writer must therefore never hold the
+    /// write side while it acquires the store lock: settings writes save
+    /// to the DB in a store transaction, release the store lock, and only
+    /// then take this lock for writing ([`AppState::settings_write`]
+    /// serialises those two steps between writers).
     pub baseline_settings: Arc<std::sync::RwLock<netmap_types::BaselineSettings>>,
+    /// The settings' defaults (environment, else built-in).
+    pub baseline_defaults: Arc<netmap_types::BaselineSettings>,
+    /// Held by a settings write across its DB save and its update of
+    /// [`baseline_settings`](Self::baseline_settings), so two writes publish
+    /// in the order they saved. Never taken by the collector.
+    pub settings_write: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Request bounds. Defaults: JSON routes 30 s; at most 2 CSV exports at
@@ -144,15 +162,20 @@ impl AppState {
             baseline_settings: Arc::new(std::sync::RwLock::new(
                 crate::baseline::settings::builtin(),
             )),
+            baseline_defaults: Arc::new(crate::baseline::settings::builtin()),
+            settings_write: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
-    /// The same state sharing `settings` with the collector.
+    /// The same state sharing `settings` with the collector; `defaults`
+    /// are what `DELETE /settings` goes back to.
     pub fn with_baseline_settings(
         mut self,
         settings: Arc<std::sync::RwLock<netmap_types::BaselineSettings>>,
+        defaults: netmap_types::BaselineSettings,
     ) -> AppState {
         self.baseline_settings = settings;
+        self.baseline_defaults = Arc::new(defaults);
         self
     }
 
@@ -208,6 +231,17 @@ pub fn router_with_assets(state: AppState, assets: Arc<dyn AssetSource>) -> Rout
         .route("/hosts/{ip}/alerts", get(handlers::host_alerts))
         .route("/hosts/{ip}/files", get(handlers::host_files))
         .route("/hosts/{ip}/flows", get(handlers::host_flows))
+        .route("/alerts", get(alerts::list))
+        .route("/alerts/summary", get(alerts::summary_route))
+        .route("/alerts/bulk", post(alerts::bulk))
+        .route("/alerts/{id}", get(alerts::one).patch(alerts::patch))
+        .route("/alerts/{id}/accept", post(alerts::accept))
+        .route(
+            "/settings",
+            get(handlers::get_settings)
+                .put(handlers::put_settings)
+                .delete(handlers::reset_settings),
+        )
         .fallback(handlers::api_not_found)
         .method_not_allowed_fallback(handlers::api_method_not_allowed)
         .layer(axum::middleware::from_fn_with_state(
