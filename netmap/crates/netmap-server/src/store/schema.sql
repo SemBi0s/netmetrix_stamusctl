@@ -264,6 +264,21 @@ CREATE TABLE IF NOT EXISTS baseline_hours_done (
     hour TIMESTAMPTZ PRIMARY KEY
 );
 
+-- Alert occurrences written with each batch (one appender, cheap), folded
+-- into baseline_alerts in one set-based pass at most every 30 s.
+CREATE TABLE IF NOT EXISTS baseline_alert_log (
+    host           UHUGEINT,
+    kind           TEXT,
+    key            TEXT,
+    seen_kind      TEXT, -- baseline_seen.kind of a novelty, NULL otherwise
+    first_at       TIMESTAMPTZ,
+    last_at        TIMESTAMPTZ,
+    count          UBIGINT,
+    first_evidence TEXT,
+    evidence       TEXT,
+    may_open       BOOLEAN
+);
+
 -- Learning hours, seed progress.
 CREATE TABLE IF NOT EXISTS baseline_meta (
     key   TEXT PRIMARY KEY,

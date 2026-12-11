@@ -4,12 +4,12 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use duckdb::types::Value as DbValue;
-use duckdb::{Connection, OptionalExt, Transaction, appender_params_from_iter, params};
+use duckdb::{Connection, Transaction, appender_params_from_iter, params};
 use netmap_types::AlertKind;
 use serde_json::Value;
 
 use super::rules::ObsKind;
-use super::state::{AlertUpsert, BaselineDelta, Origin, SeenRow};
+use super::state::{BaselineDelta, Origin, SeenRow};
 
 /// Reads a `baseline_meta` value.
 pub fn meta_get(conn: &Connection, key: &str) -> Result<Option<String>> {
@@ -149,8 +149,30 @@ pub fn apply_delta(tx: &Transaction, d: &BaselineDelta) -> Result<()> {
             st.execute([key]).context("recording a learned hour")?;
         }
     }
-    for a in &d.alerts {
-        upsert_alert(tx, a, now)?;
+    if !d.alerts.is_empty() {
+        let mut app = tx.appender("baseline_alert_log")?;
+        for a in &d.alerts {
+            let seen_kind = ObsKind::ALL
+                .into_iter()
+                .find(|k| k.alert_kind() == a.kind)
+                .map_or(DbValue::Null, |k| DbValue::Text(k.as_str().to_owned()));
+            app.append_row(appender_params_from_iter([
+                DbValue::UHugeInt(a.host),
+                DbValue::Text(kind_str(a.kind)),
+                DbValue::Text(a.key.clone()),
+                seen_kind,
+                crate::store::ts(a.first_at),
+                crate::store::ts(a.at),
+                DbValue::UBigInt(a.count),
+                DbValue::Text(a.first_evidence.to_string()),
+                DbValue::Text(a.evidence.to_string()),
+                DbValue::Boolean(a.may_open),
+            ]))?;
+        }
+        app.flush().context("logging baseline alerts")?;
+    }
+    if d.fold_alerts {
+        fold_alerts(tx, now)?;
     }
     Ok(())
 }
@@ -166,74 +188,61 @@ fn seen_values(r: &SeenRow) -> [DbValue; 6] {
     ]
 }
 
-fn upsert_alert(tx: &Transaction, a: &AlertUpsert, now: DateTime<Utc>) -> Result<()> {
-    let kind = kind_str(a.kind);
-    // A key the user accepted while this batch was built never alerts.
-    if let Some(ok) = ObsKind::ALL.into_iter().find(|k| k.alert_kind() == a.kind) {
-        let origin: Option<String> = tx
-            .query_row(
-                "SELECT origin FROM baseline_seen WHERE host = ? AND kind = ? AND key = ?",
-                params![DbValue::UHugeInt(a.host), ok.as_str(), a.key],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        if origin.as_deref() == Some(Origin::Accepted.as_str()) {
-            return Ok(());
-        }
-    }
-    let open: Option<(i64, Option<String>)> = tx
-        .query_row(
-            "SELECT id, evidence FROM baseline_alerts
-             WHERE host = ? AND kind = ? AND key = ? AND status IN ('nouvelle', 'vue')
-             ORDER BY id DESC LIMIT 1",
-            params![DbValue::UHugeInt(a.host), kind, a.key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    match open {
-        Some((id, evidence)) => {
-            let first = evidence
-                .and_then(|e| serde_json::from_str::<Value>(&e).ok())
-                .and_then(|v| v.as_array().and_then(|a| a.first().cloned()))
-                .unwrap_or_else(|| a.first_evidence.clone());
-            let ev = Value::Array(vec![first, a.evidence.clone()]).to_string();
-            tx.execute(
-                "UPDATE baseline_alerts SET count = count + ?, last_ts = greatest(last_ts, ?),
-                   evidence = ?, updated_at = ? WHERE id = ?",
-                params![
-                    a.count,
-                    crate::store::ts(a.at),
-                    ev,
-                    crate::store::ts(now),
-                    id
-                ],
-            )
-            .context("updating a baseline alert")?;
-        }
-        None => {
-            let ev = if a.count > 1 {
-                vec![a.first_evidence.clone(), a.evidence.clone()]
-            } else {
-                vec![a.first_evidence.clone()]
-            };
-            tx.execute(
-                "INSERT INTO baseline_alerts
-                   (id, host, kind, key, status, first_ts, last_ts, count, evidence, expected, updated_at)
-                 VALUES (nextval('baseline_alert_id'), ?, ?, ?, 'nouvelle', ?, ?, ?, ?, NULL, ?)",
-                params![
-                    DbValue::UHugeInt(a.host),
-                    kind,
-                    a.key,
-                    crate::store::ts(a.first_at),
-                    crate::store::ts(a.at),
-                    a.count,
-                    Value::Array(ev).to_string(),
-                    crate::store::ts(now)
-                ],
-            )
-            .context("inserting a baseline alert")?;
-        }
-    }
+/// Folds `baseline_alert_log` into `baseline_alerts`, set-based:
+/// - the open alert (`nouvelle` or `vue`) of each (host, kind, key) gets
+///   `count += n`, `last_ts`, and evidence `[its first, latest]`;
+/// - without one, a new `nouvelle` alert is inserted only if some occurrence
+///   may open one (a first sight, or a recurring kind; ruling R14) and the
+///   key is not `accepted`.
+///
+/// Evidence is a JSON array of compact JSON objects separated by `,\n`:
+/// compact JSON never holds a raw newline, so the first element is found
+/// without a JSON parser (the json extension is not linked, R7).
+pub fn fold_alerts(tx: &Transaction, now: DateTime<Utc>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE OR REPLACE TEMP TABLE fold_alerts AS
+         SELECT host, kind, key, any_value(seen_kind) AS seen_kind,
+                min(first_at) AS first_at, max(last_at) AS last_at, sum(count)::UBIGINT AS cnt,
+                arg_min(first_evidence, first_at) AS first_ev, arg_max(evidence, last_at) AS ev,
+                bool_or(may_open) AS may_open
+         FROM baseline_alert_log GROUP BY host, kind, key",
+    )
+    .context("aggregating the alert log")?;
+    tx.execute(
+        "UPDATE baseline_alerts AS a SET
+           count = a.count + f.cnt,
+           last_ts = greatest(a.last_ts, f.last_at),
+           evidence = '[' || CASE WHEN strpos(a.evidence, ',' || chr(10)) > 0
+                                  THEN substr(a.evidence, 2, strpos(a.evidence, ',' || chr(10)) - 2)
+                                  ELSE substr(a.evidence, 2, length(a.evidence) - 2) END
+                      || ',' || chr(10) || f.ev || ']',
+           updated_at = ?
+         FROM temp.fold_alerts AS f
+         WHERE a.host = f.host AND a.kind = f.kind AND a.key = f.key
+           AND a.status IN ('nouvelle', 'vue')",
+        params![crate::store::ts(now)],
+    )
+    .context("updating open baseline alerts")?;
+    tx.execute(
+        "INSERT INTO baseline_alerts
+           (id, host, kind, key, status, first_ts, last_ts, count, evidence, expected, updated_at)
+         SELECT nextval('baseline_alert_id'), f.host, f.kind, f.key, 'nouvelle', f.first_at, f.last_at,
+                f.cnt,
+                CASE WHEN f.cnt > 1 THEN '[' || f.first_ev || ',' || chr(10) || f.ev || ']'
+                     ELSE '[' || f.first_ev || ']' END,
+                NULL, ?
+         FROM temp.fold_alerts AS f
+         WHERE f.may_open
+           AND NOT EXISTS (SELECT 1 FROM baseline_alerts AS a
+                           WHERE a.host = f.host AND a.kind = f.kind AND a.key = f.key
+                             AND a.status IN ('nouvelle', 'vue'))
+           AND NOT EXISTS (SELECT 1 FROM baseline_seen AS b
+                           WHERE b.host = f.host AND b.kind = f.seen_kind AND b.key = f.key
+                             AND b.origin = 'accepted')",
+        params![crate::store::ts(now)],
+    )
+    .context("inserting baseline alerts")?;
+    tx.execute_batch("DELETE FROM baseline_alert_log; DROP TABLE temp.fold_alerts;")
+        .context("clearing the alert log")?;
     Ok(())
 }

@@ -47,6 +47,10 @@ const REFRESH_FLUSH_ROWS: usize = 4096;
 /// …or this long (wall clock) after the previous write: each write costs a
 /// staged `UPDATE` (~10 ms), too much for every batch.
 const REFRESH_FLUSH_EVERY: Duration = Duration::minutes(5);
+/// Alert occurrences are logged with every batch and folded into
+/// `baseline_alerts` at most this often: one set-based fold costs ~4
+/// statements, too much for every batch when many keys alert.
+pub const ALERT_FOLD_EVERY: Duration = Duration::seconds(30);
 /// Idle scan windows are dropped every this many scan attempts.
 const SCAN_PRUNE_EVERY: u32 = 4096;
 
@@ -101,6 +105,12 @@ pub struct AlertUpsert {
     pub count: u64,
     pub first_evidence: Value,
     pub evidence: Value,
+    /// Whether this upsert may open a new alert when none is open: true for
+    /// the first sight of a key (a miss) and for the recurring kinds
+    /// (`port_scan`). A later sight of an already-seen key only updates an
+    /// open alert (ruling R14: a novelty marked `traitee`, or purged by
+    /// retention, never reopens).
+    pub may_open: bool,
 }
 
 type SeenKey = (u128, ObsKind, String);
@@ -163,23 +173,36 @@ pub struct BaselineDelta {
     /// ~10 ms for a staged upsert. While seeding runs, both write the table
     /// and the upsert is used (ruling R6).
     pub append: bool,
+    /// Fold `baseline_alert_log` into `baseline_alerts` in this batch
+    /// (after appending `alerts`).
+    pub fold_alerts: bool,
     alert_at: HashMap<AlertKey, usize>,
 }
 
 impl BaselineDelta {
     pub fn is_empty(&self) -> bool {
-        self.seen.is_empty()
+        !self.fold_alerts
+            && self.seen.is_empty()
             && self.refreshed.is_empty()
             && self.alerts.is_empty()
             && self.learned_hours.is_empty()
     }
 
-    fn push_alert(&mut self, host: u128, kind: AlertKind, key: &str, at: DateTime<Utc>, ev: Value) {
+    fn push_alert(
+        &mut self,
+        host: u128,
+        kind: AlertKind,
+        key: &str,
+        at: DateTime<Utc>,
+        ev: Value,
+        may_open: bool,
+    ) {
         let k = (host, kind, key.to_owned());
         match self.alert_at.get(&k) {
             Some(&i) => {
                 let a = &mut self.alerts[i];
                 a.count += 1;
+                a.may_open |= may_open;
                 if at >= a.at {
                     a.at = at;
                     a.evidence = ev;
@@ -196,6 +219,7 @@ impl BaselineDelta {
                     count: 1,
                     first_evidence: ev.clone(),
                     evidence: ev,
+                    may_open,
                 });
             }
         }
@@ -243,6 +267,10 @@ pub struct BaselineState {
     /// harmless, forgetting counts in days).
     refresh_buf: Vec<SeenRow>,
     refresh_flushed: Option<DateTime<Utc>>,
+    /// `baseline_alert_log` may hold rows not folded yet.
+    unfolded: bool,
+    last_fold: Option<DateTime<Utc>>,
+    fold_every: Duration,
 }
 
 impl BaselineState {
@@ -265,6 +293,10 @@ impl BaselineState {
             scan_ticks: 0,
             refresh_buf: Vec::new(),
             refresh_flushed: None,
+            // A previous run may have left occurrences in the log.
+            unfolded: true,
+            last_fold: None,
+            fold_every: ALERT_FOLD_EVERY,
         };
         st.reload(conn)?;
         Ok(st)
@@ -293,6 +325,25 @@ impl BaselineState {
         Ok(())
     }
 
+    /// How often logged alert occurrences are folded (tests use zero).
+    pub fn set_alert_fold_every(&mut self, d: Duration) {
+        self.fold_every = d;
+    }
+
+    /// Unfolded alert occurrences wait and the fold interval has passed.
+    pub fn fold_due(&self, now: DateTime<Utc>) -> bool {
+        self.unfolded && self.last_fold.is_none_or(|l| now >= l + self.fold_every)
+    }
+
+    /// Ends a batch's delta: schedules the alert fold when due.
+    pub fn finish_batch(&mut self, now: DateTime<Utc>, out: &mut BaselineDelta) {
+        let waiting = self.unfolded || !out.alerts.is_empty();
+        if waiting && self.last_fold.is_none_or(|l| now >= l + self.fold_every) {
+            out.fold_alerts = true;
+            self.last_fold = Some(now);
+        }
+    }
+
     /// Seeding (Task 5) done: live observation may alert.
     pub fn seeded(&self) -> bool {
         self.seeded
@@ -317,8 +368,15 @@ impl BaselineState {
         self.seen.len() + self.pending.len()
     }
 
-    /// Feeds one flow. Only dataset `live` is observed.
-    pub fn observe(&mut self, f: &FlowEv, now: DateTime<Utc>, out: &mut BaselineDelta) {
+    /// Feeds one flow. Only dataset `live` is observed. `learn_only`
+    /// (a first back-fill, until it has caught up once) never alerts.
+    pub fn observe(
+        &mut self,
+        f: &FlowEv,
+        now: DateTime<Utc>,
+        learn_only: bool,
+        out: &mut BaselineDelta,
+    ) {
         if f.dataset != "live" {
             return;
         }
@@ -329,7 +387,8 @@ impl BaselineState {
             self.learn_hour(f.ts, out);
         }
         let min = settings.min_learning_hours;
-        let alerting = self.seeded
+        let alerting = !learn_only
+            && self.seeded
             && !future
             && now - f.ts < ALERT_MAX_AGE
             && learning_done(self.learned_hours() as u32, min);
@@ -452,7 +511,7 @@ impl BaselineState {
                 });
             }
             if origin == Origin::Alerted && may_alert(self) {
-                out.push_alert(key.0, alert_kind, &key.2, f.ts, self.evidence(f));
+                out.push_alert(key.0, alert_kind, &key.2, f.ts, self.evidence(f), false);
             }
             return;
         }
@@ -472,7 +531,7 @@ impl BaselineState {
             origin,
         });
         if alert {
-            out.push_alert(key.0, alert_kind, &key.2, f.ts, self.evidence(f));
+            out.push_alert(key.0, alert_kind, &key.2, f.ts, self.evidence(f), true);
         }
         self.pending.insert(
             key,
@@ -527,7 +586,7 @@ impl BaselineState {
             .map(|(ip, k)| json!({"ip": u128_to_ip(*ip).to_string(), "key": k}))
             .collect();
         let ev = json!({"ports": ports.len(), "targets": targets.len(), "sample": sample});
-        out.push_alert(host, AlertKind::PortScan, "", ts, ev);
+        out.push_alert(host, AlertKind::PortScan, "", ts, ev, true);
     }
 
     fn evidence(&self, f: &FlowEv) -> Value {
@@ -564,6 +623,11 @@ impl BaselineState {
                     });
                 }
             }
+        }
+        if delta.fold_alerts {
+            self.unfolded = false;
+        } else if !delta.alerts.is_empty() {
+            self.unfolded = true;
         }
         for h in &delta.learned_hours {
             let h = hour_index(*h);

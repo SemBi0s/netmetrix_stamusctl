@@ -664,6 +664,9 @@ pub struct CollectorConfig {
     pub stop: Option<watch::Receiver<bool>>,
     /// Baseline settings, shared with the API (built-in defaults if unset).
     pub baseline_settings: Arc<RwLock<BaselineSettings>>,
+    /// How often logged alert occurrences are folded into `baseline_alerts`
+    /// (`ALERT_FOLD_EVERY`, 30 s).
+    pub alert_fold_every: chrono::Duration,
 }
 
 impl CollectorConfig {
@@ -681,6 +684,7 @@ impl CollectorConfig {
             missing_retry: Duration::from_secs(2),
             stop: None,
             baseline_settings: Arc::new(RwLock::new(crate::baseline::settings::builtin())),
+            alert_fold_every: crate::baseline::state::ALERT_FOLD_EVERY,
         }
     }
 }
@@ -711,6 +715,7 @@ struct Shared {
     health: Arc<HealthCounters>,
     networks: Arc<Networks>,
     baseline_settings: Arc<RwLock<BaselineSettings>>,
+    alert_fold_every: chrono::Duration,
 }
 
 /// Collector state, moved into each blocking tick and back.
@@ -727,6 +732,9 @@ struct State {
     /// of a batch that never committed are observed again). `None` until a
     /// load succeeds: nothing is observed meanwhile.
     baseline: Option<BaselineState>,
+    /// The collector has reached the end of `eve.json` at least once. Until
+    /// then a first back-fill (`Plan::Backfill`) only learns (§6.2).
+    caught_up_once: bool,
     /// Last open error logged, to log each distinct one once.
     open_err: Option<String>,
 }
@@ -748,6 +756,7 @@ pub async fn run_collector(
         health,
         networks: cfg.networks.clone(),
         baseline_settings: cfg.baseline_settings.clone(),
+        alert_fold_every: cfg.alert_fold_every,
     });
     let mut stop = cfg.stop.clone();
     let mut start = cfg.start.clone();
@@ -813,6 +822,7 @@ async fn initial_state(cfg: &CollectorConfig, sh: &Arc<Shared>, start: Option<St
         pending: None,
         agg: Aggregator::new(cfg.networks.clone()),
         baseline: None,
+        caught_up_once: false,
         open_err: None,
     }
 }
@@ -832,7 +842,8 @@ fn prepare_baseline(st: &mut State, sh: &Shared) {
             sh.baseline_settings.clone(),
             sh.networks.clone(),
         ) {
-            Ok(b) => {
+            Ok(mut b) => {
+                b.set_alert_fold_every(sh.alert_fold_every);
                 info!(
                     keys = b.keys(),
                     learned_hours = b.learned_hours(),
@@ -925,7 +936,9 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
         .store(t.path_present(), Ordering::Relaxed);
     let read_something = !lines.is_empty() || oversized > 0;
     if !read_something && st.committed.as_ref() == Some(&checkpoint) {
+        st.caught_up_once = true;
         sh.health.record_caught_up();
+        fold_when_idle(st, sh, checkpoint);
         return Tick::Idle;
     }
 
@@ -970,6 +983,7 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
     // The novelty check runs on its own thread while DuckDB writes the
     // rest of the batch; its delta joins the same transaction.
     let now = Utc::now();
+    let learn_only = st.plan == Plan::Backfill && !st.caught_up_once;
     let baseline = &mut st.baseline;
     let (res, delta) = std::thread::scope(|s| {
         let events = &batch.events;
@@ -978,9 +992,10 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
             if let Some(b) = baseline.as_mut() {
                 for ev in events {
                     if let Event::Flow(f) = ev {
-                        b.observe(f, now, &mut delta);
+                        b.observe(f, now, learn_only, &mut delta);
                     }
                 }
+                b.finish_batch(now, &mut delta);
             }
             delta
         });
@@ -995,6 +1010,7 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
         return Tick::Retry;
     }
     if at_eof {
+        st.caught_up_once = true;
         sh.health.record_caught_up();
     }
     if read_something {
@@ -1002,6 +1018,24 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
     } else {
         Tick::Idle
     }
+}
+
+/// While nothing is read, still folds logged alert occurrences once due
+/// (an empty batch: same checkpoint, the fold only).
+fn fold_when_idle(st: &mut State, sh: &Shared, checkpoint: Checkpoint) {
+    let now = Utc::now();
+    let Some(b) = st.baseline.as_mut().filter(|b| b.fold_due(now)) else {
+        return;
+    };
+    let mut delta = BaselineDelta::default();
+    b.finish_batch(now, &mut delta);
+    let batch = Batch {
+        events: Vec::new(),
+        rollups: Default::default(),
+        checkpoint,
+        baseline: delta,
+    };
+    commit(st, sh, batch, None);
 }
 
 /// Writes `batch`; on failure keeps it for the next tick (the tailer is

@@ -115,7 +115,7 @@ fn rig(s: Setup) -> Rig {
         }
     }
     let settings = Arc::new(RwLock::new(netmap_server::baseline::settings::builtin()));
-    let state = BaselineState::load(&store.reader().unwrap(), settings.clone(), nets()).unwrap();
+    let state = load_state(&store, &settings);
     Rig {
         _dir: dir,
         store,
@@ -124,6 +124,13 @@ fn rig(s: Setup) -> Rig {
         offset: 0,
         now,
     }
+}
+
+/// Loads the state as the collector does, alerts folded at every batch.
+fn load_state(store: &Store, settings: &Arc<RwLock<BaselineSettings>>) -> BaselineState {
+    let mut st = BaselineState::load(&store.reader().unwrap(), settings.clone(), nets()).unwrap();
+    st.set_alert_fold_every(Duration::zero());
+    st
 }
 
 fn know(c: &duckdb::Connection, host: &str, kind: &str, key: &str, origin: &str, t: DateTime<Utc>) {
@@ -139,8 +146,9 @@ impl Rig {
     fn batch(&mut self, flows: &[FlowEv]) -> Batch {
         let mut delta = BaselineDelta::default();
         for f in flows {
-            self.state.observe(f, self.now, &mut delta);
+            self.state.observe(f, self.now, false, &mut delta);
         }
+        self.state.finish_batch(self.now, &mut delta);
         self.offset += 1;
         Batch {
             events: Vec::new(),
@@ -328,7 +336,9 @@ fn repeat_increments_count_not_new_alert() {
 }
 
 #[test]
-fn repeat_after_traitee_opens_new_alert() {
+fn novelty_traitee_never_reopens() {
+    // Ruling R14: a handled novelty does not come back on later flows (nor
+    // after its row is purged by retention).
     let mut r = rig(PAST_LEARNING);
     let now = r.now;
     r.feed(&[flow(
@@ -344,14 +354,58 @@ fn repeat_after_traitee_opens_new_alert() {
         .execute_batch("UPDATE baseline_alerts SET status = 'traitee'")
         .unwrap();
     r.feed(&[flow("10.0.0.1", "10.0.0.2", 445, true, now)]);
-    let svc: Vec<Alert> = r
-        .alerts_of("10.0.0.2")
-        .into_iter()
-        .filter(|a| a.kind == "new_service")
-        .collect();
-    assert_eq!(svc.len(), 2);
-    assert_eq!((svc[0].status.as_str(), svc[0].count), ("traitee", 1));
-    assert_eq!((svc[1].status.as_str(), svc[1].count), ("nouvelle", 1));
+    let a = r.alerts();
+    assert_eq!(a.len(), 2, "{a:?}"); // new_service + new_dst_port
+    assert!(a.iter().all(|a| a.status == "traitee" && a.count == 1));
+    // Purged by retention: still no reopening.
+    r.store
+        .reader()
+        .unwrap()
+        .execute_batch("DELETE FROM baseline_alerts")
+        .unwrap();
+    r.feed(&[flow(
+        "10.0.0.1",
+        "10.0.0.2",
+        445,
+        true,
+        now + Duration::minutes(1),
+    )]);
+    assert!(r.alerts().is_empty());
+}
+
+#[test]
+fn port_scan_after_traitee_opens_new_alert() {
+    let mut r = rig(PAST_LEARNING);
+    let now = r.now;
+    let scan = |t0: DateTime<Utc>| -> Vec<FlowEv> {
+        (1..=30u16)
+            .map(|p| {
+                flow(
+                    "10.0.0.1",
+                    "10.0.0.2",
+                    p,
+                    false,
+                    t0 + Duration::milliseconds(i64::from(p)),
+                )
+            })
+            .collect()
+    };
+    r.feed(&scan(now - Duration::minutes(20)));
+    assert_eq!(r.alerts().len(), 1);
+    r.store
+        .reader()
+        .unwrap()
+        .execute_batch("UPDATE baseline_alerts SET status = 'traitee'")
+        .unwrap();
+    // A later scan, once the window has emptied: a new alert.
+    r.feed(&scan(now));
+    let a = r.alerts();
+    assert_eq!(a.len(), 2, "{a:?}");
+    assert_eq!((a[0].status.as_str(), a[0].count), ("traitee", 1));
+    assert_eq!(
+        (a[1].kind.as_str(), a[1].status.as_str(), a[1].count),
+        ("port_scan", "nouvelle", 1)
+    );
 }
 
 #[test]
@@ -377,7 +431,7 @@ fn accepted_key_never_alerts() {
             now - Duration::days(1),
         );
     }
-    r.state = BaselineState::load(&r.store.reader().unwrap(), r.settings.clone(), nets()).unwrap();
+    r.state = load_state(&r.store, &r.settings);
     r.feed(&[flow("10.0.0.1", "10.0.0.2", 445, true, now)]);
     assert!(r.alerts().is_empty());
 
@@ -509,7 +563,7 @@ fn host_learning_survives_restart() {
     let t0 = r.now - Duration::hours(10);
     r.now = t0;
     r.feed(&[flow("10.0.0.9", "10.0.0.1", 22, true, t0)]);
-    r.state = BaselineState::load(&r.store.reader().unwrap(), r.settings.clone(), nets()).unwrap();
+    r.state = load_state(&r.store, &r.settings);
     assert_eq!(r.state.learned_hours(), 72 + 1);
     r.now = t0 + Duration::hours(1);
     r.feed(&[flow("10.0.0.9", "10.0.0.2", 8080, true, r.now)]);
@@ -679,6 +733,7 @@ async fn collector_commit_failure_then_retry_single_alert() {
     cfg.idle_sleep = StdDuration::from_millis(20);
     cfg.missing_retry = StdDuration::from_millis(20);
     cfg.stop = Some(rx);
+    cfg.alert_fold_every = Duration::zero();
     let h = tokio::spawn(run_collector(cfg, store.clone(), health.clone()));
     let count = |q: &str| -> i64 {
         store
@@ -754,4 +809,111 @@ fn last_seen_refreshes_are_buffered_then_written() {
     // Both sides of the key (service and contacted port) moved forward.
     assert_eq!(fresh(&r), 2);
     assert!(r.alerts().iter().all(|a| a.key != "tcp/445"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backfill_learns_only_then_live_alerts() {
+    // A first back-fill of 80 h (learning completes inside it, its last
+    // lines are minutes old) raises nothing; the first live line after the
+    // catch-up with a new key does.
+    let dir = TempDir::new().unwrap();
+    let eve = dir.path().join("eve.json");
+    let store = open(&dir);
+    meta_set(&store.reader().unwrap(), "seed_state", "done").unwrap();
+    let now = Utc::now();
+    let mut lines = String::new();
+    for h in (0..80i64).rev() {
+        let t = now - Duration::hours(h) - Duration::minutes(5);
+        // Known pair, and each hour a port never seen before.
+        lines.push_str(&eve_flow("10.0.0.1", "10.0.0.2", 22, t));
+        lines.push_str(&eve_flow("10.0.0.1", "10.0.0.2", 1000 + h as u16, t));
+    }
+    std::fs::write(&eve, lines).unwrap();
+    let store = Arc::new(Mutex::new(store));
+    let health = Arc::new(HealthCounters::new(dir.path().join("data")));
+    let (tx, rx) = watch::channel(false);
+    let mut cfg = CollectorConfig::new(eve.clone(), "suricata".into(), nets());
+    cfg.backfill = true;
+    cfg.idle_sleep = StdDuration::from_millis(20);
+    cfg.missing_retry = StdDuration::from_millis(20);
+    cfg.stop = Some(rx);
+    cfg.alert_fold_every = Duration::zero();
+    let h = tokio::spawn(run_collector(cfg, store.clone(), health.clone()));
+    let count = |q: &str| -> i64 {
+        store
+            .lock()
+            .unwrap()
+            .reader()
+            .unwrap()
+            .query_row(q, [], |r| r.get(0))
+            .unwrap()
+    };
+    let wait = |n: i64| {
+        let count = &count;
+        async move {
+            for _ in 0..500 {
+                if count("SELECT count(*) FROM flows") == n {
+                    return;
+                }
+                tokio::time::sleep(StdDuration::from_millis(20)).await;
+            }
+            panic!("flows never reached {n}");
+        }
+    };
+    wait(160).await;
+    // Caught up (idle ticks follow the last commit).
+    for _ in 0..500 {
+        if health.snapshot().caught_up {
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(20)).await;
+    }
+    assert!(count("SELECT count(*) FROM baseline_meta WHERE key LIKE 'learned_hour:%'") >= 72);
+    assert_eq!(count("SELECT count(*) FROM baseline_alerts"), 0);
+    let mut f = std::fs::OpenOptions::new().append(true).open(&eve).unwrap();
+    std::io::Write::write_all(
+        &mut f,
+        eve_flow("10.0.0.1", "10.0.0.2", 9999, Utc::now()).as_bytes(),
+    )
+    .unwrap();
+    wait(161).await;
+    tx.send(true).unwrap();
+    tokio::time::timeout(StdDuration::from_secs(10), h)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        count("SELECT count(*) FROM baseline_alerts WHERE key = 'tcp/9999'"),
+        2
+    );
+    assert_eq!(count("SELECT count(*) FROM baseline_alerts"), 2);
+}
+
+#[test]
+fn alert_occurrences_fold_at_most_every_30_s() {
+    let mut r = rig(PAST_LEARNING);
+    r.state
+        .set_alert_fold_every(netmap_server::baseline::state::ALERT_FOLD_EVERY);
+    let now = r.now;
+    let svc = |r: &Rig| {
+        r.alerts_of("10.0.0.2")
+            .into_iter()
+            .find(|a| a.kind == "new_service")
+            .map(|a| a.count)
+    };
+    // First batch after a load: folded at once.
+    r.feed(&[flow("10.0.0.1", "10.0.0.2", 445, true, now)]);
+    assert_eq!(svc(&r), Some(1));
+    // 10 s later: logged, not folded yet.
+    r.now = now + Duration::seconds(10);
+    r.feed(&[flow("10.0.0.1", "10.0.0.2", 445, true, r.now)]);
+    assert_eq!(svc(&r), Some(1));
+    assert_eq!(r.sql("SELECT count(*) FROM baseline_alert_log"), 2); // service and contacted port
+    // 31 s after the fold: both folded, the log is empty.
+    r.now = now + Duration::seconds(31);
+    r.feed(&[flow("10.0.0.1", "10.0.0.2", 445, true, r.now)]);
+    assert_eq!(svc(&r), Some(3));
+    assert_eq!(r.sql("SELECT count(*) FROM baseline_alert_log"), 0);
+    let a = r.alerts_of("10.0.0.2");
+    assert_eq!(a[0].evidence.len(), 2);
 }
