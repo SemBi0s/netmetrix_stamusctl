@@ -388,11 +388,12 @@ fn HostCards(ip: String, data: HostData) -> impl IntoView {
     let ip_n = ip.clone();
     // "Alertes de ligne de base": left out when the host has none open.
     let links = link_state();
+    let ip_b = ip.clone();
     let baseline = Memo::new(move |_| {
         data.baseline.with(|b| match b {
             Load::Ready(v) => serde_json::from_value::<netmap_types::AlertPage>(v.clone())
                 .ok()
-                .map(|p| super::alertes_vm::host_alerts_html(&p, &links.get()))
+                .map(|p| super::alertes_vm::host_alerts_html(&p, &ip_b, &links.get()))
                 .filter(|h| !h.is_empty()),
             _ => None,
         })

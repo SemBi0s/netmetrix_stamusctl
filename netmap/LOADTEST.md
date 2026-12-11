@@ -253,6 +253,7 @@ host page's alerts card; CI step "Front-end size gate"). Measured with
 | Before the Alertes page (a9635df) | 592 362 B |
 | With the Alertes page and the nav badge (Task 7, fix round 1) | 647 219 B |
 | With the Paramètres page and the host alerts card (Task 8) | 685 819 B |
+| Task 8 fix round 1 (u64 settings, shared labels) | 687 747 B |
 
 ## Benches (`#[ignore]`, release, `--test-threads=1`, slow machine phase)
 

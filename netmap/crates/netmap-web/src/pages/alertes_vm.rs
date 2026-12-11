@@ -227,19 +227,33 @@ pub fn host_alerts_path(ip: &str) -> String {
 /// `/netmap/alertes/<id>?<view query>`: the alert's side panel.
 fn alert_href(id: i64, st: &ViewState) -> String {
     let q = st.to_query();
-    let base = format!("{}/alertes", crate::shell::BASE_PATH);
-    match (id, q.is_empty()) {
-        (0, true) => base,
-        (0, false) => format!("{base}?{q}"),
-        (_, true) => format!("{base}/{id}"),
-        (_, false) => format!("{base}/{id}?{q}"),
+    let base = format!("{}/alertes/{id}", crate::shell::BASE_PATH);
+    if q.is_empty() {
+        base
+    } else {
+        format!("{base}?{q}")
     }
+}
+
+/// Query parameter of `/alertes` that presets the host filter (read once
+/// when the page mounts).
+pub const HOST_PARAM: &str = "host";
+
+/// `/netmap/alertes?<view query>&host=<ip>`: the list filtered on a host.
+pub fn host_list_href(ip: &str, st: &ViewState) -> String {
+    let q = st.to_query();
+    let sep = if q.is_empty() { "" } else { "&" };
+    format!(
+        "{}/alertes?{q}{sep}{HOST_PARAM}={}",
+        crate::shell::BASE_PATH,
+        encode(ip)
+    )
 }
 
 /// The host page's "Alertes de ligne de base" list as escaped HTML, newest
 /// first, each line a link to the alert's panel; empty when the host has no
 /// open alert (the card is then left out).
-pub fn host_alerts_html(p: &AlertPage, st: &ViewState) -> String {
+pub fn host_alerts_html(p: &AlertPage, ip: &str, st: &ViewState) -> String {
     if p.items.is_empty() {
         return String::new();
     }
@@ -274,7 +288,7 @@ pub fn host_alerts_html(p: &AlertPage, st: &ViewState) -> String {
         let _ = write!(
             h,
             "<p class=\"host-none\"><a href=\"{}\">Voir toutes les alertes</a></p>",
-            esc(&alert_href(0, st))
+            esc(&host_list_href(ip, st))
         );
     }
     h
@@ -1282,7 +1296,10 @@ mod tests {
             items: vec![],
             next_cursor: None,
         };
-        assert_eq!(host_alerts_html(&empty, &ViewState::default()), "");
+        assert_eq!(
+            host_alerts_html(&empty, "10.0.0.5", &ViewState::default()),
+            ""
+        );
         let mut a = alert(7, AlertKind::NewService, t(10, 0), vec![]);
         a.key = "<img src=x onerror=alert(1)>".into();
         let mut b = alert(9, AlertKind::NewHost, t(11, 0), vec![]);
@@ -1292,7 +1309,7 @@ mod tests {
             items: vec![a, b],
             next_cursor: Some("c".into()),
         };
-        let html = host_alerts_html(&page, &ViewState::default());
+        let html = host_alerts_html(&page, "10.0.0.5", &ViewState::default());
         assert!(!html.contains("<img"), "{html}");
         assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
         assert!(html.contains("href=\"/netmap/alertes/7\""), "{html}");
@@ -1301,7 +1318,10 @@ mod tests {
         assert!(html.find("/alertes/9").unwrap() < html.find("/alertes/7").unwrap());
         assert!(html.contains("Nouveau port en écoute"));
         assert!(html.contains(">Vue<"));
-        // More open alerts than shown: a link to the Alertes page.
-        assert!(html.contains("Voir toutes les alertes"), "{html}");
+        // More open alerts than shown: the Alertes page filtered on the host.
+        assert!(
+            html.contains("href=\"/netmap/alertes?host=10.0.0.5\">Voir toutes les alertes"),
+            "{html}"
+        );
     }
 }

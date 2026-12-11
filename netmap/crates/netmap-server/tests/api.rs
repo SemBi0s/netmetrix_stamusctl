@@ -2225,7 +2225,14 @@ mod baseline_api {
                 json!({"min_learning_hours": 10}),
                 "Durée minimale d'apprentissage",
             ),
-            (json!({"spike_factor": 50}), "Facteur de pic"),
+            (
+                json!({"spike_factor": 50}),
+                "Sensibilité des pics (facteur) : valeur attendue entre 1,5 et 20.",
+            ),
+            (
+                json!({"scan_min_ports": 4}),
+                "Ports minimum pour un balayage : valeur attendue entre 5 et 10000.",
+            ),
             (json!({"scan_min_ports": "beaucoup"}), "scan_min_ports"),
             (json!({"couleur": "bleu"}), "Paramètre inconnu"),
             (

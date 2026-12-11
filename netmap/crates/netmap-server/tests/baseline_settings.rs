@@ -199,7 +199,7 @@ fn with_value(key: &str, v: f64) -> BaselineSettings {
 /// beyond each refused, unbounded fields take a huge value.
 #[test]
 fn validate_matches_the_shared_range_table() {
-    for (key, lo, hi) in netmap_types::BASELINE_RANGES {
+    for (key, label, lo, hi) in netmap_types::BASELINE_RANGES {
         let step = if key == "spike_factor" { 0.1 } else { 1.0 };
         assert!(
             settings::validate(&with_value(key, lo)).is_ok(),
@@ -217,10 +217,8 @@ fn validate_matches_the_shared_range_table() {
                     settings::validate(&with_value(key, hi)).is_ok(),
                     "{key}={hi}"
                 );
-                assert!(
-                    settings::validate(&with_value(key, hi + step)).is_err(),
-                    "{key} above {hi}"
-                );
+                let e = settings::validate(&with_value(key, hi + step)).unwrap_err();
+                assert!(e.starts_with(&format!("{label} : valeur attendue")), "{e}");
             }
             None => assert!(
                 settings::validate(&with_value(key, 1e12)).is_ok(),

@@ -7,6 +7,9 @@ pub fn Switch(
     #[prop(optional, into)] label: Option<String>,
     #[prop(into, optional)] disabled: Signal<bool>,
     #[prop(optional, into)] id: Option<String>,
+    /// Id of an element that describes the switch (`aria-describedby`).
+    #[prop(into, optional)]
+    described_by: Signal<Option<String>>,
 ) -> impl IntoView {
     let id = id.unwrap_or_else(|| auto_id("nmx-switch"));
     view! {
@@ -18,6 +21,7 @@ pub fn Switch(
                 class="nmx-switch__track"
                 class:nmx-switch__track--on=move || checked.get()
                 aria-checked=move || checked.get().to_string()
+                aria-describedby=move || described_by.get()
                 disabled=move || disabled.get()
                 on:click=move |_| checked.update(|c| *c = !*c)
                 on:keydown=move |ev| {

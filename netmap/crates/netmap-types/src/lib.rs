@@ -464,20 +464,59 @@ pub struct BaselineSettings {
     pub new_host_ipv6: bool,
 }
 
-/// Allowed values of each numeric [`BaselineSettings`] field (spec §7):
-/// `(key, min, max)`, both inclusive, `max` `None` when unbounded. Every
-/// field but `spike_factor` is a whole number. The server's validation and
-/// the web form are both tested against this one table.
-pub const BASELINE_RANGES: [(&str, f64, Option<f64>); 8] = [
-    ("min_learning_hours", 24.0, Some(720.0)),
-    ("spike_factor", 1.5, Some(20.0)),
-    ("spike_floor_bytes", 0.0, None),
-    ("spike_floor_flows", 0.0, None),
-    ("silence_min_flows", 1.0, None),
-    ("scan_min_ports", 5.0, Some(10_000.0)),
-    ("alert_retention_days", 7.0, Some(3650.0)),
-    ("baseline_forget_days", 7.0, Some(3650.0)),
+/// Each numeric [`BaselineSettings`] field (spec §7, ruling R32):
+/// `(key, French label, min, max)`, bounds inclusive, `max` `None` when
+/// unbounded. Every field but `spike_factor` is a whole number. The labels
+/// are the web form's and the server's validation messages'; the server's
+/// validation and the web form are both tested against this one table.
+pub const BASELINE_RANGES: [(&str, &str, f64, Option<f64>); 8] = [
+    (
+        "min_learning_hours",
+        "Durée minimale d'apprentissage (heures)",
+        24.0,
+        Some(720.0),
+    ),
+    (
+        "spike_factor",
+        "Sensibilité des pics (facteur)",
+        1.5,
+        Some(20.0),
+    ),
+    ("spike_floor_bytes", "Seuil de volume (octets)", 0.0, None),
+    ("spike_floor_flows", "Seuil de volume (flux)", 0.0, None),
+    (
+        "silence_min_flows",
+        "Flux minimum pour un silence",
+        1.0,
+        None,
+    ),
+    (
+        "scan_min_ports",
+        "Ports minimum pour un balayage",
+        5.0,
+        Some(10_000.0),
+    ),
+    (
+        "alert_retention_days",
+        "Conservation des alertes (jours)",
+        7.0,
+        Some(3650.0),
+    ),
+    (
+        "baseline_forget_days",
+        "Oubli d'une machine absente (jours)",
+        7.0,
+        Some(3650.0),
+    ),
 ];
+
+/// The French label of a [`BASELINE_RANGES`] key (the key itself when unknown).
+pub fn setting_label(key: &str) -> &str {
+    BASELINE_RANGES
+        .iter()
+        .find(|r| r.0 == key)
+        .map_or(key, |r| r.1)
+}
 
 /// Effective settings, the defaults (env or built-in), the keys saved in the
 /// UI and read-only facts (spec §7).

@@ -138,7 +138,7 @@ pub fn TopBar() -> impl IntoView {
                 <ThemeSwitch />
                 <a
                     class="topbar__settings"
-                    href="/netmap/parametres"
+                    href=format!("{}/parametres", super::BASE_PATH)
                     aria-current=move || on_settings.get().then_some("page")
                 >
                     <svg

@@ -21,17 +21,25 @@ const FORM: &str = ".parametres__form";
 /// answered (the message goes once the form changes).
 type Refusal = (Option<&'static str>, String, Form);
 
-/// "Différente de la valeur par défaut" marker.
-fn dot(on: Signal<bool>) -> impl IntoView {
+/// "Différente de la valeur par défaut" marker. In a field's label its
+/// text is part of the name; beside a switch it has an `id` the switch
+/// points to with `aria-describedby`.
+fn dot(on: Signal<bool>, id: Option<String>) -> impl IntoView {
     move || {
+        let id = id.clone();
         on.get().then(|| {
             view! {
-                <span class="param-dot" title="Différente de la valeur par défaut">
+                <span class="param-dot" id=id title="Différente de la valeur par défaut">
                     <span class="sr-only">" (différente de la valeur par défaut)"</span>
                 </span>
             }
         })
     }
+}
+
+/// `aria-describedby` of a switch: its dot's id while the dot shows.
+fn described(on: Signal<bool>, id: String) -> Signal<Option<String>> {
+    Signal::derive(move || on.get().then(|| id.clone()))
 }
 
 #[component]
@@ -79,16 +87,22 @@ pub fn SettingsPage() -> impl IntoView {
     };
 
     let busy = RwSignal::new(false);
+    // Bumped when a write ends: a read started before that is stale (a
+    // slow refresh must not bring back the values a save just replaced).
+    let written = StoredValue::new(0u32);
     // Facts (learning progress) follow the shell's refresh; the form is
     // refilled only while it holds no unsaved change. A read answered
-    // while a write runs is dropped (the write's answer wins).
+    // while a write runs, or started before the last write ended, is
+    // dropped (the write's answer wins).
     let res = LocalResource::new(move || {
         app.tick.track();
-        async move { api::get_plain::<SettingsView>("/settings").await }
+        let started = written.get_value();
+        async move { (started, api::get_plain::<SettingsView>("/settings").await) }
     });
     Effect::new(move |_| match res.get() {
         None => {}
-        Some(Ok(v)) => {
+        Some((started, _)) if started != written.get_value() => {}
+        Some((_, Ok(v))) => {
             load_error.set(None);
             if busy.get_untracked() || view_sig.with_untracked(|o| o.as_ref() == Some(&v)) {
                 return;
@@ -100,7 +114,7 @@ pub fn SettingsPage() -> impl IntoView {
                 apply(v);
             }
         }
-        Some(Err(e)) => load_error.set(Some(e.message())),
+        Some((_, Err(e))) => load_error.set(Some(e.message())),
     });
 
     let confirm = RwSignal::new(false);
@@ -140,6 +154,7 @@ pub fn SettingsPage() -> impl IntoView {
                 }
                 Err(e) => failed(e),
             }
+            written.update_value(|w| *w = w.wrapping_add(1));
             busy.set(false);
             refocus_if_lost(|| find_html(FORM));
         });
@@ -160,6 +175,7 @@ pub fn SettingsPage() -> impl IntoView {
                 }
                 Err(e) => failed(e),
             }
+            written.update_value(|w| *w = w.wrapping_add(1));
             busy.set(false);
             refocus_if_lost(|| find_html(FORM));
         });
@@ -197,7 +213,7 @@ pub fn SettingsPage() -> impl IntoView {
                     <div class="param-field">
                         <label class="nmx-field__label" for=id.clone()>
                             {f.label}
-                            {dot(differs)}
+                            {dot(differs, None)}
                         </label>
                         <Input
                             id=id
@@ -216,14 +232,17 @@ pub fn SettingsPage() -> impl IntoView {
                     let differs = Signal::derive(move || {
                         d.with_value(|d| form.with(|fm| vm::kind_differs(fm, kind, d)))
                     });
+                    let id = format!("param-kind-{}", super::alertes_vm::kind_wire(kind));
+                    let dot_id = format!("{id}-dot");
                     view! {
                         <div class="param-switch">
                             <Switch
                                 checked=*sig
                                 label=vm::switch_label(kind)
-                                id=format!("param-kind-{}", super::alertes_vm::kind_wire(kind))
+                                id=id
+                                described_by=described(differs, dot_id.clone())
                             />
-                            {dot(differs)}
+                            {dot(differs, Some(dot_id))}
                         </div>
                     }
                 })
@@ -247,8 +266,13 @@ pub fn SettingsPage() -> impl IntoView {
                     {switches}
                 </div>
                 <div class="param-switch parametres__ipv6">
-                    <Switch checked=ipv6 label=vm::IPV6_LABEL id="param-new_host_ipv6" />
-                    {dot(ipv6_differs)}
+                    <Switch
+                        checked=ipv6
+                        label=vm::IPV6_LABEL
+                        id="param-new_host_ipv6"
+                        described_by=described(ipv6_differs, "param-new_host_ipv6-dot".into())
+                    />
+                    {dot(ipv6_differs, Some("param-new_host_ipv6-dot".into()))}
                 </div>
                 <p class="detail__hint parametres__legend">
                     <span class="param-dot" aria-hidden="true"></span>
@@ -284,7 +308,8 @@ pub fn SettingsPage() -> impl IntoView {
                         />
                     </Show>
                 </div>
-                {move || notice.get().map(|m| view! { <p class="alertes__note" role="status">{m}</p> })}
+                // Mounted empty so the text change is announced.
+                <p class="alertes__note" role="status">{move || notice.get()}</p>
             </form>
         })
     };

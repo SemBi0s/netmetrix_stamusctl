@@ -21,27 +21,21 @@ pub struct Field {
     pub label: &'static str,
 }
 
-const fn field(key: &'static str, label: &'static str) -> Field {
-    Field { key, label }
-}
-
-/// The numeric fields, in form order (the order of `BASELINE_RANGES`).
-pub const FIELDS: [Field; 8] = [
-    field(
-        "min_learning_hours",
-        "Durée minimale d'apprentissage (heures)",
-    ),
-    field("spike_factor", "Sensibilité des pics (facteur)"),
-    field("spike_floor_bytes", "Seuil de volume (octets)"),
-    field("spike_floor_flows", "Seuil de volume (flux)"),
-    field("silence_min_flows", "Flux minimum pour un silence"),
-    field("scan_min_ports", "Ports minimum pour un balayage"),
-    field("alert_retention_days", "Conservation des alertes (jours)"),
-    field(
-        "baseline_forget_days",
-        "Oubli d'une machine absente (jours)",
-    ),
-];
+/// The numeric fields, in form order: keys and labels of the shared
+/// `BASELINE_RANGES` (ruling R32: one label table for the form and the
+/// server's messages).
+pub const FIELDS: [Field; 8] = {
+    let mut out = [Field { key: "", label: "" }; 8];
+    let mut i = 0;
+    while i < out.len() {
+        out[i] = Field {
+            key: BASELINE_RANGES[i].0,
+            label: BASELINE_RANGES[i].1,
+        };
+        i += 1;
+    }
+    out
+};
 
 pub const IPV6_LABEL: &str = "Nouvelle machine en IPv6";
 /// Wire key of the IPv6 switch.
@@ -50,6 +44,23 @@ pub const IPV6_KEY: &str = "new_host_ipv6";
 /// Label of a kind's switch: the kind's name on the Alertes page.
 pub fn switch_label(k: AlertKind) -> &'static str {
     kind_label(k)
+}
+
+/// A field's value: whole numbers stay `u64` from the text to the JSON
+/// (no precision lost above 2^53); only the spike factor is fractional.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Num {
+    Whole(u64),
+    Frac(f64),
+}
+
+impl Num {
+    fn json(self) -> Value {
+        match self {
+            Num::Whole(n) => Value::from(n),
+            Num::Frac(v) => Value::from(v),
+        }
+    }
 }
 
 /// Whether `key` holds a fractional value (only the spike factor does).
@@ -63,19 +74,25 @@ fn fractional(key: &str) -> bool {
 const DECIMALS: usize = 6;
 const SCALE: u64 = 1_000_000;
 
-/// `1,5`, `20`, `50000000` (no grouping: the text goes back in an input).
-fn fr_num(v: f64) -> String {
-    if v.fract() == 0.0 && v.abs() < 1e15 {
+/// The spike factor as typed back in its input: `1,5`, `20`.
+fn fr_frac(v: f64) -> String {
+    // In range (1.5–20) by validation; anything else shows its whole part.
+    if !(0.0..1e12).contains(&v) {
         return format!("{}", v as i64);
     }
-    let scaled = (v.abs() * SCALE as f64 + 0.5) as u64;
+    let scaled = (v * SCALE as f64 + 0.5) as u64;
     let frac = format!("{:0w$}", scaled % SCALE, w = DECIMALS);
-    format!(
-        "{}{},{}",
-        if v < 0.0 { "-" } else { "" },
-        scaled / SCALE,
-        frac.trim_end_matches('0')
-    )
+    let frac = frac.trim_end_matches('0');
+    if frac.is_empty() {
+        format!("{}", scaled / SCALE)
+    } else {
+        format!("{},{frac}", scaled / SCALE)
+    }
+}
+
+/// A bound of the shared table as text (`1,5`, `10000`).
+fn fr_bound(v: f64) -> String {
+    fr_frac(v)
 }
 
 /// `12.25` (digits, one optional point, at most [`DECIMALS`] decimals) as
@@ -94,39 +111,40 @@ fn parse_decimal(t: &str) -> Option<f64> {
 }
 
 /// The current value of a numeric field.
-pub fn value(s: &BaselineSettings, key: &str) -> f64 {
+pub fn value(s: &BaselineSettings, key: &str) -> Num {
     match key {
-        "min_learning_hours" => s.min_learning_hours.into(),
-        "spike_factor" => s.spike_factor,
-        "spike_floor_bytes" => s.spike_floor_bytes as f64,
-        "spike_floor_flows" => s.spike_floor_flows as f64,
-        "silence_min_flows" => s.silence_min_flows as f64,
-        "scan_min_ports" => s.scan_min_ports.into(),
-        "alert_retention_days" => s.alert_retention_days.into(),
-        "baseline_forget_days" => s.baseline_forget_days.into(),
-        _ => f64::NAN,
+        "min_learning_hours" => Num::Whole(s.min_learning_hours.into()),
+        "spike_factor" => Num::Frac(s.spike_factor),
+        "spike_floor_bytes" => Num::Whole(s.spike_floor_bytes),
+        "spike_floor_flows" => Num::Whole(s.spike_floor_flows),
+        "silence_min_flows" => Num::Whole(s.silence_min_flows),
+        "scan_min_ports" => Num::Whole(s.scan_min_ports.into()),
+        "alert_retention_days" => Num::Whole(s.alert_retention_days.into()),
+        "baseline_forget_days" => Num::Whole(s.baseline_forget_days.into()),
+        _ => Num::Frac(f64::NAN),
     }
 }
 
-/// The input text of a field's value.
+/// The input text of a field's value (digits not grouped).
 pub fn fmt_value(s: &BaselineSettings, key: &str) -> String {
-    fr_num(value(s, key))
+    match value(s, key) {
+        Num::Whole(n) => n.to_string(),
+        Num::Frac(v) => fr_frac(v),
+    }
 }
 
 /// Helper line under a field: its default, digits grouped.
 pub fn default_hint(key: &str, d: &BaselineSettings) -> String {
-    let v = value(d, key);
-    let txt = if fractional(key) {
-        fr_num(v)
-    } else {
-        fmt_count(v as u64)
+    let txt = match value(d, key) {
+        Num::Whole(n) => fmt_count(n),
+        Num::Frac(v) => fr_frac(v),
     };
     format!("Par défaut : {txt}")
 }
 
-/// Client validation of one field's text, with the server's ranges
+/// Client validation of one field's text, with the shared ranges
 /// (`BASELINE_RANGES`): the value, or a French message for the field.
-pub fn parse_field(key: &str, text: &str) -> Result<f64, String> {
+pub fn parse_field(key: &str, text: &str) -> Result<Num, String> {
     let t: String = text
         .chars()
         .filter(|c| !matches!(c, ' ' | '\u{a0}' | '\u{202f}' | '\u{2009}'))
@@ -134,32 +152,35 @@ pub fn parse_field(key: &str, text: &str) -> Result<f64, String> {
     if t.is_empty() {
         return Err("Valeur requise.".into());
     }
-    let v = if fractional(key) {
-        match parse_decimal(&t.replace(',', ".")) {
-            Some(v) => v,
-            None => return Err("Nombre attendu (par exemple 2,5).".into()),
-        }
-    } else {
-        if !t.chars().all(|c| c.is_ascii_digit()) {
-            return Err("Nombre entier positif attendu.".into());
-        }
-        match t.parse::<u64>() {
-            Ok(n) => n as f64,
-            Err(_) => return Err("Nombre trop grand.".into()),
-        }
-    };
-    let Some((_, lo, hi)) = BASELINE_RANGES.iter().find(|r| r.0 == key) else {
-        return Ok(v);
-    };
-    match hi {
-        Some(hi) if v < *lo || v > *hi => Err(format!(
+    let (lo, hi) = BASELINE_RANGES
+        .iter()
+        .find(|r| r.0 == key)
+        .map_or((0.0, None), |r| (r.2, r.3));
+    let out = || match hi {
+        Some(hi) => format!(
             "Valeur attendue entre {} et {}.",
-            fr_num(*lo),
-            fr_num(*hi)
-        )),
-        None if v < *lo => Err(format!("Valeur attendue d'au moins {}.", fr_num(*lo))),
-        _ => Ok(v),
+            fr_bound(lo),
+            fr_bound(hi)
+        ),
+        None => format!("Valeur attendue d'au moins {}.", fr_bound(lo)),
+    };
+    if fractional(key) {
+        let v = parse_decimal(&t.replace(',', "."))
+            .ok_or_else(|| String::from("Nombre attendu (par exemple 2,5)."))?;
+        if v < lo || hi.is_some_and(|hi| v > hi) {
+            return Err(out());
+        }
+        return Ok(Num::Frac(v));
     }
+    if !t.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Nombre entier positif attendu.".into());
+    }
+    let n: u64 = t.parse().map_err(|_| String::from("Nombre trop grand."))?;
+    // Whole bounds are small integers: exact as u64.
+    if n < lo as u64 || hi.is_some_and(|hi| n > hi as u64) {
+        return Err(out());
+    }
+    Ok(Num::Whole(n))
 }
 
 /// The form as typed: one text per [`FIELDS`] entry, the switches.
@@ -210,12 +231,7 @@ pub fn patch(form: &Form, current: &BaselineSettings) -> Option<Map<String, Valu
         if v == value(current, f.key) || text.trim() == fmt_value(current, f.key) {
             continue;
         }
-        let json = if fractional(f.key) {
-            Value::from(v)
-        } else {
-            Value::from(v as u64)
-        };
-        out.insert(f.key.into(), json);
+        out.insert(f.key.into(), v.json());
     }
     let kinds: Map<String, Value> = form
         .enabled
@@ -232,19 +248,14 @@ pub fn patch(form: &Form, current: &BaselineSettings) -> Option<Map<String, Valu
     Some(out)
 }
 
-/// The field a server 400 text is about: the server names the setting by
-/// its own label (range errors) or by its key (type errors).
+/// The field a server 400 text is about: range errors start with the
+/// field's label (the shared table, R32), type errors name its key.
 pub fn error_field(msg: &str) -> Option<&'static str> {
-    const SERVER_LABELS: [(&str, &str); 6] = [
-        ("Durée minimale d'apprentissage", "min_learning_hours"),
-        ("Facteur de pic de volume", "spike_factor"),
-        ("Flux minimum avant un silence", "silence_min_flows"),
-        ("Nombre minimal de ports", "scan_min_ports"),
-        ("Conservation des alertes", "alert_retention_days"),
-        ("Oubli de la référence", "baseline_forget_days"),
-    ];
-    if let Some((_, k)) = SERVER_LABELS.iter().find(|(l, _)| msg.starts_with(l)) {
-        return Some(k);
+    if let Some(f) = FIELDS
+        .iter()
+        .find(|f| msg.starts_with(&format!("{} :", f.label)))
+    {
+        return Some(f.key);
     }
     let key = msg
         .strip_prefix("Valeur invalide pour ")?
@@ -374,9 +385,10 @@ mod tests {
     #[test]
     fn client_validation_matches_server_ranges() {
         // The spec §7 table, as the server's test reads it too.
+        let ranges: Vec<_> = BASELINE_RANGES.iter().map(|r| (r.0, r.2, r.3)).collect();
         assert_eq!(
-            BASELINE_RANGES,
-            [
+            ranges,
+            vec![
                 ("min_learning_hours", 24.0, Some(720.0)),
                 ("spike_factor", 1.5, Some(20.0)),
                 ("spike_floor_bytes", 0.0, None),
@@ -388,23 +400,33 @@ mod tests {
             ]
         );
         let txt = |v: f64| format!("{v}");
-        for (key, lo, hi) in BASELINE_RANGES {
+        for (key, _, lo, hi) in BASELINE_RANGES {
             let step = if key == "spike_factor" { 0.1 } else { 1.0 };
-            assert_eq!(parse_field(key, &txt(lo)), Ok(lo), "{key}={lo}");
+            let num = |v: f64| {
+                if key == "spike_factor" {
+                    Num::Frac(v)
+                } else {
+                    Num::Whole(v as u64)
+                }
+            };
+            assert_eq!(parse_field(key, &txt(lo)), Ok(num(lo)), "{key}={lo}");
             if lo >= step {
                 assert!(parse_field(key, &txt(lo - step)).is_err(), "{key} < {lo}");
             }
             match hi {
                 Some(hi) => {
-                    assert_eq!(parse_field(key, &txt(hi)), Ok(hi), "{key}={hi}");
+                    assert_eq!(parse_field(key, &txt(hi)), Ok(num(hi)), "{key}={hi}");
                     assert!(parse_field(key, &txt(hi + step)).is_err(), "{key} > {hi}");
                 }
                 None => assert!(parse_field(key, "1000000000000").is_ok(), "{key}"),
             }
         }
         // French input: decimal comma, grouped digits.
-        assert_eq!(parse_field("spike_factor", "1,5"), Ok(1.5));
-        assert_eq!(parse_field("spike_floor_bytes", "50 000 000"), Ok(5e7));
+        assert_eq!(parse_field("spike_factor", "1,5"), Ok(Num::Frac(1.5)));
+        assert_eq!(
+            parse_field("spike_floor_bytes", "50 000 000"),
+            Ok(Num::Whole(50_000_000))
+        );
         assert_eq!(
             parse_field("min_learning_hours", "23"),
             Err("Valeur attendue entre 24 et 720.".into())
@@ -540,15 +562,15 @@ mod tests {
                 Some("min_learning_hours"),
             ),
             (
-                "Facteur de pic de volume : valeur attendue entre 1,5 et 20.",
+                "Sensibilité des pics (facteur) : valeur attendue entre 1,5 et 20.",
                 Some("spike_factor"),
             ),
             (
-                "Flux minimum avant un silence : valeur attendue d'au moins 1.",
+                "Flux minimum pour un silence : valeur attendue d'au moins 1.",
                 Some("silence_min_flows"),
             ),
             (
-                "Nombre minimal de ports d'un balayage : valeur attendue entre 5 et 10000.",
+                "Ports minimum pour un balayage : valeur attendue entre 5 et 10000.",
                 Some("scan_min_ports"),
             ),
             (
@@ -556,7 +578,7 @@ mod tests {
                 Some("alert_retention_days"),
             ),
             (
-                "Oubli de la référence (jours) : valeur attendue entre 7 et 3650.",
+                "Oubli d'une machine absente (jours) : valeur attendue entre 7 et 3650.",
                 Some("baseline_forget_days"),
             ),
             (
@@ -568,5 +590,46 @@ mod tests {
         ] {
             assert_eq!(error_field(msg), key, "{msg}");
         }
+        // Every label of the shared table leads back to its own field.
+        for f in FIELDS {
+            let msg = format!("{} : valeur attendue entre 1 et 2.", f.label);
+            assert_eq!(error_field(&msg), Some(f.key), "{msg}");
+        }
+    }
+
+    #[test]
+    fn whole_numbers_round_trip_exactly() {
+        let floor = FIELDS
+            .iter()
+            .position(|f| f.key == "spike_floor_bytes")
+            .unwrap();
+        for big in [1_000_000_000_000_000u64, u64::MAX] {
+            let cur = BaselineSettings {
+                spike_floor_bytes: big,
+                ..builtin()
+            };
+            // Shown exactly, valid, and untouched means nothing to send.
+            let f = Form::from_settings(&cur);
+            assert_eq!(f.nums[floor], big.to_string());
+            assert_eq!(patch(&f, &cur), Some(Map::new()), "{big}");
+            assert!(!field_differs(&f, floor, &cur));
+            // Typed exactly, sent exactly (no f64 on the way).
+            let mut f = Form::from_settings(&builtin());
+            f.nums[floor] = big.to_string();
+            let p = patch(&f, &builtin()).unwrap();
+            assert_eq!(p["spike_floor_bytes"].as_u64(), Some(big));
+            f.nums[floor] = (big - 1).to_string();
+            let p = patch(&f, &cur).unwrap();
+            assert_eq!(p["spike_floor_bytes"].as_u64(), Some(big - 1));
+        }
+        let max = BaselineSettings {
+            spike_floor_bytes: u64::MAX,
+            ..builtin()
+        };
+        assert_eq!(
+            default_hint("spike_floor_bytes", &max),
+            "Par défaut : 18\u{202f}446\u{202f}744\u{202f}073\u{202f}709\u{202f}551\u{202f}615"
+        );
+        assert!(parse_field("spike_floor_bytes", "18446744073709551616").is_err());
     }
 }

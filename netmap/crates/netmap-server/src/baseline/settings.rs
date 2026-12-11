@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use duckdb::Connection;
-use netmap_types::{AlertKind, BaselineSettings, SettingsFacts, SettingsView};
+use netmap_types::{AlertKind, BaselineSettings, SettingsFacts, SettingsView, setting_label};
 use serde_json::{Map, Value};
 
 /// Keys accepted by [`save`], one per [`BaselineSettings`] field.
@@ -118,45 +118,52 @@ fn parse_bool(v: &str) -> Option<bool> {
     }
 }
 
-/// Range checks; the message is French and names the setting.
+/// Range checks; the message is French and names the setting by its
+/// label in the web form (`netmap_types::BASELINE_RANGES`, ruling R32).
 pub fn validate(s: &BaselineSettings) -> Result<(), String> {
-    let range = |ok: bool, label: &str, lo: &str, hi: &str| -> Result<(), String> {
+    let range = |ok: bool, key: &str, lo: &str, hi: &str| -> Result<(), String> {
         if ok {
             Ok(())
         } else {
-            Err(format!("{label} : valeur attendue entre {lo} et {hi}."))
+            Err(format!(
+                "{} : valeur attendue entre {lo} et {hi}.",
+                setting_label(key)
+            ))
         }
     };
     range(
         (24..=720).contains(&s.min_learning_hours),
-        "Durée minimale d'apprentissage (heures)",
+        "min_learning_hours",
         "24",
         "720",
     )?;
     range(
         s.spike_factor.is_finite() && (1.5..=20.0).contains(&s.spike_factor),
-        "Facteur de pic de volume",
+        "spike_factor",
         "1,5",
         "20",
     )?;
     if s.silence_min_flows < 1 {
-        return Err("Flux minimum avant un silence : valeur attendue d'au moins 1.".into());
+        return Err(format!(
+            "{} : valeur attendue d'au moins 1.",
+            setting_label("silence_min_flows")
+        ));
     }
     range(
         (5..=10_000).contains(&s.scan_min_ports),
-        "Nombre minimal de ports d'un balayage",
+        "scan_min_ports",
         "5",
         "10000",
     )?;
     range(
         (7..=3650).contains(&s.alert_retention_days),
-        "Conservation des alertes (jours)",
+        "alert_retention_days",
         "7",
         "3650",
     )?;
     range(
         (7..=3650).contains(&s.baseline_forget_days),
-        "Oubli de la référence (jours)",
+        "baseline_forget_days",
         "7",
         "3650",
     )?;

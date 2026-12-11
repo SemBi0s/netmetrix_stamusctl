@@ -13,7 +13,7 @@ use crate::shell::{
     use_app,
 };
 use leptos::prelude::*;
-use leptos_router::hooks::{use_location, use_navigate};
+use leptos_router::hooks::{use_location, use_navigate, use_query_map};
 use netmap_types::{Alert, AlertKind, AlertPage, AlertStatus, BulkResult};
 use nmx_ds::{Button, ButtonVariant, Card, Input, MetricStat, Size};
 use wasm_bindgen::JsCast;
@@ -70,7 +70,12 @@ pub fn AlertsPage() -> impl IntoView {
 
     let status = RwSignal::new(vm::STATUS_FILTERS[0].1);
     let kind = RwSignal::new(None::<AlertKind>);
-    let host_text = RwSignal::new(String::new());
+    // `?host=<ip>` (host page's "Voir toutes les alertes") presets the filter.
+    let host_text = RwSignal::new(
+        use_query_map()
+            .with_untracked(|q| q.get(vm::HOST_PARAM))
+            .unwrap_or_default(),
+    );
     let host = Memo::new(move |_| vm::parse_host_filter(&host_text.get()));
     let limit = RwSignal::new(vm::PAGE);
     let fetch = Memo::new(move |_| fetch_state(&app.state.get()));
@@ -463,7 +468,7 @@ pub fn AlertsPage() -> impl IntoView {
                             />
                         </div>
                     </div>
-                    {move || notice.get().map(|m| view! { <p class="alertes__note" role="status">{m}</p> })}
+                    <p class="alertes__note" role="status">{move || notice.get()}</p>
                     {bulk_bar}
                     {state_line}
                     <div
