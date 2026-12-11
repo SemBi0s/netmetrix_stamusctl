@@ -90,6 +90,7 @@ fn batch(events: Vec<Event>) -> Batch {
     Batch {
         rollups: a.drain(),
         events,
+        baseline: Default::default(),
         checkpoint: Checkpoint {
             path: "/eve.json".into(),
             inode: 1,

@@ -4,7 +4,7 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -39,6 +39,11 @@ pub async fn run(cfg: Config) -> Result<()> {
         threads: cfg.threads,
     })
     .context("opening the store")?;
+    // Baseline settings: env defaults, a value saved from the UI wins.
+    let baseline_settings = crate::baseline::settings::load(&store.reader()?, &cfg.baseline)
+        .context("loading the baseline settings")?
+        .values;
+    let baseline_settings = Arc::new(RwLock::new(baseline_settings));
     let store = Arc::new(Mutex::new(store));
     let health = Arc::new(HealthCounters::new(&cfg.data_dir));
     let state = AppState::new(
@@ -50,7 +55,8 @@ pub async fn run(cfg: Config) -> Result<()> {
     .with_limits(Limits {
         graph_max_edges: cfg.graph_max_edges,
         ..Limits::default()
-    });
+    })
+    .with_baseline_settings(baseline_settings.clone());
 
     let (stop_tx, stop_rx) = watch::channel(false);
     let mut ccfg = CollectorConfig::new(
@@ -61,6 +67,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     ccfg.backfill = cfg.backfill;
     ccfg.batch_max_bytes = cfg.batch_max_bytes;
     ccfg.stop = Some(stop_rx.clone());
+    ccfg.baseline_settings = baseline_settings;
     let collector = tokio::spawn(run_collector(ccfg, store.clone(), health));
     let maintenance = tokio::spawn(maintenance_loop(
         store.clone(),

@@ -13,6 +13,7 @@ use duckdb::{Appender, Config, Connection, OptionalExt, appender_params_from_ite
 mod archive;
 pub use archive::{HOST_RETENTION_DAYS, Retention, dataset_dir_name, scan_sql};
 
+pub use crate::baseline::state::BaselineDelta;
 use crate::eve::Event;
 pub use crate::rollup::{ConvRow, DatasetUpsert, HostRow, HostUpsert, NameUpsert, RollupDelta};
 
@@ -40,6 +41,8 @@ pub struct Batch {
     pub events: Vec<Event>,
     pub rollups: RollupDelta,
     pub checkpoint: Checkpoint,
+    /// Novelty keys, learned hours and alerts found in this batch.
+    pub baseline: BaselineDelta,
 }
 
 pub struct Store {
@@ -54,6 +57,8 @@ pub struct Store {
     /// never blocks the others (see `archive`).
     failed_parts:
         std::collections::HashMap<(String, String, String), chrono::DateTime<chrono::Utc>>,
+    /// Test hook: the next `write_batch` fails just before its commit.
+    fail_next_commit: bool,
 }
 
 impl Store {
@@ -88,12 +93,26 @@ impl Store {
             data_dir: cfg.data_dir.clone(),
             pending_unlink: Vec::new(),
             failed_parts: std::collections::HashMap::new(),
+            fail_next_commit: false,
         })
     }
 
     /// A new connection to the same database, for queries.
     pub fn reader(&self) -> Result<Connection> {
         Ok(self.conn.try_clone()?)
+    }
+
+    /// The writer connection (reads that must see the collector's own
+    /// commits, between batches).
+    pub(crate) fn writer(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Test hook: makes the next [`write_batch`](Self::write_batch) fail
+    /// after writing everything but before committing (rolled back).
+    #[doc(hidden)]
+    pub fn fail_next_commit(&mut self) {
+        self.fail_next_commit = true;
     }
 
     /// The last committed checkpoint for `path`.
@@ -118,30 +137,86 @@ impl Store {
     pub fn write_batch(&mut self, batch: &Batch) -> Result<()> {
         let now = Utc::now();
         let tx = self.conn.transaction()?;
-        append_events(&tx, &batch.events)?;
-        let r = &batch.rollups;
-        append_conv(&tx, "conv_1m", &r.conv_1m)?;
-        append_conv(&tx, "conv_1h", &r.conv_1h)?;
-        append_host(&tx, "host_1m", &r.host_1m)?;
-        append_host(&tx, "host_1h", &r.host_1h)?;
-        upsert_hosts(&tx, &r.hosts, now)?;
-        upsert_names(&tx, &r.names, now)?;
-        upsert_datasets(&tx, &r.datasets, now)?;
-        // Last statement before commit: the checkpoint.
-        let cp = &batch.checkpoint;
-        tx.execute(
-            r#"INSERT INTO ingest_state (path, inode, "offset", updated_at) VALUES (?, ?, ?, ?)
-               ON CONFLICT (path) DO UPDATE SET inode = EXCLUDED.inode,
-                 "offset" = EXCLUDED."offset", updated_at = EXCLUDED.updated_at"#,
-            params![cp.path, cp.inode, cp.offset, ts(now)],
+        write_rows(&tx, batch, now)?;
+        finish(
+            tx,
+            &batch.baseline,
+            &batch.checkpoint,
+            now,
+            &mut self.fail_next_commit,
         )
-        .context("writing checkpoint")?;
-        tx.commit().context("committing batch")?;
-        Ok(())
+    }
+
+    /// [`write_batch`](Self::write_batch) with the baseline delta produced
+    /// while the rest of the batch is written: `late` (called exactly once,
+    /// whatever happens) is awaited just before the delta is applied, so
+    /// the novelty check runs on another thread, overlapped with DuckDB's
+    /// work, and still commits in the batch transaction. `batch.baseline`
+    /// is ignored. Returns the outcome and the delta (kept by the caller
+    /// to retry the batch as is).
+    pub fn write_batch_with(
+        &mut self,
+        batch: &Batch,
+        late: impl FnOnce() -> BaselineDelta,
+    ) -> (Result<()>, BaselineDelta) {
+        let now = Utc::now();
+        let tx = match self.conn.transaction() {
+            Ok(tx) => tx,
+            Err(e) => return (Err(e.into()), late()),
+        };
+        if let Err(e) = write_rows(&tx, batch, now) {
+            return (Err(e), late());
+        }
+        let delta = late();
+        let r = finish(
+            tx,
+            &delta,
+            &batch.checkpoint,
+            now,
+            &mut self.fail_next_commit,
+        );
+        (r, delta)
     }
 }
 
-fn ts(t: DateTime<Utc>) -> Value {
+/// Everything of a batch but the baseline delta and the checkpoint.
+fn write_rows(tx: &Connection, batch: &Batch, now: DateTime<Utc>) -> Result<()> {
+    append_events(tx, &batch.events)?;
+    let r = &batch.rollups;
+    append_conv(tx, "conv_1m", &r.conv_1m)?;
+    append_conv(tx, "conv_1h", &r.conv_1h)?;
+    append_host(tx, "host_1m", &r.host_1m)?;
+    append_host(tx, "host_1h", &r.host_1h)?;
+    upsert_hosts(tx, &r.hosts, now)?;
+    upsert_names(tx, &r.names, now)?;
+    upsert_datasets(tx, &r.datasets, now)?;
+    Ok(())
+}
+
+/// The baseline delta, then the checkpoint (last statement), then commit.
+fn finish(
+    tx: duckdb::Transaction<'_>,
+    delta: &BaselineDelta,
+    cp: &Checkpoint,
+    now: DateTime<Utc>,
+    fail_next_commit: &mut bool,
+) -> Result<()> {
+    crate::baseline::store::apply_delta(&tx, delta).context("applying the baseline delta")?;
+    tx.execute(
+        r#"INSERT INTO ingest_state (path, inode, "offset", updated_at) VALUES (?, ?, ?, ?)
+           ON CONFLICT (path) DO UPDATE SET inode = EXCLUDED.inode,
+             "offset" = EXCLUDED."offset", updated_at = EXCLUDED.updated_at"#,
+        params![cp.path, cp.inode, cp.offset, ts(now)],
+    )
+    .context("writing checkpoint")?;
+    if std::mem::take(fail_next_commit) {
+        anyhow::bail!("test hook: commit refused");
+    }
+    tx.commit().context("committing batch")?;
+    Ok(())
+}
+
+pub(crate) fn ts(t: DateTime<Utc>) -> Value {
     Value::Timestamp(TimeUnit::Microsecond, t.timestamp_micros())
 }
 
@@ -361,10 +436,13 @@ CREATE TEMP TABLE IF NOT EXISTS stage_hosts (
 CREATE TEMP TABLE IF NOT EXISTS stage_names (
     dataset VARCHAR, ip UHUGEINT, name VARCHAR, source VARCHAR,
     first_seen TIMESTAMPTZ, last_seen TIMESTAMPTZ, count UBIGINT);
+CREATE TEMP TABLE IF NOT EXISTS stage_seen (
+    host UHUGEINT, kind VARCHAR, key VARCHAR, first_seen TIMESTAMPTZ,
+    last_seen TIMESTAMPTZ, origin VARCHAR);
 ";
 
 /// Clears `temp.<table>` and appends `rows` to it.
-fn stage<I>(conn: &Connection, table: &str, rows: I) -> Result<()>
+pub(crate) fn stage<I>(conn: &Connection, table: &str, rows: I) -> Result<()>
 where
     I: IntoIterator,
     I::Item: IntoIterator<Item = Value>,

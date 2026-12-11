@@ -310,6 +310,7 @@ pub fn write(store: &mut Store, nets: &Networks, events: Vec<Event>, offset: u64
         .write_batch(&Batch {
             rollups: a.drain(),
             events,
+            baseline: Default::default(),
             checkpoint: Checkpoint {
                 path: "/eve.json".into(),
                 inode: 1,

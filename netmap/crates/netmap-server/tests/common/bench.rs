@@ -172,6 +172,7 @@ pub fn bench_store(
             .write_batch(&Batch {
                 rollups: a.drain(),
                 events,
+                baseline: Default::default(),
                 checkpoint: Checkpoint {
                     path: "/eve.json".into(),
                     inode: 1,

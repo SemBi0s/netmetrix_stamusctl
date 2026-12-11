@@ -1,0 +1,757 @@
+//! Novelty detection at ingest (spec §6.1, §6.2, §6.4): synthetic flows
+//! through `BaselineState` and `Store::write_batch`, and one run of the real
+//! collector across a failed commit.
+
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration as StdDuration;
+
+use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use netmap_server::baseline::state::{BaselineDelta, BaselineState};
+use netmap_server::baseline::store::meta_set;
+use netmap_server::collector::{CollectorConfig, StartAt, run_collector};
+use netmap_server::eve::FlowEv;
+use netmap_server::health::HealthCounters;
+use netmap_server::net::{Networks, parse_ip};
+use netmap_server::store::{Batch, Checkpoint, Store, StoreConfig};
+use netmap_types::{AlertKind, BaselineSettings};
+use serde_json::Value;
+use tempfile::TempDir;
+use tokio::sync::watch;
+
+fn ip(s: &str) -> u128 {
+    parse_ip(s).unwrap()
+}
+
+fn nets() -> Arc<Networks> {
+    Arc::new(Networks::parse("10.0.0.0/8,fd00::/8", "").unwrap())
+}
+
+fn open(dir: &TempDir) -> Store {
+    Store::open(&StoreConfig {
+        data_dir: dir.path().join("data"),
+        memory_limit: "256MB".into(),
+        threads: 1,
+    })
+    .unwrap()
+}
+
+/// A TCP flow, successful (`ok`: 5/4 packets) or a lone SYN (1/0).
+fn flow(src: &str, dst: &str, port: u16, ok: bool, ts: DateTime<Utc>) -> FlowEv {
+    FlowEv {
+        dataset: "live".into(),
+        ts,
+        ts_start: ts - Duration::seconds(2),
+        ts_end: ts,
+        src_ip: ip(src),
+        dst_ip: ip(dst),
+        flow_id: None,
+        src_port: Some(51000),
+        dst_port: Some(port),
+        proto: "TCP".into(),
+        app_proto: None,
+        pkts_ts: if ok { 5 } else { 1 },
+        pkts_tc: if ok { 4 } else { 0 },
+        bytes_ts: 1200,
+        bytes_tc: 3400,
+        state: None,
+        reason: None,
+        alerted: false,
+        community_id: Some("1:abc=".into()),
+        src_mac: None,
+        dst_mac: None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Alert {
+    host: u128,
+    kind: String,
+    key: String,
+    status: String,
+    count: u64,
+    evidence: Vec<Value>,
+}
+
+struct Rig {
+    _dir: TempDir,
+    store: Store,
+    state: BaselineState,
+    settings: Arc<RwLock<BaselineSettings>>,
+    offset: u64,
+    now: DateTime<Utc>,
+}
+
+struct Setup {
+    seeded: bool,
+    learned_hours: i64,
+    /// Hosts already in the baseline (first seen 10 days ago).
+    hosts: &'static [&'static str],
+}
+
+const PAST_LEARNING: Setup = Setup {
+    seeded: true,
+    learned_hours: 72,
+    hosts: &["10.0.0.1", "10.0.0.2"],
+};
+
+fn rig(s: Setup) -> Rig {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let now = Utc::now();
+    {
+        let c = store.reader().unwrap();
+        if s.seeded {
+            meta_set(&c, "seed_state", "done").unwrap();
+        }
+        // Learned hours from 9 days ago: global learning ended ~6 days ago.
+        let first = now - Duration::days(9);
+        for h in 0..s.learned_hours {
+            let t = first + Duration::hours(h);
+            let t = t.format("%Y-%m-%dT%H:00:00Z").to_string();
+            meta_set(&c, &format!("learned_hour:{t}"), "1").unwrap();
+        }
+        for h in s.hosts {
+            know(&c, h, "host", "", "learned", now - Duration::days(10));
+        }
+    }
+    let settings = Arc::new(RwLock::new(netmap_server::baseline::settings::builtin()));
+    let state = BaselineState::load(&store.reader().unwrap(), settings.clone(), nets()).unwrap();
+    Rig {
+        _dir: dir,
+        store,
+        state,
+        settings,
+        offset: 0,
+        now,
+    }
+}
+
+fn know(c: &duckdb::Connection, host: &str, kind: &str, key: &str, origin: &str, t: DateTime<Utc>) {
+    let t = t.to_rfc3339_opts(SecondsFormat::Micros, true);
+    c.execute(
+        "INSERT INTO baseline_seen VALUES (?::UHUGEINT, ?, ?, ?::TIMESTAMPTZ, ?::TIMESTAMPTZ, ?)",
+        duckdb::params![ip(host).to_string(), kind, key, t, t, origin],
+    )
+    .unwrap();
+}
+
+impl Rig {
+    fn batch(&mut self, flows: &[FlowEv]) -> Batch {
+        let mut delta = BaselineDelta::default();
+        for f in flows {
+            self.state.observe(f, self.now, &mut delta);
+        }
+        self.offset += 1;
+        Batch {
+            events: Vec::new(),
+            rollups: Default::default(),
+            checkpoint: Checkpoint {
+                path: "eve.json".into(),
+                inode: 1,
+                offset: self.offset,
+            },
+            baseline: delta,
+        }
+    }
+
+    /// One batch, committed (as the collector does).
+    fn feed(&mut self, flows: &[FlowEv]) {
+        let b = self.batch(flows);
+        self.store.write_batch(&b).unwrap();
+        self.state.on_committed(&b.baseline);
+    }
+
+    fn sql(&self, q: &str) -> i64 {
+        self.store
+            .reader()
+            .unwrap()
+            .query_row(q, [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn alerts(&self) -> Vec<Alert> {
+        let c = self.store.reader().unwrap();
+        let mut st = c
+            .prepare(
+                "SELECT host, kind, key, status, count, evidence FROM baseline_alerts ORDER BY id",
+            )
+            .unwrap();
+        st.query_map([], |r| {
+            let ev: String = r.get(5)?;
+            Ok(Alert {
+                host: r.get(0)?,
+                kind: r.get(1)?,
+                key: r.get(2)?,
+                status: r.get(3)?,
+                count: r.get(4)?,
+                evidence: serde_json::from_str::<Vec<Value>>(&ev).unwrap(),
+            })
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    fn alerts_of(&self, host: &str) -> Vec<Alert> {
+        let h = ip(host);
+        self.alerts().into_iter().filter(|a| a.host == h).collect()
+    }
+
+    fn kinds_of(&self, host: &str) -> Vec<String> {
+        let mut k: Vec<String> = self.alerts_of(host).into_iter().map(|a| a.kind).collect();
+        k.sort();
+        k
+    }
+}
+
+#[test]
+fn no_alert_during_learning() {
+    let mut r = rig(Setup {
+        seeded: true,
+        learned_hours: 10,
+        hosts: &["10.0.0.1", "10.0.0.2"],
+    });
+    let now = r.now;
+    r.feed(&[flow("10.0.0.1", "10.0.0.2", 445, true, now)]);
+    assert!(r.alerts().is_empty());
+    // Learned: the keys and the hour.
+    assert_eq!(
+        r.sql("SELECT count(*) FROM baseline_seen WHERE kind = 'service' AND key = 'tcp/445'"),
+        1
+    );
+    assert_eq!(
+        r.sql("SELECT count(*) FROM baseline_meta WHERE key LIKE 'learned_hour:%'"),
+        11
+    );
+}
+
+#[test]
+fn no_alert_before_seeding_is_done() {
+    let mut r = rig(Setup {
+        seeded: false,
+        ..PAST_LEARNING
+    });
+    let now = r.now;
+    r.feed(&[flow("10.0.0.1", "10.0.0.2", 445, true, now)]);
+    r.feed(&[flow("10.0.0.9", "10.0.0.2", 446, true, now)]);
+    assert!(r.alerts().is_empty());
+    assert_eq!(
+        r.sql("SELECT count(*) FROM baseline_seen WHERE kind = 'service'"),
+        2
+    );
+}
+
+#[test]
+fn after_learning_new_service_alerts_once_with_evidence() {
+    let mut r = rig(PAST_LEARNING);
+    let now = r.now;
+    let f = flow("10.0.0.1", "10.0.0.2", 445, true, now);
+    r.feed(&[f.clone(), f.clone()]);
+    let svc: Vec<Alert> = r
+        .alerts_of("10.0.0.2")
+        .into_iter()
+        .filter(|a| a.kind == "new_service")
+        .collect();
+    assert_eq!(svc.len(), 1);
+    let a = &svc[0];
+    assert_eq!((a.key.as_str(), a.status.as_str()), ("tcp/445", "nouvelle"));
+    // Both flows of the batch are the same key: one alert, counted twice.
+    assert_eq!(a.count, 2);
+    let e = &a.evidence[0];
+    assert_eq!(e["src_ip"], "10.0.0.1");
+    assert_eq!(e["dst_ip"], "10.0.0.2");
+    assert_eq!(e["src_port"], 51000);
+    assert_eq!(e["dst_port"], 445);
+    assert_eq!(e["proto"], "TCP");
+    assert_eq!(e["app_proto"], Value::Null);
+    assert_eq!(e["bytes_toserver"], 1200);
+    assert_eq!(e["bytes_toclient"], 3400);
+    assert_eq!(e["community_id"], "1:abc=");
+    assert_eq!(e["peer_names"], serde_json::json!([]));
+    assert!(
+        e["ts"]
+            .as_str()
+            .unwrap()
+            .starts_with(&now.format("%Y-%m-%dT%H").to_string())
+    );
+    // The client side: a new contacted port.
+    assert_eq!(r.kinds_of("10.0.0.1"), ["new_dst_port"]);
+    assert_eq!(r.alerts_of("10.0.0.1")[0].key, "tcp/445");
+    // Seen row origin.
+    assert_eq!(
+        r.sql(
+            "SELECT count(*) FROM baseline_seen WHERE kind = 'service' AND key = 'tcp/445' \
+             AND origin = 'alerted'"
+        ),
+        1
+    );
+}
+
+#[test]
+fn repeat_increments_count_not_new_alert() {
+    let mut r = rig(PAST_LEARNING);
+    let now = r.now;
+    r.feed(&[flow(
+        "10.0.0.1",
+        "10.0.0.2",
+        445,
+        true,
+        now - Duration::minutes(10),
+    )]);
+    r.feed(&[flow("10.0.0.1", "10.0.0.2", 445, true, now)]);
+    let svc: Vec<Alert> = r
+        .alerts_of("10.0.0.2")
+        .into_iter()
+        .filter(|a| a.kind == "new_service")
+        .collect();
+    assert_eq!(svc.len(), 1);
+    assert_eq!(svc[0].count, 2);
+    // Evidence: the first and the latest flow.
+    assert_eq!(svc[0].evidence.len(), 2);
+    assert_ne!(svc[0].evidence[0]["ts"], svc[0].evidence[1]["ts"]);
+    // A third: still first + latest only.
+    r.feed(&[flow(
+        "10.0.0.1",
+        "10.0.0.2",
+        445,
+        true,
+        now + Duration::minutes(1),
+    )]);
+    let a = r
+        .alerts_of("10.0.0.2")
+        .into_iter()
+        .find(|a| a.kind == "new_service")
+        .unwrap();
+    assert_eq!(a.count, 3);
+    assert_eq!(a.evidence.len(), 2);
+    assert_eq!(a.evidence[0], svc[0].evidence[0]);
+}
+
+#[test]
+fn repeat_after_traitee_opens_new_alert() {
+    let mut r = rig(PAST_LEARNING);
+    let now = r.now;
+    r.feed(&[flow(
+        "10.0.0.1",
+        "10.0.0.2",
+        445,
+        true,
+        now - Duration::minutes(10),
+    )]);
+    r.store
+        .reader()
+        .unwrap()
+        .execute_batch("UPDATE baseline_alerts SET status = 'traitee'")
+        .unwrap();
+    r.feed(&[flow("10.0.0.1", "10.0.0.2", 445, true, now)]);
+    let svc: Vec<Alert> = r
+        .alerts_of("10.0.0.2")
+        .into_iter()
+        .filter(|a| a.kind == "new_service")
+        .collect();
+    assert_eq!(svc.len(), 2);
+    assert_eq!((svc[0].status.as_str(), svc[0].count), ("traitee", 1));
+    assert_eq!((svc[1].status.as_str(), svc[1].count), ("nouvelle", 1));
+}
+
+#[test]
+fn accepted_key_never_alerts() {
+    let mut r = rig(PAST_LEARNING);
+    let now = r.now;
+    {
+        let c = r.store.reader().unwrap();
+        know(
+            &c,
+            "10.0.0.2",
+            "service",
+            "tcp/445",
+            "accepted",
+            now - Duration::days(1),
+        );
+        know(
+            &c,
+            "10.0.0.1",
+            "dst_port",
+            "tcp/445",
+            "accepted",
+            now - Duration::days(1),
+        );
+    }
+    r.state = BaselineState::load(&r.store.reader().unwrap(), r.settings.clone(), nets()).unwrap();
+    r.feed(&[flow("10.0.0.1", "10.0.0.2", 445, true, now)]);
+    assert!(r.alerts().is_empty());
+
+    // Accepted from the UI while the collector runs (its memory still says
+    // `alerted`): the next sight does not reopen it.
+    r.feed(&[flow("10.0.0.1", "10.0.0.2", 3389, true, now)]);
+    assert_eq!(r.alerts_of("10.0.0.2").len(), 1);
+    r.store
+        .reader()
+        .unwrap()
+        .execute_batch(
+            "UPDATE baseline_seen SET origin = 'accepted' WHERE key = 'tcp/3389';
+             UPDATE baseline_alerts SET status = 'acceptee';",
+        )
+        .unwrap();
+    r.feed(&[flow(
+        "10.0.0.1",
+        "10.0.0.2",
+        3389,
+        true,
+        now + Duration::minutes(1),
+    )]);
+    let a = r.alerts();
+    assert_eq!(a.len(), 2, "{a:?}");
+    assert!(a.iter().all(|a| a.status == "acceptee" && a.count == 1));
+}
+
+#[test]
+fn replay_dataset_ignored() {
+    let mut r = rig(PAST_LEARNING);
+    let now = r.now;
+    let mut f = flow("10.0.0.1", "10.0.0.2", 445, true, now);
+    f.dataset = "x.pcap".into();
+    let mut g = flow("10.0.0.9", "10.0.0.2", 22, false, now);
+    g.dataset = "x.pcap".into();
+    r.feed(&[f, g]);
+    assert!(r.alerts().is_empty());
+    // Only the two hosts of the setup.
+    assert_eq!(r.sql("SELECT count(*) FROM baseline_seen"), 2);
+    assert_eq!(
+        r.sql("SELECT count(*) FROM baseline_meta WHERE key LIKE 'learned_hour:%'"),
+        72
+    );
+}
+
+#[test]
+fn old_event_learns_only() {
+    let mut r = rig(PAST_LEARNING);
+    let now = r.now;
+    r.feed(&[flow(
+        "10.0.0.1",
+        "10.0.0.2",
+        445,
+        true,
+        now - Duration::hours(25),
+    )]);
+    assert!(r.alerts().is_empty());
+    assert_eq!(
+        r.sql("SELECT count(*) FROM baseline_seen WHERE key = 'tcp/445'"),
+        2
+    );
+    // Learned: a recent sight of the same key does not alert either.
+    r.feed(&[flow("10.0.0.1", "10.0.0.2", 445, true, now)]);
+    assert!(r.alerts().is_empty());
+}
+
+#[test]
+fn future_event_learns_only() {
+    let mut r = rig(PAST_LEARNING);
+    let now = r.now;
+    r.feed(&[flow(
+        "10.0.0.1",
+        "10.0.0.2",
+        445,
+        true,
+        now + Duration::hours(2),
+    )]);
+    assert!(r.alerts().is_empty());
+    assert_eq!(
+        r.sql("SELECT count(*) FROM baseline_seen WHERE key = 'tcp/445'"),
+        2
+    );
+    // Its hour is not counted as learned, its time is clamped to now.
+    assert_eq!(
+        r.sql("SELECT count(*) FROM baseline_meta WHERE key LIKE 'learned_hour:%'"),
+        72
+    );
+    assert_eq!(
+        r.sql(&format!(
+            "SELECT count(*) FROM baseline_seen WHERE key = 'tcp/445' \
+             AND first_seen <= '{}'::TIMESTAMPTZ",
+            (now + Duration::seconds(1)).to_rfc3339()
+        )),
+        2
+    );
+}
+
+#[test]
+fn new_host_then_host_learning_suppresses_its_other_kinds() {
+    let mut r = rig(PAST_LEARNING);
+    let t0 = r.now - Duration::hours(80);
+    // A host first seen 80 h ago (after global learning), at that time.
+    r.now = t0;
+    r.feed(&[flow("10.0.0.9", "10.0.0.1", 22, true, t0)]);
+    assert_eq!(r.kinds_of("10.0.0.9"), ["new_host"]);
+    // The known peer still gets its own novelty.
+    assert_eq!(r.kinds_of("10.0.0.1"), ["new_service"]);
+    // Within its 72 h: nothing new is alerted for it.
+    r.now = t0 + Duration::hours(71);
+    r.feed(&[flow("10.0.0.9", "10.0.0.2", 8080, true, r.now)]);
+    assert_eq!(r.kinds_of("10.0.0.9"), ["new_host"]);
+    // After: its novelties alert.
+    r.now = t0 + Duration::hours(73);
+    r.feed(&[flow("10.0.0.9", "10.0.0.2", 9090, true, r.now)]);
+    assert_eq!(r.kinds_of("10.0.0.9"), ["new_dst_port", "new_host"]);
+    assert_eq!(
+        r.alerts_of("10.0.0.9")
+            .into_iter()
+            .find(|a| a.kind == "new_dst_port")
+            .unwrap()
+            .key,
+        "tcp/9090"
+    );
+}
+
+#[test]
+fn host_learning_survives_restart() {
+    let mut r = rig(PAST_LEARNING);
+    let t0 = r.now - Duration::hours(10);
+    r.now = t0;
+    r.feed(&[flow("10.0.0.9", "10.0.0.1", 22, true, t0)]);
+    r.state = BaselineState::load(&r.store.reader().unwrap(), r.settings.clone(), nets()).unwrap();
+    assert_eq!(r.state.learned_hours(), 72 + 1);
+    r.now = t0 + Duration::hours(1);
+    r.feed(&[flow("10.0.0.9", "10.0.0.2", 8080, true, r.now)]);
+    assert_eq!(r.kinds_of("10.0.0.9"), ["new_host"]);
+}
+
+#[test]
+fn scan_25_ports_one_alert_on_scanner_none_on_targets() {
+    let mut r = rig(PAST_LEARNING);
+    let now = r.now;
+    let syns: Vec<FlowEv> = (1..=40u16)
+        .map(|p| {
+            flow(
+                "10.0.0.1",
+                "10.0.0.2",
+                p,
+                false,
+                now + Duration::milliseconds(i64::from(p)),
+            )
+        })
+        .collect();
+    r.feed(&syns[..20]);
+    assert!(r.alerts().is_empty());
+    r.feed(&syns[20..]);
+    let a = r.alerts();
+    assert_eq!(a.len(), 1, "{a:?}");
+    let a = &a[0];
+    assert_eq!(
+        (a.host, a.kind.as_str(), a.key.as_str()),
+        (ip("10.0.0.1"), "port_scan", "")
+    );
+    assert_eq!(a.count, 1);
+    let e = &a.evidence[0];
+    assert_eq!(e["ports"], 25);
+    assert_eq!(e["targets"], 1);
+    let sample = e["sample"].as_array().unwrap();
+    assert_eq!(sample.len(), 10);
+    assert_eq!(sample[0]["ip"], "10.0.0.2");
+    assert!(sample[0]["key"].as_str().unwrap().starts_with("tcp/"));
+    // The scan teaches nothing: no key for the scanner or the target.
+    assert_eq!(
+        r.sql("SELECT count(*) FROM baseline_seen WHERE kind <> 'host'"),
+        0
+    );
+}
+
+#[test]
+fn disabled_kind_no_alert() {
+    let mut r = rig(PAST_LEARNING);
+    r.settings
+        .write()
+        .unwrap()
+        .enabled
+        .insert(AlertKind::NewService, false);
+    let now = r.now;
+    r.feed(&[flow("10.0.0.1", "10.0.0.2", 445, true, now)]);
+    assert!(r.kinds_of("10.0.0.2").is_empty());
+    assert_eq!(r.kinds_of("10.0.0.1"), ["new_dst_port"]);
+    // Learned meanwhile: enabling it later does not alert this key.
+    r.settings
+        .write()
+        .unwrap()
+        .enabled
+        .insert(AlertKind::NewService, true);
+    r.feed(&[flow("10.0.0.1", "10.0.0.2", 445, true, now)]);
+    assert!(r.kinds_of("10.0.0.2").is_empty());
+}
+
+#[test]
+fn ipv6_new_host_off_by_default() {
+    let mut r = rig(PAST_LEARNING);
+    let now = r.now;
+    r.feed(&[flow("fd00::9", "10.0.0.1", 22, true, now)]);
+    assert!(r.kinds_of("fd00::9").is_empty());
+    assert_eq!(
+        r.sql("SELECT count(*) FROM baseline_seen WHERE kind = 'host'"),
+        3
+    );
+    r.settings.write().unwrap().new_host_ipv6 = true;
+    r.feed(&[flow("fd00::10", "10.0.0.1", 22, true, now)]);
+    assert_eq!(r.kinds_of("fd00::10"), ["new_host"]);
+}
+
+#[test]
+fn commit_failure_then_retry_single_alert() {
+    let mut r = rig(PAST_LEARNING);
+    let now = r.now;
+    let b = r.batch(&[flow("10.0.0.1", "10.0.0.2", 445, true, now)]);
+    r.store.fail_next_commit();
+    assert!(r.store.write_batch(&b).is_err());
+    r.state.on_failed();
+    assert!(r.alerts().is_empty());
+    // The collector retries the same batch as is.
+    r.store.write_batch(&b).unwrap();
+    r.state.on_committed(&b.baseline);
+    let a = r.alerts_of("10.0.0.2");
+    assert_eq!(a.len(), 1);
+    assert_eq!((a[0].kind.as_str(), a[0].count), ("new_service", 1));
+    // Later flows of the key are repeats of that one alert.
+    r.feed(&[flow(
+        "10.0.0.1",
+        "10.0.0.2",
+        445,
+        true,
+        now + Duration::seconds(1),
+    )]);
+    let svc: Vec<Alert> = r
+        .alerts_of("10.0.0.2")
+        .into_iter()
+        .filter(|a| a.kind == "new_service")
+        .collect();
+    assert_eq!(svc.len(), 1);
+    assert_eq!(svc[0].count, 2);
+    assert_eq!(
+        r.sql("SELECT count(*) FROM baseline_seen WHERE kind = 'service'"),
+        1
+    );
+}
+
+// ------------------------------------------------- the real collector
+
+fn eve_flow(src: &str, dst: &str, port: u16, ts: DateTime<Utc>) -> String {
+    let t = ts.format("%Y-%m-%dT%H:%M:%S%.6f+0000");
+    format!(
+        concat!(
+            r#"{{"timestamp":"{t}","flow_id":1,"event_type":"flow","src_ip":"{src}","#,
+            r#""src_port":51000,"dest_ip":"{dst}","dest_port":{port},"proto":"TCP","#,
+            r#""flow":{{"pkts_toserver":5,"pkts_toclient":4,"bytes_toserver":100,"#,
+            r#""bytes_toclient":200,"start":"{t}","end":"{t}","age":0,"state":"closed","#,
+            r#""reason":"shutdown","alerted":false}},"host":"suricata"}}"#,
+            "\n"
+        ),
+        t = t,
+        src = src,
+        dst = dst,
+        port = port
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collector_commit_failure_then_retry_single_alert() {
+    let dir = TempDir::new().unwrap();
+    let eve = dir.path().join("eve.json");
+    let store = open(&dir);
+    let now = Utc::now();
+    {
+        let c = store.reader().unwrap();
+        meta_set(&c, "seed_state", "done").unwrap();
+        for h in 0..72 {
+            let t = (now - Duration::days(9) + Duration::hours(h))
+                .format("%Y-%m-%dT%H:00:00Z")
+                .to_string();
+            meta_set(&c, &format!("learned_hour:{t}"), "1").unwrap();
+        }
+        for h in ["10.0.0.1", "10.0.0.2"] {
+            know(&c, h, "host", "", "learned", now - Duration::days(10));
+        }
+    }
+    std::fs::write(&eve, eve_flow("10.0.0.1", "10.0.0.2", 445, now)).unwrap();
+    let mut store = store;
+    store.fail_next_commit();
+    let store = Arc::new(Mutex::new(store));
+    let health = Arc::new(HealthCounters::new(dir.path().join("data")));
+    let (tx, rx) = watch::channel(false);
+    let mut cfg = CollectorConfig::new(eve.clone(), "suricata".into(), nets());
+    cfg.start = Some(StartAt::Beginning);
+    cfg.idle_sleep = StdDuration::from_millis(20);
+    cfg.missing_retry = StdDuration::from_millis(20);
+    cfg.stop = Some(rx);
+    let h = tokio::spawn(run_collector(cfg, store.clone(), health.clone()));
+    let count = |q: &str| -> i64 {
+        store
+            .lock()
+            .unwrap()
+            .reader()
+            .unwrap()
+            .query_row(q, [], |r| r.get(0))
+            .unwrap()
+    };
+    for _ in 0..500 {
+        if count("SELECT count(*) FROM flows") == 1 {
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(20)).await;
+    }
+    // A second line with the same key: a repeat of the same alert.
+    let mut f = std::fs::OpenOptions::new().append(true).open(&eve).unwrap();
+    std::io::Write::write_all(
+        &mut f,
+        eve_flow("10.0.0.1", "10.0.0.2", 445, now + Duration::seconds(1)).as_bytes(),
+    )
+    .unwrap();
+    for _ in 0..500 {
+        if count("SELECT count(*) FROM flows") == 2 {
+            break;
+        }
+        tokio::time::sleep(StdDuration::from_millis(20)).await;
+    }
+    tx.send(true).unwrap();
+    tokio::time::timeout(StdDuration::from_secs(10), h)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count("SELECT count(*) FROM flows"), 2);
+    assert_eq!(
+        count("SELECT count(*) FROM baseline_alerts WHERE kind = 'new_service'"),
+        1
+    );
+    assert_eq!(
+        count("SELECT sum(count)::BIGINT FROM baseline_alerts WHERE kind = 'new_service'"),
+        2
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM baseline_seen WHERE kind = 'service'"),
+        1
+    );
+}
+
+#[test]
+fn last_seen_refreshes_are_buffered_then_written() {
+    let mut r = rig(PAST_LEARNING);
+    let now = r.now;
+    r.feed(&[flow(
+        "10.0.0.1",
+        "10.0.0.2",
+        445,
+        true,
+        now - Duration::hours(30),
+    )]);
+    let fresh = |r: &Rig| {
+        r.sql(&format!(
+            "SELECT count(*) FROM baseline_seen WHERE key = 'tcp/445' \
+             AND last_seen >= '{}'::TIMESTAMPTZ",
+            (now - Duration::hours(1)).to_rfc3339()
+        ))
+    };
+    r.feed(&[flow("10.0.0.1", "10.0.0.2", 445, true, now)]);
+    // Buffered: not written by this batch.
+    assert_eq!(fresh(&r), 0);
+    r.now = now + Duration::minutes(6);
+    r.feed(&[flow("10.0.0.1", "10.0.0.2", 22, true, r.now)]);
+    // Both sides of the key (service and contacted port) moved forward.
+    assert_eq!(fresh(&r), 2);
+    assert!(r.alerts().iter().all(|a| a.key != "tcp/445"));
+}

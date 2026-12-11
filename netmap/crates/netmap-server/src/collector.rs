@@ -18,7 +18,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
@@ -26,7 +26,10 @@ use chrono::{DateTime, Utc};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
-use crate::eve::parse_line_ts;
+use netmap_types::BaselineSettings;
+
+use crate::baseline::state::{BaselineDelta, BaselineState};
+use crate::eve::{Event, parse_line_ts};
 use crate::health::HealthCounters;
 use crate::net::Networks;
 use crate::rollup::Aggregator;
@@ -659,6 +662,8 @@ pub struct CollectorConfig {
     /// When it turns `true`, the collector returns after the batch in
     /// progress is committed.
     pub stop: Option<watch::Receiver<bool>>,
+    /// Baseline settings, shared with the API (built-in defaults if unset).
+    pub baseline_settings: Arc<RwLock<BaselineSettings>>,
 }
 
 impl CollectorConfig {
@@ -675,6 +680,7 @@ impl CollectorConfig {
             idle_sleep: Duration::from_millis(250),
             missing_retry: Duration::from_secs(2),
             stop: None,
+            baseline_settings: Arc::new(RwLock::new(crate::baseline::settings::builtin())),
         }
     }
 }
@@ -703,6 +709,8 @@ struct Shared {
     batch_time: Duration,
     store: Arc<Mutex<Store>>,
     health: Arc<HealthCounters>,
+    networks: Arc<Networks>,
+    baseline_settings: Arc<RwLock<BaselineSettings>>,
 }
 
 /// Collector state, moved into each blocking tick and back.
@@ -715,6 +723,10 @@ struct State {
     /// retried before reading further.
     pending: Option<(Batch, Option<DateTime<Utc>>)>,
     agg: Aggregator,
+    /// Novelty state, loaded from the store (again after a restart, so keys
+    /// of a batch that never committed are observed again). `None` until a
+    /// load succeeds: nothing is observed meanwhile.
+    baseline: Option<BaselineState>,
     /// Last open error logged, to log each distinct one once.
     open_err: Option<String>,
 }
@@ -734,6 +746,8 @@ pub async fn run_collector(
         batch_time: cfg.batch_time,
         store,
         health,
+        networks: cfg.networks.clone(),
+        baseline_settings: cfg.baseline_settings.clone(),
     });
     let mut stop = cfg.stop.clone();
     let mut start = cfg.start.clone();
@@ -798,7 +812,37 @@ async fn initial_state(cfg: &CollectorConfig, sh: &Arc<Shared>, start: Option<St
         committed,
         pending: None,
         agg: Aggregator::new(cfg.networks.clone()),
+        baseline: None,
         open_err: None,
+    }
+}
+
+/// Loads the novelty state if needed, and notices the end of seeding.
+fn prepare_baseline(st: &mut State, sh: &Shared) {
+    let store = lock(&sh.store);
+    match &mut st.baseline {
+        Some(b) if b.seeded() => {}
+        Some(b) => {
+            if let Err(e) = b.refresh_seed(store.writer()) {
+                warn!("reading the baseline seed state failed: {e:#}");
+            }
+        }
+        None => match BaselineState::load(
+            store.writer(),
+            sh.baseline_settings.clone(),
+            sh.networks.clone(),
+        ) {
+            Ok(b) => {
+                info!(
+                    keys = b.keys(),
+                    learned_hours = b.learned_hours(),
+                    seeded = b.seeded(),
+                    "baseline loaded"
+                );
+                st.baseline = Some(b);
+            }
+            Err(e) => error!("loading the baseline failed: {e:#}; novelty detection paused"),
+        },
     }
 }
 
@@ -885,6 +929,9 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
         return Tick::Idle;
     }
 
+    if !lines.is_empty() {
+        prepare_baseline(st, sh);
+    }
     let mut events = Vec::new();
     let mut newest_live: Option<DateTime<Utc>> = None;
     let mut skipped = oversized;
@@ -914,12 +961,37 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
               "skipped malformed eve.json lines");
         sh.health.record_skipped(skipped, example);
     }
-    let batch = Batch {
+    let mut batch = Batch {
         rollups: st.agg.drain(),
         events,
         checkpoint,
+        baseline: BaselineDelta::default(),
     };
-    if !commit(st, sh, batch, newest_live) {
+    // The novelty check runs on its own thread while DuckDB writes the
+    // rest of the batch; its delta joins the same transaction.
+    let now = Utc::now();
+    let baseline = &mut st.baseline;
+    let (res, delta) = std::thread::scope(|s| {
+        let events = &batch.events;
+        let observer = s.spawn(move || {
+            let mut delta = BaselineDelta::default();
+            if let Some(b) = baseline.as_mut() {
+                for ev in events {
+                    if let Event::Flow(f) = ev {
+                        b.observe(f, now, &mut delta);
+                    }
+                }
+            }
+            delta
+        });
+        lock(&sh.store).write_batch_with(&batch, || {
+            observer
+                .join()
+                .unwrap_or_else(|p| std::panic::resume_unwind(p))
+        })
+    });
+    batch.baseline = delta;
+    if !committed(st, batch, newest_live, res, sh) {
         return Tick::Retry;
     }
     if at_eof {
@@ -935,8 +1007,23 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
 /// Writes `batch`; on failure keeps it for the next tick (the tailer is
 /// already past its lines, so dropping it would lose them).
 fn commit(st: &mut State, sh: &Shared, batch: Batch, newest_live: Option<DateTime<Utc>>) -> bool {
-    match lock(&sh.store).write_batch(&batch) {
+    let res = lock(&sh.store).write_batch(&batch);
+    committed(st, batch, newest_live, res, sh)
+}
+
+/// Records the outcome of writing `batch`.
+fn committed(
+    st: &mut State,
+    batch: Batch,
+    newest_live: Option<DateTime<Utc>>,
+    res: anyhow::Result<()>,
+    sh: &Shared,
+) -> bool {
+    match res {
         Ok(()) => {
+            if let Some(b) = st.baseline.as_mut() {
+                b.on_committed(&batch.baseline);
+            }
             sh.health
                 .record_commit(batch.events.len() as u64, newest_live);
             st.committed = Some(batch.checkpoint);
@@ -944,6 +1031,9 @@ fn commit(st: &mut State, sh: &Shared, batch: Batch, newest_live: Option<DateTim
         }
         Err(e) => {
             error!("writing an eve.json batch failed: {e:#}; retrying");
+            if let Some(b) = st.baseline.as_mut() {
+                b.on_failed();
+            }
             st.pending = Some((batch, newest_live));
             false
         }

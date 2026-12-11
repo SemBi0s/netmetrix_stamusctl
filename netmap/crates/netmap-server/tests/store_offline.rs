@@ -41,6 +41,7 @@ fn no_extension_is_fetched_or_installed() {
     s.write_batch(&Batch {
         events: vec![],
         rollups: RollupDelta::default(),
+        baseline: Default::default(),
         checkpoint: Checkpoint {
             path: "/eve.json".into(),
             inode: 1,

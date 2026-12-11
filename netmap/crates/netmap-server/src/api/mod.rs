@@ -74,6 +74,8 @@ pub struct AppState {
     pub exports: Arc<Semaphore>,
     /// Recent `/graph` answers (`limits.graph_cache_ttl*`).
     pub graph_cache: Arc<GraphCache>,
+    /// Effective baseline settings, shared with the collector.
+    pub baseline_settings: Arc<std::sync::RwLock<netmap_types::BaselineSettings>>,
 }
 
 /// Request bounds. Defaults: JSON routes 30 s; at most 2 CSV exports at
@@ -139,7 +141,19 @@ impl AppState {
             limits: Limits::default(),
             exports: Arc::new(Semaphore::new(Limits::default().export_slots)),
             graph_cache: Arc::new(cache_for(&Limits::default())),
+            baseline_settings: Arc::new(std::sync::RwLock::new(
+                crate::baseline::settings::builtin(),
+            )),
         })
+    }
+
+    /// The same state sharing `settings` with the collector.
+    pub fn with_baseline_settings(
+        mut self,
+        settings: Arc<std::sync::RwLock<netmap_types::BaselineSettings>>,
+    ) -> AppState {
+        self.baseline_settings = settings;
+        self
     }
 
     /// The same state with other limits (and export slots to match).

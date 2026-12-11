@@ -88,6 +88,7 @@ fn batch(events: Vec<Event>, offset: u64) -> Batch {
     Batch {
         rollups: a.drain(),
         events,
+        baseline: Default::default(),
         checkpoint: Checkpoint {
             path: "/eve.json".into(),
             inode: 42,
@@ -678,6 +679,7 @@ fn mac_vendor_lookup() {
     let b = Batch {
         rollups: a.drain(),
         events: vec![ev],
+        baseline: Default::default(),
         checkpoint: Checkpoint {
             path: "/eve.json".into(),
             inode: 1,
@@ -780,6 +782,7 @@ fn bulk_upsert_5000_hosts_is_fast() {
             },
             ..Default::default()
         },
+        baseline: Default::default(),
         checkpoint: Checkpoint {
             path: "/eve.json".into(),
             inode: 1,
@@ -838,6 +841,7 @@ fn upsert_hosts_mac_and_vendor_from_one_row() {
             ],
             ..Default::default()
         },
+        baseline: Default::default(),
         checkpoint: Checkpoint {
             path: "/eve.json".into(),
             inode: 1,
