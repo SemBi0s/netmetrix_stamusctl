@@ -21,10 +21,18 @@
 //! the alert is accepted ([`accept_value`]); a value seen while not alerting
 //! (learning, an hour older than 24 h, a disabled kind) enters it.
 //!
-//! **Outage**: an hour without any live flow is marked done and skipped: no
-//! silence, nothing enters the profiles. A missing `eve.json` stops
-//! `caught_up_through`, so its hours wait; once lines flow again they hold
-//! no flow and are skipped the same way.
+//! **Outage**: an hour without any live flow, or overlapping an interval
+//! during which `eve.json` was missing (`baseline_eve_missing`, written by
+//! the collector, kept across restarts; ruling R22), is marked done and
+//! skipped: no silence, nothing enters the profiles.
+//!
+//! **Accept** ([`accept_value`], ruling R21): the alert's values enter the
+//! history and a [`REBASELINE`] window opens for its (host, key): every
+//! hour evaluated in it enters the history and raises nothing, so a lasting
+//! level shift becomes normal for all 24 hours of the day.
+//!
+//! An hour failing [`MAX_HOUR_FAILURES`] times in a row is given up
+//! ([`evaluate_step`]).
 //!
 //! Alerts go through `baseline_alert_log` and [`fold_alerts`] in the same
 //! transaction (rulings R14–R16): one open alert per (host, kind, key), a
@@ -50,6 +58,9 @@ use crate::store::ts;
 /// grace for live days (flows are logged when they time out, after their
 /// last packet).
 pub const HOUR_GRACE: Duration = Duration::minutes(10);
+/// After an accepted volume alert, this many evaluated hours of its key
+/// enter the history and raise nothing (ruling R21).
+pub const REBASELINE: Duration = Duration::hours(24);
 /// Values kept per (host, key, hour of day): about two weeks.
 pub const HISTORY: usize = 14;
 
@@ -67,6 +78,71 @@ pub enum HourStep {
     /// Only outage hours (no live flow at all) were found: `hours` of them,
     /// up to `last`, marked done, nothing else.
     Skipped { last: DateTime<Utc>, hours: usize },
+    /// This hour failed [`MAX_HOUR_FAILURES`] times in a row: marked done
+    /// without evaluation, so the hours after it are not blocked.
+    GaveUp(DateTime<Utc>),
+}
+
+/// Consecutive failures of one hour before it is given up.
+pub const MAX_HOUR_FAILURES: u32 = 3;
+
+/// Failures of the hour [`evaluate_step`] tried last (kept across calls).
+#[derive(Debug, Clone, Default)]
+pub struct Retries {
+    hour: Option<DateTime<Utc>>,
+    failures: u32,
+}
+
+/// [`evaluate_next_hour`], giving an hour up after [`MAX_HOUR_FAILURES`]
+/// consecutive failures (logged).
+pub fn evaluate_step(
+    conn: &mut Connection,
+    settings: &BaselineSettings,
+    caught_up_through: DateTime<Utc>,
+    now: DateTime<Utc>,
+    retries: &mut Retries,
+) -> Result<Option<HourStep>> {
+    match evaluate_next_hour(conn, settings, caught_up_through, now) {
+        Ok(step) => {
+            *retries = Retries::default();
+            Ok(step)
+        }
+        Err(e) => {
+            let Some(&HourFailed(h)) = e.downcast_ref::<HourFailed>() else {
+                return Err(e);
+            };
+            if retries.hour == Some(h) {
+                retries.failures += 1;
+            } else {
+                *retries = Retries {
+                    hour: Some(h),
+                    failures: 1,
+                };
+            }
+            if retries.failures < MAX_HOUR_FAILURES {
+                return Err(e);
+            }
+            tracing::warn!(hour = %h, "volume hour failed {MAX_HOUR_FAILURES} times, given up: {e:#}");
+            conn.execute(
+                "INSERT INTO baseline_hours_done (hour) VALUES (?) ON CONFLICT DO NOTHING",
+                [ts(h)],
+            )?;
+            *retries = Retries::default();
+            Ok(Some(HourStep::GaveUp(h)))
+        }
+    }
+}
+
+/// Error context naming the hour an [`evaluate_next_hour`] failure is
+/// counted against (the hour evaluated, or the window start when finding
+/// it failed).
+#[derive(Debug, Clone, Copy)]
+struct HourFailed(DateTime<Utc>);
+
+impl std::fmt::Display for HourFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "evaluating the volume of {}", self.0)
+    }
 }
 
 /// Evaluates every ready hour, oldest first, each in its own transaction.
@@ -102,7 +178,7 @@ pub fn evaluate_next_hour(
         return Ok(None);
     };
     let dir = data_dir(&tx)?;
-    let next = next_hour_with_flows(&tx, &dir, from, to)?;
+    let next = next_hour_with_flows(&tx, &dir, from, to).context(HourFailed(from))?;
     // Not done and without a live flow: outage hours.
     let skip_to = next.map_or(to, |h| h - Duration::hours(1));
     let skipped = if skip_to >= from {
@@ -123,8 +199,7 @@ pub fn evaluate_next_hour(
     };
     let step = match next {
         Some(h) => {
-            evaluate_hour(&tx, &dir, settings, h, now)
-                .with_context(|| format!("evaluating the volume of {h}"))?;
+            evaluate_hour(&tx, &dir, settings, h, now).context(HourFailed(h))?;
             tx.execute("INSERT INTO baseline_hours_done (hour) VALUES (?)", [ts(h)])?;
             HourStep::Evaluated(h)
         }
@@ -193,6 +268,10 @@ fn next_hour_with_flows(
             &format!(
                 "SELECT min(epoch(bucket))::BIGINT FROM ({sql}) AS s
                  WHERE bucket >= ? AND bucket <= ? AND flows_out > 0
+                   -- eve.json missing during part of the hour: an outage (R22)
+                   AND NOT EXISTS (SELECT 1 FROM baseline_eve_missing AS m
+                                   WHERE m.start_ts < bucket + INTERVAL 1 HOUR
+                                     AND coalesce(m.end_ts, 'infinity'::TIMESTAMPTZ) > bucket)
                    AND bucket NOT IN (SELECT hour FROM baseline_hours_done
                                       WHERE hour >= ? AND hour <= ?)"
             ),
@@ -385,6 +464,16 @@ fn evaluate_hour(
         profiles.get(&next).unwrap_or(&empty),
     ];
 
+    // Keys in an accepted alert's rebaseline window (R21).
+    let mut rebaseline = BTreeSet::new();
+    let mut st = tx.prepare("SELECT host, key FROM baseline_rebaseline WHERE until > ?")?;
+    let rows = st.query_map([ts(h)], |r| {
+        Ok((r.get::<_, u128>(0)?, r.get::<_, String>(1)?))
+    })?;
+    for r in rows {
+        rebaseline.insert(r?);
+    }
+
     let keys: BTreeSet<Key> = observed.keys().chain(current.keys()).cloned().collect();
     let mut alerts = Vec::new();
     for key in keys {
@@ -429,7 +518,10 @@ fn evaluate_hour(
         };
         match found {
             Some((kind, expected))
-                if gates.alerting && enabled(s, kind) && gates.host_may_alert(key.0, h) =>
+                if gates.alerting
+                    && enabled(s, kind)
+                    && gates.host_may_alert(key.0, h)
+                    && !rebaseline.contains(&key) =>
             {
                 let peers = if flows > 0 {
                     top_peers(tx, &conv_sql, &conv_params, h, &key)?
@@ -454,13 +546,12 @@ fn evaluate_hour(
                     evidence: ev,
                     // Recurring kinds (R14): may open a new alert.
                     may_open: true,
-                    expected: Some(format!(
-                        "habituellement {expected} entre {hod} h et {} h (UTC)",
-                        (hod + 1) % 24
-                    )),
+                    // The range only: the web localises the evidence hour.
+                    expected: Some(expected),
                 });
             }
-            // An alerting outlier stays out of the history until accepted.
+            // An alerting outlier stays out of the history until accepted;
+            // in a rebaseline window every value enters it.
             _ => hist.push(bytes, flows),
         }
     }
@@ -593,7 +684,8 @@ fn flows_range(lo: u64, hi: u64) -> String {
 }
 
 /// Accepting a volume alert as normal (§6.4): each hour of its evidence
-/// (first and latest) enters the profile it was kept out of. A no-op for
+/// (first and latest) enters the profile it was kept out of, and a
+/// [`REBASELINE`] window opens for its (host, key) (ruling R21). A no-op for
 /// other kinds, an unknown id, or an alert already `acceptee` (call it
 /// before setting the status). Task 6's accept route calls it in its write
 /// transaction (ruling R2).
@@ -638,6 +730,24 @@ pub fn accept_value(tx: &Transaction, alert_id: i64) -> Result<()> {
         let bytes = ev["observed_bytes"].as_u64().unwrap_or(0);
         let flows = ev["observed_flows"].as_u64().unwrap_or(0);
         push_value(tx, host, &key, hour.hour() as u8, bytes, flows)?;
+    }
+    // R21: the next 24 evaluated hours of the key are the new normal. The
+    // window starts at the newer of the alert's latest hour and the latest
+    // hour evaluated (event time).
+    let latest = hours.iter().max().map(|t| t.with_timezone(&Utc));
+    let done: Option<i64> = tx.query_row(
+        "SELECT epoch(max(hour))::BIGINT FROM baseline_hours_done",
+        [],
+        |r| r.get(0),
+    )?;
+    let done = done.and_then(|s| Utc.timestamp_opt(s, 0).single());
+    if let Some(anchor) = latest.max(done) {
+        let until = anchor + Duration::hours(1) + REBASELINE;
+        tx.execute(
+            "INSERT INTO baseline_rebaseline (host, key, until) VALUES (?::UHUGEINT, ?, ?)
+             ON CONFLICT (host, key) DO UPDATE SET until = greatest(until, EXCLUDED.until)",
+            params![host.to_string(), key, ts(until)],
+        )?;
     }
     Ok(())
 }
@@ -704,7 +814,18 @@ pub fn baseline_retention(
     tx.execute_batch(
         "DELETE FROM baseline_volume WHERE host IN (SELECT host FROM temp.forget_hosts);
          DELETE FROM baseline_seen WHERE host IN (SELECT host FROM temp.forget_hosts);
+         DELETE FROM baseline_rebaseline WHERE host IN (SELECT host FROM temp.forget_hosts);
          DROP TABLE temp.forget_hosts;",
+    )?;
+    // Expired rebaseline windows; closed eve.json-missing intervals of
+    // hours long evaluated.
+    tx.execute(
+        "DELETE FROM baseline_rebaseline WHERE until < ?",
+        [ts(now - Duration::days(1))],
+    )?;
+    tx.execute(
+        "DELETE FROM baseline_eve_missing WHERE end_ts < ?",
+        [&seen_before],
     )?;
     tx.commit().context("committing the baseline retention")?;
     Ok((alerts, hosts))

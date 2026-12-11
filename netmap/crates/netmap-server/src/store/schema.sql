@@ -282,6 +282,22 @@ CREATE TABLE IF NOT EXISTS baseline_alert_log (
 -- Logs created before `expected` existed (development stores).
 ALTER TABLE baseline_alert_log ADD COLUMN IF NOT EXISTS expected TEXT;
 
+-- Wall-clock intervals during which eve.json was missing (end NULL: still
+-- missing). Volume hours overlapping one are outage hours (ruling R22).
+CREATE TABLE IF NOT EXISTS baseline_eve_missing (
+    start_ts TIMESTAMPTZ PRIMARY KEY,
+    end_ts   TIMESTAMPTZ
+);
+
+-- Accepted volume alerts: until `until` (event time, exclusive), every hour
+-- of (host, key) enters the history and raises nothing (ruling R21).
+CREATE TABLE IF NOT EXISTS baseline_rebaseline (
+    host  UHUGEINT,
+    key   TEXT,
+    until TIMESTAMPTZ,
+    PRIMARY KEY (host, key)
+);
+
 -- Learning hours, seed progress.
 CREATE TABLE IF NOT EXISTS baseline_meta (
     key   TEXT PRIMARY KEY,

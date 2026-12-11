@@ -6,7 +6,8 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use duckdb::Connection;
 use netmap_server::baseline::store::meta_set;
 use netmap_server::baseline::volume::{
-    HOUR_GRACE, accept_value, baseline_retention, evaluate_ready_hours,
+    HOUR_GRACE, HourStep, Retries, accept_value, baseline_retention, evaluate_ready_hours,
+    evaluate_step,
 };
 use netmap_server::net::parse_ip;
 use netmap_server::store::{Store, StoreConfig};
@@ -237,8 +238,13 @@ fn spike_after_three_days_of_history() {
         assert!(ev["expected"].as_str().unwrap().contains("Mo"), "{ev}");
         let peers = ev["top_peers"].as_array().unwrap();
         assert_eq!(peers, &[Value::from(EXT)]);
+        // The range only: the web localises the hour from the evidence.
         let expected = a.expected.as_deref().unwrap();
-        assert!(expected.starts_with("habituellement"), "{expected}");
+        assert_eq!(expected, ev["expected"].as_str().unwrap());
+        assert!(
+            !expected.contains("UTC") && !expected.contains(" h "),
+            "{expected}"
+        );
     }
     // Days 1–3 (no history yet, and older than 24 h) never alerted.
     assert_eq!(alerts.len(), 2);
@@ -573,4 +579,165 @@ fn retention_deletes_old_alerts_and_forgets_hosts() {
         1
     );
     assert!(r.profile(B, "", 10).is_some());
+}
+
+/// Accepts every open alert as normal, as Task 6's route does (R19).
+fn accept_all(r: &Rig) {
+    let mut c = r.conn();
+    let tx = c.transaction().unwrap();
+    for a in r.alerts() {
+        accept_value(&tx, a.id).unwrap();
+    }
+    tx.execute_batch("UPDATE baseline_alerts SET status = 'acceptee'")
+        .unwrap();
+    tx.commit().unwrap();
+}
+
+/// Days 1–3, every hour: A serves 445 to EXT (100 flows, 10 MB).
+fn regular_all_day(r: &Rig) {
+    for d in 1..=3 {
+        for h in 0..24 {
+            r.traffic(at(d, h), EXT, A, 445, 100, 10 * MB);
+        }
+    }
+}
+
+fn nouvelles(r: &Rig) -> i64 {
+    r.sql("SELECT count(*) FROM baseline_alerts WHERE status = 'nouvelle'")
+}
+
+#[test]
+fn accepting_a_spike_rebaselines_for_24h() {
+    let r = rig();
+    regular_all_day(&r);
+    // From day 4 00:00 the level is 20× higher, and stays so; at 12:00 a
+    // further 100× burst, which would alert outside the window (R21's cost:
+    // it is learned silently).
+    for h in 0..24 {
+        let k = if h == 12 { 100 } else { 1 };
+        r.traffic(at(4, h), EXT, A, 445, 2000 * k, 200 * MB * k);
+    }
+    r.traffic(at(5, 0), EXT, A, 445, 2000, 200 * MB);
+    r.eval_after(at(4, 0));
+    assert_eq!(nouvelles(&r), 2, "host and port spike");
+    accept_all(&r);
+
+    r.eval_after(at(5, 0));
+    assert_eq!(nouvelles(&r), 0, "{:?}", r.alerts());
+    for hod in 0..24u8 {
+        for key in ["", "tcp/445"] {
+            let (_, flows) = r.profile(A, key, hod).unwrap();
+            let level = if hod == 12 { 200_000 } else { 2000 };
+            assert_eq!(
+                flows.last(),
+                Some(&level),
+                "hour {hod} key {key:?}: {flows:?}"
+            );
+        }
+    }
+    // After the window, the new level is normal; a real spike still alerts.
+    r.traffic(at(5, 1), EXT, A, 445, 20_000, 2_000 * MB);
+    r.eval_after(at(5, 1));
+    assert_eq!(nouvelles(&r), 2);
+}
+
+#[test]
+fn accepting_a_silence_rebaselines_for_24h() {
+    let r = rig();
+    regular_all_day(&r);
+    // A is decommissioned on day 4; C keeps the network alive.
+    for d in 4..=5 {
+        for h in 0..24 {
+            r.traffic(at(d, h), C, EXT, 443, 30, MB);
+        }
+    }
+    r.eval_after(at(4, 0));
+    let kinds: Vec<(String, String)> = r.alerts().into_iter().map(|a| (a.kind, a.key)).collect();
+    assert_eq!(kinds, [("volume_silence".to_owned(), String::new())]);
+    accept_all(&r);
+
+    r.eval_after(at(5, 0));
+    assert_eq!(nouvelles(&r), 0, "{:?}", r.alerts());
+    for hod in 0..24u8 {
+        let (_, flows) = r.profile(A, "", hod).unwrap();
+        assert_eq!(flows.last(), Some(&0), "hour {hod}: {flows:?}");
+    }
+    // After the window: no silence any more (a 0 in the history).
+    r.eval_after(at(5, 12));
+    assert_eq!(nouvelles(&r), 0);
+}
+
+#[test]
+fn eve_missing_part_of_an_hour_is_an_outage() {
+    let r = rig();
+    regular(&r, 10, 50, MB);
+    // Day 4: eve.json missing 10:00–10:40; C's flows after it.
+    r.conn()
+        .execute(
+            "INSERT INTO baseline_eve_missing VALUES (?::TIMESTAMPTZ, ?::TIMESTAMPTZ)",
+            duckdb::params![rfc(at(4, 10)), rfc(at(4, 10) + Duration::minutes(40))],
+        )
+        .unwrap();
+    r.traffic(at(4, 10), C, EXT, 443, 30, MB);
+    r.traffic(at(4, 11), C, EXT, 443, 30, MB);
+    r.eval_after(at(4, 11));
+    assert!(r.alerts().is_empty(), "{:?}", r.alerts());
+    assert_eq!(r.profile(A, "", 10).unwrap().1, [50, 50, 50]);
+    assert!(r.profile(C, "", 10).is_none());
+    // The hour is done; 11:00 was evaluated normally.
+    assert_eq!(
+        r.sql("SELECT count(*) FROM baseline_hours_done WHERE hour = '2026-11-04T10:00:00Z'::TIMESTAMPTZ"),
+        1
+    );
+    assert_eq!(r.profile(C, "", 11).unwrap().1, [30]);
+
+    // An interval still open (eve.json missing now) covers every later hour.
+    let r = rig();
+    r.conn()
+        .execute(
+            "INSERT INTO baseline_eve_missing VALUES (?::TIMESTAMPTZ, NULL)",
+            [rfc(at(4, 9) + Duration::minutes(50))],
+        )
+        .unwrap();
+    r.traffic(at(4, 8), C, EXT, 443, 30, MB);
+    r.traffic(at(4, 9), C, EXT, 443, 30, MB);
+    r.traffic(at(4, 10), C, EXT, 443, 30, MB);
+    assert_eq!(r.eval_after(at(4, 10)), 1);
+    assert_eq!(r.profile(C, "", 8).unwrap().1, [30]);
+    assert!(r.profile(C, "", 9).is_none());
+    assert!(r.profile(C, "", 10).is_none());
+}
+
+#[test]
+fn hour_failing_three_times_is_given_up() {
+    let r = rig();
+    // The baseline starts on day 2 at 23:00; that day's archived part is
+    // listed but its file is gone: every read of day 2 fails.
+    let c = r.conn();
+    c.execute_batch(
+        "DELETE FROM baseline_meta WHERE starts_with(key, 'learned_hour:');
+         INSERT INTO baseline_meta VALUES ('learned_hour:2026-11-02T23:00:00Z', '1');
+         INSERT INTO archive_parts VALUES
+           ('host_1h', 'live', '2026-11-02', 'host_1h/gone.parquet', 1, now()),
+           ('conv_1h', 'live', '2026-11-02', 'conv_1h/gone.parquet', 1, now());",
+    )
+    .unwrap();
+    r.traffic(at(3, 10), A, EXT, 443, 30, MB);
+    let t = at(3, 11) + Duration::minutes(30);
+    let mut retries = Retries::default();
+    let mut c = r.conn();
+    let s = settings();
+    assert!(evaluate_step(&mut c, &s, t, t, &mut retries).is_err());
+    assert!(evaluate_step(&mut c, &s, t, t, &mut retries).is_err());
+    assert_eq!(
+        evaluate_step(&mut c, &s, t, t, &mut retries).unwrap(),
+        Some(HourStep::GaveUp(at(2, 23)))
+    );
+    // Later hours are no longer blocked.
+    let mut steps = Vec::new();
+    while let Some(st) = evaluate_step(&mut c, &s, t, t, &mut retries).unwrap() {
+        steps.push(st);
+    }
+    assert!(steps.contains(&HourStep::Evaluated(at(3, 10))), "{steps:?}");
+    assert_eq!(r.profile(A, "", 10).unwrap().1, [30]);
 }

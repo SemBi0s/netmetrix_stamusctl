@@ -747,6 +747,9 @@ struct State {
     backfill_marked: bool,
     /// Last open error logged, to log each distinct one once.
     open_err: Option<String>,
+    /// Whether `eve.json` was missing at the last transition recorded in
+    /// `baseline_eve_missing` (`None`: nothing recorded by this run yet).
+    eve_missing: Option<bool>,
 }
 
 /// Tails `cfg.eve_path` into `store` until `cfg.stop` turns `true`. File
@@ -844,6 +847,29 @@ async fn initial_state(cfg: &CollectorConfig, sh: &Arc<Shared>, start: Option<St
         learn_only,
         backfill_marked,
         open_err: None,
+        eve_missing: None,
+    }
+}
+
+/// Records a change of `eve.json` presence in `baseline_eve_missing`
+/// (ruling R22): opens an interval when it goes missing, closes the open
+/// one (also one left by a previous run) when it is present. Written on
+/// transitions only; a failed write is retried at the next observation.
+fn note_eve(st: &mut State, sh: &Shared, present: bool) {
+    sh.health.eve_present.store(present, Ordering::Relaxed);
+    if st.eve_missing == Some(!present) {
+        return;
+    }
+    let now = Utc::now();
+    let store = lock(&sh.store);
+    let r = if present {
+        crate::baseline::store::eve_missing_close(store.writer(), now)
+    } else {
+        crate::baseline::store::eve_missing_open(store.writer(), now)
+    };
+    match r {
+        Ok(()) => st.eve_missing = Some(!present),
+        Err(e) => warn!("recording eve.json presence failed: {e:#}"),
     }
 }
 
@@ -898,7 +924,7 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
                 st.tailer = Some(t);
             }
             Err(e) => {
-                sh.health.eve_present.store(false, Ordering::Relaxed);
+                note_eve(st, sh, false);
                 let msg = e.to_string();
                 if st.open_err.as_deref() != Some(&msg) {
                     warn!(path = %sh.path.display(), "cannot open eve.json ({msg}); retrying");
@@ -956,9 +982,8 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
             }
         }
     };
-    sh.health
-        .eve_present
-        .store(t.path_present(), Ordering::Relaxed);
+    let present = t.path_present();
+    note_eve(st, sh, present);
     let read_something = !lines.is_empty() || oversized > 0;
     if !read_something && st.committed.as_ref() == Some(&checkpoint) {
         sh.health.record_caught_up();
@@ -1071,7 +1096,12 @@ fn idle_batch(st: &mut State, sh: &Shared, checkpoint: Checkpoint) {
         delta.backfill_pending = Some(false);
     }
     if let Some(b) = st.baseline.as_mut().filter(|b| b.fold_due(now)) {
-        b.finish_batch(now, &mut delta);
+        // Another writer (the volume evaluation) may have folded the log:
+        // an empty log is no reason to commit (R16).
+        match crate::baseline::store::alert_log_rows(lock(&sh.store).writer()) {
+            Ok(0) => b.log_found_empty(now),
+            _ => b.finish_batch(now, &mut delta),
+        }
     }
     if delta.is_empty() {
         st.learn_only = false;

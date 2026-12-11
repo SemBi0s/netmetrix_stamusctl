@@ -346,6 +346,13 @@ impl BaselineState {
         self.unfolded && self.last_fold.is_none_or(|l| now >= l + self.fold_every)
     }
 
+    /// The log was found empty (another writer, the hourly volume
+    /// evaluation, folded it): nothing is waiting any more.
+    pub fn log_found_empty(&mut self, now: DateTime<Utc>) {
+        self.unfolded = false;
+        self.last_fold = Some(now);
+    }
+
     /// Ends a batch's delta: schedules the alert fold when due.
     pub fn finish_batch(&mut self, now: DateTime<Utc>, out: &mut BaselineDelta) {
         let waiting = self.unfolded || !out.alerts.is_empty();

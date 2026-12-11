@@ -1179,3 +1179,93 @@ async fn unfolded_log_left_by_a_previous_run_folds_when_idle() {
         .unwrap()
         .unwrap();
 }
+
+const EVE_OPEN: &str = "SELECT count(*) FROM baseline_eve_missing WHERE end_ts IS NULL";
+const EVE_ALL: &str = "SELECT count(*) FROM baseline_eve_missing";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eve_missing_interval_is_persisted_across_a_restart() {
+    let dir = TempDir::new().unwrap();
+    let eve = dir.path().join("eve.json");
+    let store = Arc::new(Mutex::new(seeded_store(&dir, Utc::now())));
+    let run = |store: Arc<Mutex<Store>>| {
+        let (tx, rx) = watch::channel(false);
+        let mut cfg = collector_cfg(&eve, rx);
+        cfg.start = Some(StartAt::Beginning);
+        let health = Arc::new(HealthCounters::new(dir.path().join("data")));
+        (tx, tokio::spawn(run_collector(cfg, store, health)))
+    };
+    // eve.json missing: one open interval.
+    let (tx, h) = run(store.clone());
+    wait_for(&store, EVE_OPEN, 1).await;
+    tx.send(true).unwrap();
+    h.await.unwrap();
+    // Restart (store reopened) while still missing: the same interval.
+    drop(store);
+    let store = Arc::new(Mutex::new(open(&dir)));
+    assert_eq!(sql(&store, EVE_OPEN), 1);
+    let (tx, h) = run(store.clone());
+    tokio::time::sleep(StdDuration::from_millis(300)).await;
+    assert_eq!(sql(&store, EVE_ALL), 1);
+    assert_eq!(sql(&store, EVE_OPEN), 1);
+    // Missing for a while (a rotation blip under 30 s would be forgotten).
+    store
+        .lock()
+        .unwrap()
+        .reader()
+        .unwrap()
+        .execute_batch("UPDATE baseline_eve_missing SET start_ts = start_ts - INTERVAL 10 MINUTE")
+        .unwrap();
+    // The file appears: the interval is closed.
+    std::fs::write(&eve, "").unwrap();
+    wait_for(&store, EVE_OPEN, 0).await;
+    assert_eq!(sql(&store, EVE_ALL), 1);
+    tx.send(true).unwrap();
+    h.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fold_by_another_writer_leaves_no_empty_commit() {
+    let dir = TempDir::new().unwrap();
+    let eve = dir.path().join("eve.json");
+    let now = Utc::now();
+    let store = Arc::new(Mutex::new(seeded_store(&dir, now)));
+    std::fs::write(&eve, eve_flow("10.0.0.1", "10.0.0.2", 445, now)).unwrap();
+    let health = Arc::new(HealthCounters::new(dir.path().join("data")));
+    let (tx, rx) = watch::channel(false);
+    let mut cfg = collector_cfg(&eve, rx);
+    cfg.start = Some(StartAt::Beginning);
+    cfg.alert_fold_every = Duration::seconds(2);
+    let h = tokio::spawn(run_collector(cfg, store.clone(), health.clone()));
+    wait_for(&store, "SELECT count(*) FROM baseline_alerts", 2).await;
+    let mut f = std::fs::OpenOptions::new().append(true).open(&eve).unwrap();
+    std::io::Write::write_all(
+        &mut f,
+        eve_flow("10.0.0.1", "10.0.0.2", 445, Utc::now()).as_bytes(),
+    )
+    .unwrap();
+    wait_for(&store, FLOWS, 2).await;
+    assert_eq!(sql(&store, LOG), 2);
+    let line_commit = sql(&store, CP_AT);
+    // The maintenance loop (volume hour) folds the log meanwhile.
+    {
+        let st = store.lock().unwrap();
+        let mut c = st.reader().unwrap();
+        let t = c.transaction().unwrap();
+        netmap_server::baseline::store::fold_alerts(&t, Utc::now()).unwrap();
+        t.commit().unwrap();
+    }
+    assert_eq!(sql(&store, LOG), 0);
+    // The collector's fold comes due: nothing to fold, nothing committed.
+    tokio::time::sleep(StdDuration::from_millis(3000)).await;
+    assert_eq!(sql(&store, CP_AT), line_commit);
+    assert_eq!(
+        sql(&store, "SELECT sum(count)::BIGINT FROM baseline_alerts"),
+        4
+    );
+    tx.send(true).unwrap();
+    tokio::time::timeout(StdDuration::from_secs(10), h)
+        .await
+        .unwrap()
+        .unwrap();
+}

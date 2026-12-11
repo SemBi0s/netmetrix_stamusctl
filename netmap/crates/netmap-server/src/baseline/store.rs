@@ -36,6 +36,36 @@ pub fn meta_set(conn: &Connection, key: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// A missing `eve.json` shorter than this (a rotation's rename/create gap)
+/// is not recorded.
+pub const EVE_MISSING_MIN: chrono::Duration = chrono::Duration::seconds(30);
+
+/// `eve.json` went missing at `at`: opens an interval unless one is open.
+pub fn eve_missing_open(conn: &Connection, at: DateTime<Utc>) -> Result<()> {
+    conn.execute(
+        "INSERT INTO baseline_eve_missing (start_ts, end_ts) SELECT ?, NULL
+         WHERE NOT EXISTS (SELECT 1 FROM baseline_eve_missing WHERE end_ts IS NULL)",
+        [crate::store::ts(at)],
+    )?;
+    Ok(())
+}
+
+/// `eve.json` is present at `at`: closes the open interval, or forgets it
+/// when it lasted less than [`EVE_MISSING_MIN`].
+pub fn eve_missing_close(conn: &Connection, at: DateTime<Utc>) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM baseline_eve_missing WHERE end_ts IS NULL AND start_ts > ?",
+        [crate::store::ts(at - EVE_MISSING_MIN)],
+    )?;
+    tx.execute(
+        "UPDATE baseline_eve_missing SET end_ts = ? WHERE end_ts IS NULL",
+        [crate::store::ts(at)],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// `baseline_meta` key prefix of a learned hour (one row per UTC hour that
 /// holds at least one live flow, value `1`; at most
 /// [`MAX_LEARNING_HOURS`](super::state::MAX_LEARNING_HOURS) rows).

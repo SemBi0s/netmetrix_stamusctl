@@ -241,6 +241,7 @@ pub async fn maintenance_loop(
     mut stop: watch::Receiver<bool>,
 ) {
     let mut last_retention: Option<NaiveDate> = None;
+    let mut retries = volume::Retries::default();
     let mut tick = tokio::time::interval(MAINTENANCE_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -266,7 +267,7 @@ pub async fn maintenance_loop(
         }
         if let Some(through) = baseline.health.caught_up_through() {
             let settings = baseline.settings();
-            if !evaluate_volume_hours(&store, &settings, through, &stop).await {
+            if !evaluate_volume_hours(&store, &settings, through, &mut retries, &stop).await {
                 return;
             }
         }
@@ -284,11 +285,14 @@ pub async fn maintenance_loop(
 /// Evaluates the ready volume hours, oldest first, taking the store lock
 /// for one hour at a time (ruling R17: ingestion waits for at most one
 /// hour's transaction). Stops at the first error (logged; retried at the
-/// next tick). Returns `false` when a stop was requested.
+/// next tick, an hour failing [`volume::MAX_HOUR_FAILURES`] times in a row
+/// is given up: `retries` is kept across ticks). Returns `false` when a
+/// stop was requested.
 pub async fn evaluate_volume_hours(
     store: &Arc<Mutex<Store>>,
     settings: &BaselineSettings,
     caught_up_through: DateTime<Utc>,
+    retries: &mut volume::Retries,
     stop: &watch::Receiver<bool>,
 ) -> bool {
     loop {
@@ -297,20 +301,32 @@ pub async fn evaluate_volume_hours(
         }
         let s = store.clone();
         let set = settings.clone();
+        let mut r = std::mem::take(retries);
         let step = tokio::task::spawn_blocking(move || {
-            with_store_blocking(&s, |st| {
+            let out = with_store_blocking(&s, |st| {
                 let t0 = std::time::Instant::now();
-                let r = volume::evaluate_next_hour(
+                let step = volume::evaluate_step(
                     st.writer_mut(),
                     &set,
                     caught_up_through,
                     Utc::now(),
+                    &mut r,
                 )?;
-                Ok((r, t0.elapsed()))
-            })
+                Ok((step, t0.elapsed()))
+            });
+            (out, r)
         })
         .await;
+        let step = match step {
+            Ok((out, r)) => {
+                *retries = r;
+                Ok(out)
+            }
+            Err(e) => Err(e),
+        };
         match step {
+            // Logged (`warn!`, with the error) by `evaluate_step`.
+            Ok(Ok((Some(HourStep::GaveUp(_)), _))) => {}
             Ok(Ok((Some(HourStep::Evaluated(h)), held))) => {
                 info!(hour = %h, lock_ms = held.as_millis() as u64, "volume hour evaluated");
             }
