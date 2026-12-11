@@ -1,3 +1,4 @@
+use super::badge::{Badge, BadgeVariant, Tone};
 use leptos::prelude::*;
 use leptos::wasm_bindgen::JsCast;
 
@@ -8,8 +9,14 @@ pub struct TabItem {
     pub count: Option<u32>,
 }
 
+/// - `badge`: `(tab id, count)`: a live count shown as a solid critical
+///   badge on that tab, hidden while `None`.
 #[component]
-pub fn Tabs(items: Vec<TabItem>, value: RwSignal<String>) -> impl IntoView {
+pub fn Tabs(
+    items: Vec<TabItem>,
+    value: RwSignal<String>,
+    #[prop(optional)] badge: Option<(String, Signal<Option<u64>>)>,
+) -> impl IntoView {
     let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
     let on_keydown = move |ev: leptos::ev::KeyboardEvent| {
         let n = ids.len();
@@ -45,6 +52,21 @@ pub fn Tabs(items: Vec<TabItem>, value: RwSignal<String>) -> impl IntoView {
                     let id2 = it.id.clone();
                     let id3 = it.id.clone();
                     let on = move || value.get() == id;
+                    let live = badge
+                        .as_ref()
+                        .filter(|(b, _)| *b == it.id)
+                        .map(|(_, n)| *n)
+                        .map(|n| {
+                            move || {
+                                n.get().map(|n| {
+                                    view! {
+                                        <Badge tone=Tone::Crit variant=BadgeVariant::Solid>
+                                            {n.to_string()}
+                                        </Badge>
+                                    }
+                                })
+                            }
+                        });
                     view! {
                         <button
                             type="button"
@@ -61,6 +83,7 @@ pub fn Tabs(items: Vec<TabItem>, value: RwSignal<String>) -> impl IntoView {
                         >
                             {it.label}
                             {it.count.map(|c| view! { <span class="nmx-tabs__count">{c}</span> })}
+                            {live}
                             <span class="nmx-tabs__bar"></span>
                         </button>
                     }

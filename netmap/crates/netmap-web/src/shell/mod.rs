@@ -24,6 +24,9 @@ pub struct AppCtx {
     pub tick: RwSignal<u32>,
     /// `(id, name)` of known replays, filled by the dataset picker.
     pub names: RwSignal<Vec<(String, String)>>,
+    /// Latest `/alerts/summary`, polled with the health chip (30 s) and
+    /// refreshed after each triage; feeds the nav badge and the Alertes KPIs.
+    pub alerts: RwSignal<Option<crate::pages::alertes_vm::Summary>>,
 }
 
 impl AppCtx {
@@ -62,6 +65,7 @@ pub fn Shell(children: Children) -> impl IntoView {
         state,
         tick,
         names: RwSignal::new(Vec::new()),
+        alerts: RwSignal::new(None),
     });
 
     // URL -> state (back/forward, pasted links).

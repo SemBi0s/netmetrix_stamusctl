@@ -240,6 +240,18 @@ Tests and gates (after the review fix round): `query_dashboards` 19, `api` 31,
 rebuilt `netmap:dev`: 9/9 passed; both fold nodes are labelled in
 `graphe-light.png` / `graphe-dark.png`.
 
+## Web bundle budget (baseline alerts)
+
+The gzip budget of the `.wasm`, `.js` and `.css` files in
+`crates/netmap-web/dist` is raised from 600 000 to **650 000 B** (alerts
+spec §9; CI step "Front-end size gate"). Measured with `trunk build
+--release`, `gzip -9`, same machine:
+
+| Build | Total gzip |
+|---|---|
+| Before the Alertes page (a9635df) | 592 362 B |
+| With the Alertes page and the nav badge (Task 7) | 645 785 B |
+
 ## Benches (`#[ignore]`, release, `--test-threads=1`, slow machine phase)
 
 | Bench | Result |

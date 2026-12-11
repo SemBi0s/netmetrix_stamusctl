@@ -2,17 +2,32 @@ use super::{
     datasets::DatasetPicker, health::HealthChip, range::RangeChips, relative_path,
     search::SearchBox, theme::ThemeSwitch, use_app,
 };
+use crate::api;
+use crate::pages::alertes_vm::{Summary, badge_count};
 use crate::state::LIVE;
 use leptos::prelude::*;
 use leptos_router::hooks::{use_location, use_navigate};
 use nmx_ds::{Badge, TabItem, Tabs, Tone};
 
-pub const TABS: [(&str, &str); 4] = [
+pub const TABS: [(&str, &str); 5] = [
     ("graphe", "Graphe"),
     ("reseaux", "Réseaux"),
     ("chemins", "Chemins de flux"),
     ("ports", "Ports et protocoles"),
+    ("alertes", "Alertes"),
 ];
+
+/// Fetches `/alerts/summary` into `into`; a failed poll keeps the last value
+/// (a lost session still sends the browser to the login page).
+pub fn refresh_alerts(into: RwSignal<Option<Summary>>) {
+    leptos::task::spawn_local(async move {
+        if let Ok(s) = api::get_plain::<Summary>("/alerts/summary").await
+            && into.with_untracked(|o| o.as_ref() != Some(&s))
+        {
+            into.set(Some(s));
+        }
+    });
+}
 
 /// Clicking the tab of the page you are already on resets it: on "Réseaux" it
 /// leaves the drilled group. `prev` is the tab value before this run; a tab
@@ -82,7 +97,14 @@ pub fn TopBar() -> impl IntoView {
         })
         .collect();
 
+    let new_alerts = Signal::derive(move || app.alerts.with(|s| s.as_ref().and_then(badge_count)));
+    // Alerts are live-only: the dataset picker does not apply there.
+    let on_alerts = Memo::new(move |_| tab.get() == "alertes");
+
     let replay_name = Memo::new(move |_| {
+        if on_alerts.get() {
+            return None;
+        }
         let ds = app.state.get().dataset;
         let names = app.names.get();
         (ds != LIVE).then(|| {
@@ -101,14 +123,14 @@ pub fn TopBar() -> impl IntoView {
                     <img src="/netmap/assets/netmetrix-mark.png" alt="" width="28" height="28" />
                     <span>"Netmetrix · Carte réseau"</span>
                 </a>
-                <Tabs items=items value=tab />
+                <Tabs items=items value=tab badge=("alertes".to_string(), new_alerts) />
                 <div class="topbar__spacer"></div>
                 <SearchBox />
                 <ThemeSwitch />
             </div>
             <div class="topbar__row topbar__row--sub">
                 <RangeChips />
-                <DatasetPicker />
+                <DatasetPicker disabled=on_alerts />
                 {move || {
                     replay_name
                         .get()
@@ -132,6 +154,8 @@ mod tests {
         assert_eq!(tab_for_path("/graphe"), "graphe");
         assert_eq!(tab_for_path("/ports"), "ports");
         assert_eq!(tab_for_path("/hotes/10.0.0.1"), "");
+        assert_eq!(tab_for_path("/alertes"), "alertes");
+        assert_eq!(tab_for_path("/alertes/42"), "alertes");
         assert_eq!(tab_for_path("/"), "");
     }
 

@@ -34,7 +34,7 @@ pub fn fmt_count(n: u64) -> String {
 }
 
 /// Browser-local `(day, month, year, hour, minute, second)` (UTC outside a browser).
-fn local_parts(t: DateTime<Utc>) -> (u32, u32, i32, u32, u32, u32) {
+pub(crate) fn local_parts(t: DateTime<Utc>) -> (u32, u32, i32, u32, u32, u32) {
     use chrono::{Datelike, Timelike};
     #[cfg(target_arch = "wasm32")]
     let t = t.with_timezone(&chrono::Local);

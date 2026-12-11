@@ -6,8 +6,10 @@ use leptos::prelude::*;
 use netmap_types::{Dataset, DatasetKind};
 use nmx_ds::{Badge, BadgeVariant, Button, ButtonVariant, Size, Tone};
 
+/// `disabled`: shown as "Direct", not openable, with a tooltip saying why
+/// (the Alertes page: alerts are live-only).
 #[component]
-pub fn DatasetPicker() -> impl IntoView {
+pub fn DatasetPicker(#[prop(into, optional)] disabled: Signal<bool>) -> impl IntoView {
     let app = use_app();
     let open = RwSignal::new(false);
     let confirm = RwSignal::new(None::<String>);
@@ -70,7 +72,7 @@ pub fn DatasetPicker() -> impl IntoView {
     let current = move || {
         let id = app.state.get().dataset;
         app.names.track();
-        if id == LIVE {
+        if id == LIVE || disabled.get() {
             "Direct".to_string()
         } else {
             app.dataset_name(&id)
@@ -82,13 +84,20 @@ pub fn DatasetPicker() -> impl IntoView {
             <button
                 type="button"
                 class="chip"
+                class:chip--off=move || disabled.get()
                 aria-haspopup="listbox"
                 aria-expanded=move || open.get().to_string()
-                on:click=move |_| open.update(|o| *o = !*o)
+                aria-disabled=move || disabled.get().then_some("true")
+                title=move || disabled.get().then_some(crate::pages::alertes_vm::LIVE_ONLY)
+                on:click=move |_| {
+                    if !disabled.get_untracked() {
+                        open.update(|o| *o = !*o)
+                    }
+                }
             >
                 {move || format!("Jeu de données : {}", current())}
             </button>
-            <Show when=move || open.get()>
+            <Show when=move || open.get() && !disabled.get()>
                 <div class="popover popover--datasets" role="listbox" aria-label="Jeux de données">
                     <button type="button" class="dataset-row dataset-row__main" role="option"
                         on:click=move |_| choose(Dataset {

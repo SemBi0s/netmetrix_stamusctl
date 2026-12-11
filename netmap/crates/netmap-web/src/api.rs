@@ -1,7 +1,7 @@
 //! Typed client for `/netmap/api`.
 
 use crate::state::ViewState;
-use gloo_net::http::{Request, Response};
+use gloo_net::http::{Method, Request, RequestBuilder, Response};
 use serde::de::DeserializeOwned;
 
 pub const BASE: &str = "/netmap/api";
@@ -171,6 +171,61 @@ pub async fn delete(path: &str) -> Result<(), ApiError> {
         .await
         .map_err(net_err)?;
     check(&resp, false).await
+}
+
+/// Content type of every write: the server refuses writes without it (415),
+/// which keeps cross-site forms out (CSRF, rulings R27).
+pub const JSON_TYPE: &str = "application/json";
+
+/// One write (`PATCH`, `POST`, `PUT`, `DELETE`) with `Content-Type:
+/// application/json` always set, even without a body; same session-loss
+/// and error handling as the reads. Returns the JSON answer's text.
+async fn write(method: Method, path: &str, body: Option<String>) -> Result<String, ApiError> {
+    let req = RequestBuilder::new(&format!("{BASE}{path}"))
+        .method(method)
+        .header("Content-Type", JSON_TYPE);
+    let req = match body {
+        Some(b) => req.body(b),
+        None => req.build(),
+    }
+    .map_err(net_err)?;
+    let resp = req.send().await.map_err(net_err)?;
+    check(&resp, true).await?;
+    resp.text().await.map_err(net_err)
+}
+
+fn json_body<B: serde::Serialize>(body: &B) -> Option<String> {
+    serde_json::to_string(body).ok()
+}
+
+/// `PATCH path` with a JSON body.
+pub async fn patch_json<B: serde::Serialize, T: DeserializeOwned>(
+    path: &str,
+    body: &B,
+) -> Result<T, ApiError> {
+    parse(&write(Method::PATCH, path, json_body(body)).await?)
+}
+
+/// `POST path`; `None` sends no body (the content type is still set).
+pub async fn post_json<B: serde::Serialize, T: DeserializeOwned>(
+    path: &str,
+    body: Option<&B>,
+) -> Result<T, ApiError> {
+    parse(&write(Method::POST, path, body.and_then(json_body)).await?)
+}
+
+/// `PUT path` with a JSON body.
+pub async fn put_json<B: serde::Serialize, T: DeserializeOwned>(
+    path: &str,
+    body: &B,
+) -> Result<T, ApiError> {
+    parse(&write(Method::PUT, path, json_body(body)).await?)
+}
+
+/// `DELETE path` sending the JSON content type (e.g. `/settings`) and
+/// reading the JSON answer.
+pub async fn delete_json<T: DeserializeOwned>(path: &str) -> Result<T, ApiError> {
+    parse(&write(Method::DELETE, path, None).await?)
 }
 
 #[cfg(test)]

@@ -58,7 +58,12 @@ pub fn session_alive(r: &Result<Health, ApiError>) -> bool {
 #[component]
 pub fn HealthChip() -> impl IntoView {
     let health = RwSignal::new(None::<Health>);
-    let poll = move || fetch_health(Box::new(move |r| health.set(r.ok())));
+    let alerts = super::use_app().alerts;
+    // The alert summary (nav badge) rides on the same 30 s timer.
+    let poll = move || {
+        fetch_health(Box::new(move |r| health.set(r.ok())));
+        super::topbar::refresh_alerts(alerts);
+    };
     poll();
     // The top bar is never unmounted: the timer lives as long as the page.
     gloo_timers::callback::Interval::new(REFRESH_MS, poll).forget();

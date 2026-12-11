@@ -1,6 +1,6 @@
 use crate::pages::{
-    chemins::PathsPage, ds_gallery::DsGallery, graphe::GraphPage, host::HostPage, ports::PortsPage,
-    reseaux::NetworksPage,
+    alertes::AlertsPage, chemins::PathsPage, ds_gallery::DsGallery, graphe::GraphPage,
+    host::HostPage, ports::PortsPage, reseaux::NetworksPage,
 };
 use crate::shell::{Shell, common::NotFound};
 use leptos::prelude::*;
@@ -19,6 +19,9 @@ pub fn App() -> impl IntoView {
                     <Route path=path!("/chemins") view=PathsPage />
                     <Route path=path!("/ports") view=PortsPage />
                     <Route path=path!("/hotes/:ip") view=HostPage />
+                    // One route: opening or closing an alert's panel keeps
+                    // the list, its filters and its selection mounted.
+                    <Route path=path!("/alertes/:id?") view=AlertsPage />
                     <Route path=path!("/_ds") view=DsGallery />
                 </Routes>
             </Shell>

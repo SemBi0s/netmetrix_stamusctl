@@ -1,3 +1,5 @@
+pub mod alertes;
+pub mod alertes_vm;
 pub mod chemins;
 pub mod ds_gallery;
 pub mod graphe;
