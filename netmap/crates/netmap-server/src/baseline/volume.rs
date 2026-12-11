@@ -166,7 +166,8 @@ pub fn evaluate_ready_hours(
 /// live flows are marked done, then that hour is evaluated. Looks at
 /// [`WINDOW_HOURS`] ready hours at most. `None` when no hour is ready.
 /// Hours are considered from the first learned hour on (the baseline's own
-/// start; older history is the seeder's, Task 5).
+/// start), and while seeding runs from its boundary on (older hours are the
+/// seeder's, [`super::seed`]).
 pub fn evaluate_next_hour(
     conn: &mut Connection,
     settings: &BaselineSettings,
@@ -213,17 +214,21 @@ pub fn evaluate_next_hour(
 }
 
 /// `[first, last]`: the oldest ready hour not done (from the first learned
-/// hour on), and the last ready hour, at most [`WINDOW_HOURS`] later. An
-/// hour `H` is ready when `H + 1h + HOUR_GRACE <= caught_up_through` and
-/// `H + 1h <= now`.
+/// hour on, and from the seed boundary on while seeding runs), and the last
+/// ready hour, at most [`WINDOW_HOURS`] later. An hour `H` is ready when
+/// `H + 1h + HOUR_GRACE <= caught_up_through` and `H + 1h <= now`.
 fn ready_window(
     conn: &Connection,
     caught_up_through: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>> {
-    let Some(first) = bstore::learned_hours(conn)?.into_iter().next() else {
+    let Some(mut first) = bstore::learned_hours(conn)?.into_iter().next() else {
         return Ok(None);
     };
+    // While seeding runs, the hours before its boundary are the seeder's.
+    if let Some(until) = super::seed::boundary(conn)? {
+        first = first.max(until);
+    }
     let limit = (caught_up_through - HOUR_GRACE).min(now) - Duration::hours(1);
     let last = limit.duration_trunc(Duration::hours(1))?;
     if last < first {

@@ -303,3 +303,13 @@ CREATE TABLE IF NOT EXISTS baseline_meta (
     key   TEXT PRIMARY KEY,
     value TEXT
 );
+
+-- Profiles built by the history seeder (spec §6.5), same shape as
+-- baseline_volume; merged into it (before newer values) when seeding ends.
+CREATE TABLE IF NOT EXISTS baseline_seed_volume (
+    host  UHUGEINT,
+    key   TEXT,
+    hour  UTINYINT,
+    bytes UBIGINT[],
+    flows UBIGINT[]
+);

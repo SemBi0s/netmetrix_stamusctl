@@ -14,10 +14,12 @@ use tracing::{debug, error, info, warn};
 
 use crate::api::graph_cache::GraphCache;
 use crate::api::{AppState, Limits, router, with_store_blocking};
+use crate::baseline::seed::{self, SeedProgress};
 use crate::baseline::volume::{self, HourStep};
 use crate::collector::{CollectorConfig, run_collector};
 use crate::config::{Config, DEFAULT_LISTEN};
 use crate::health::HealthCounters;
+use crate::net::Networks;
 use crate::store::{Retention, Store, StoreConfig};
 use netmap_types::BaselineSettings;
 
@@ -32,6 +34,11 @@ pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(8);
 pub const SERVER_DRAIN: Duration = Duration::from_secs(5);
 /// Time kept for the final `CHECKPOINT` within [`SHUTDOWN_DEADLINE`].
 pub const CHECKPOINT_BUDGET: Duration = Duration::from_secs(2);
+/// Pause between two seeding steps (one day each): ingestion gets the
+/// store lock in between.
+pub const SEED_PAUSE: Duration = Duration::from_millis(250);
+/// Wait before retrying a failed seeding step.
+pub const SEED_RETRY: Duration = Duration::from_secs(60);
 
 /// Runs the server until SIGTERM / SIGINT.
 pub async fn run(cfg: Config) -> Result<()> {
@@ -61,6 +68,25 @@ pub async fn run(cfg: Config) -> Result<()> {
     .with_baseline_settings(baseline_settings.clone());
 
     let (stop_tx, stop_rx) = watch::channel(false);
+    // Seeding from the stored live history (§6.5): planned before the
+    // collector loads the baseline, so a fresh install is marked done
+    // before its first batch (R12); then one day per step in the background.
+    let s = store.clone();
+    let planned = tokio::task::spawn_blocking(move || seed::prepare(&s, Utc::now())).await;
+    let seeder = match planned {
+        Ok(Ok(SeedProgress::Done)) => None,
+        other => {
+            if let Ok(Err(e)) | Err(e) = other.map_err(anyhow::Error::from) {
+                warn!("planning the baseline seeding failed: {e:#}; retried in the background");
+            }
+            Some(tokio::spawn(seed_loop(
+                store.clone(),
+                baseline_settings.clone(),
+                cfg.networks.clone(),
+                stop_rx.clone(),
+            )))
+        }
+    };
     let mut ccfg = CollectorConfig::new(
         cfg.eve_path.clone(),
         cfg.live_sensor.clone(),
@@ -125,6 +151,11 @@ pub async fn run(cfg: Config) -> Result<()> {
         let collector = collector.await;
         if let Err(e) = maintenance.await {
             warn!("the maintenance task ended abnormally: {e}");
+        }
+        if let Some(seeder) = seeder
+            && let Err(e) = seeder.await
+        {
+            warn!("the seeding task ended abnormally: {e}");
         }
         collector
     });
@@ -336,6 +367,49 @@ pub async fn evaluate_volume_hours(
             }
             // Nothing ready; or an error, logged by `with_store_blocking`.
             _ => return true,
+        }
+    }
+}
+
+/// Seeds the baseline from the stored live history, one day per store lock
+/// ([`seed::seed_step`]), pausing [`SEED_PAUSE`] between days; a failed
+/// step is retried after [`SEED_RETRY`]. Ends when seeding is done or a
+/// stop is requested.
+pub async fn seed_loop(
+    store: Arc<Mutex<Store>>,
+    settings: Arc<RwLock<BaselineSettings>>,
+    nets: Arc<Networks>,
+    mut stop: watch::Receiver<bool>,
+) {
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        let (s, n) = (store.clone(), nets.clone());
+        let set = settings.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let step =
+            tokio::task::spawn_blocking(move || seed::seed_step(&s, &set, &n, Utc::now())).await;
+        let pause = match step {
+            Ok(Ok(SeedProgress::Done)) => return,
+            Ok(Ok(SeedProgress::Working { .. })) => SEED_PAUSE,
+            Ok(Err(e)) => {
+                warn!(
+                    "seeding the baseline failed: {e:#}; retried in {} s",
+                    SEED_RETRY.as_secs()
+                );
+                SEED_RETRY
+            }
+            Err(e) => {
+                error!(
+                    "a seeding step panicked: {e}; retried in {} s",
+                    SEED_RETRY.as_secs()
+                );
+                SEED_RETRY
+            }
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(pause) => {}
+            _ = stop.wait_for(|s| *s) => return,
         }
     }
 }
