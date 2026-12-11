@@ -7,11 +7,19 @@
 //! Per flow, on average: 0.8 DNS events (a query/answer pair for 40 % of flows), 0.3 TLS, 0.05 HTTP,
 //! 0.01 fileinfo; plus `alerts_per_day` alerts per day and one `stats` line every 8 s.
 //! Talkers are Zipf distributed; one internal host acts as a scanner.
+//!
+//! **Behaviour change** (`--behaviour-change-after <hours>`, batch mode only): the timeline also
+//! holds a regular internal-only host, a printer ([`Actors::printer`]), and from `start + hours`
+//! on the changes the baseline alerts must catch (spec §6), each once and at the server's default
+//! thresholds (see [`Actors`]): a new internal host, a new served port (`tcp/5900`, `rfb`) on a
+//! known host, the printer's first outbound Internet access and first inbound Internet connection,
+//! a 30-port scan (unsuccessful TCP), one regular host at ×10 its flows for the first whole hour,
+//! and another regular host silent until the end.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use chrono::{DateTime, Duration, TimeZone, Utc};
+use chrono::{DateTime, Duration, DurationRound, TimeZone, Utc};
 use serde_json::{Value, json};
 
 // ---------------------------------------------------------------------------------------------
@@ -32,6 +40,11 @@ pub struct Config {
     pub sensor: String,
     /// Distinct external servers.
     pub external_hosts: u32,
+    /// Length of the timeline in hours; `None`: `days` days.
+    pub hours: Option<u32>,
+    /// Behaviour-change profile: the changes start this many hours after `start` (see the module
+    /// documentation); `None`: plain traffic.
+    pub behaviour_change_after: Option<u32>,
 }
 
 impl Default for Config {
@@ -46,6 +59,8 @@ impl Default for Config {
             scanner_share: 0.02,
             sensor: "suricata".into(),
             external_hosts: 5000,
+            hours: None,
+            behaviour_change_after: None,
         }
     }
 }
@@ -67,8 +82,96 @@ impl Config {
         if self.external_hosts == 0 {
             return Err("external hosts must be positive".into());
         }
+        if self.hours == Some(0) {
+            return Err("--hours must be positive".into());
+        }
         Ok(())
     }
+
+    /// Minutes of the timeline.
+    pub fn total_minutes(&self) -> u64 {
+        match self.hours {
+            Some(h) => h as u64 * 60,
+            None => self.days as u64 * MINUTES_PER_DAY,
+        }
+    }
+
+    /// Start of the behaviour change, if any.
+    pub fn change_at(&self) -> Option<DateTime<Utc>> {
+        self.behaviour_change_after
+            .map(|h| self.start + Duration::hours(h as i64))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Behaviour-change profile
+
+/// The hosts of the behaviour-change profile. Zipf ranks 2, 3 and 5-10 are regular talkers (at
+/// 50 000 flows/day over 30 hosts rank 2 has ~180 flows/h, rank 3 ~130 as clients alone).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Actors {
+    /// Internal DNS server the actors use (rank 1; rank 0 also serves DNS).
+    pub dns: Ipv4Addr,
+    /// Silent from the change on: no flow to or from it (host-level `volume_silence`).
+    pub silent: Ipv4Addr,
+    /// Ten times its flows during [`Actors::spike_hour`] (`volume_spike`, over 500 flows).
+    pub spike: Ipv4Addr,
+    /// Serves `tcp/5900` (`rfb`) for the first time (`new_service`, `new_protocol`).
+    pub service_host: Ipv4Addr,
+    /// Its client (`new_dst_port`, `new_protocol`).
+    pub service_client: Ipv4Addr,
+    /// Sends 30 unsuccessful TCP attempts on 30 ports in 30 s (`port_scan`).
+    pub scan_host: Ipv4Addr,
+    pub scan_target: Ipv4Addr,
+    /// Internal-only host: DNS to [`Actors::dns`] and print jobs on `tcp/9100` every 10 minutes
+    /// over the whole timeline; after the change, a DNS query to 8.8.8.8 (`first_internet_out`)
+    /// and a connection from [`Actors::internet_client`] (`first_internet_in`).
+    pub printer: Ipv4Addr,
+    /// The only clients of the printer.
+    pub print_clients: [Ipv4Addr; 2],
+    /// First seen after the change: a DNS query every 10 minutes (`new_host`).
+    pub newcomer: Ipv4Addr,
+    pub internet_client: Ipv4Addr,
+    /// First whole hour from the change on, when it ends inside the timeline. Evegen traffic has
+    /// no daily shape, so this hour stands for the "night hour" of the plan.
+    pub spike_hour: Option<DateTime<Utc>>,
+}
+
+/// Distinct ports of the scan (above the default `scan_min_ports` of 25).
+pub const SCAN_PORTS: u16 = 30;
+/// Flows of the spike host during the spike hour, per flow of a normal hour.
+pub const SPIKE_FACTOR: usize = 10;
+
+impl Actors {
+    pub fn of(cfg: &Config) -> Actors {
+        let r = Generator::internal_ip_of;
+        let spike_hour = cfg.change_at().and_then(|c| {
+            let h = c.duration_trunc(Duration::hours(1)).ok()?;
+            let h = if h < c { h + Duration::hours(1) } else { h };
+            let end = cfg.start + Duration::minutes(cfg.total_minutes() as i64);
+            (h + Duration::hours(1) <= end).then_some(h)
+        });
+        Actors {
+            dns: r(1),
+            silent: r(2),
+            spike: r(3),
+            service_host: r(5),
+            service_client: r(6),
+            scan_host: r(7),
+            scan_target: r(8),
+            print_clients: [r(9), r(10)],
+            printer: r(cfg.hosts),
+            newcomer: r(cfg.hosts + 1),
+            internet_client: Ipv4Addr::new(203, 0, 113, 50),
+            spike_hour,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Profile {
+    actors: Actors,
+    change: DateTime<Utc>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -322,8 +425,10 @@ pub struct Generator {
     external: Zipf,
     servers: Zipf,
     scanner: Ipv4Addr,
+    profile: Option<Profile>,
 }
 
+#[derive(Clone)]
 struct Flow {
     kind: Kind,
     client: IpAddr,
@@ -347,6 +452,10 @@ impl Generator {
         let external = Zipf::new(cfg.external_hosts as usize, 1.05);
         let servers = Zipf::new(20, 1.0);
         let scanner = Self::internal_ip_of(cfg.hosts - 1);
+        let profile = cfg.change_at().map(|change| Profile {
+            actors: Actors::of(&cfg),
+            change,
+        });
         Generator {
             cfg,
             rng,
@@ -354,6 +463,7 @@ impl Generator {
             external,
             servers,
             scanner,
+            profile,
         }
     }
 
@@ -601,6 +711,107 @@ impl Generator {
         out: &mut Vec<Line>,
     ) {
         let f = self.make_flow();
+        let Some(a) = self
+            .profile
+            .as_ref()
+            .filter(|p| log_ts >= p.change)
+            .map(|p| &p.actors)
+        else {
+            return self.emit(f, log_ts, alert, compress, out);
+        };
+        let silent = IpAddr::V4(a.silent);
+        if f.client == silent || f.server == silent {
+            return;
+        }
+        let in_spike = a
+            .spike_hour
+            .is_some_and(|h| log_ts >= h && log_ts < h + Duration::hours(1));
+        let copies = if in_spike && f.client == IpAddr::V4(a.spike) {
+            SPIKE_FACTOR - 1
+        } else {
+            0
+        };
+        for _ in 0..copies {
+            let mut c = f.clone();
+            if c.cport.is_some() {
+                c.cport = Some(self.eph());
+            }
+            self.emit(c, log_ts, false, compress, out);
+        }
+        self.emit(f, log_ts, alert, compress, out);
+    }
+
+    /// The behaviour-change profile's own flows logged in the minute starting at `m_start`.
+    fn scripted(&mut self, m_start: DateTime<Utc>, out: &mut Vec<Line>) {
+        let Some(p) = self.profile.clone() else {
+            return;
+        };
+        let a = &p.actors;
+        let v4 = IpAddr::V4;
+        let flow = |kind, client: Ipv4Addr, server: IpAddr, sport: u16| Flow {
+            kind,
+            client: v4(client),
+            server,
+            client_ext: false,
+            server_ext: !matches!(server, IpAddr::V4(s) if s.octets()[0] == 10),
+            cport: None,
+            sport: Some(sport),
+            proto: if kind == Kind::Dns { "UDP" } else { "TCP" },
+            app: (kind == Kind::Dns).then_some("dns"),
+            name_idx: (kind == Kind::Dns).then_some(0),
+        };
+        let mut run = |g: &mut Self, mut f: Flow, s: i64| {
+            f.cport = Some(g.eph());
+            g.emit(f, m_start + Duration::seconds(s), false, false, out);
+        };
+        let minute = (m_start - self.cfg.start).num_minutes();
+        if minute % 10 == 0 {
+            run(self, flow(Kind::Dns, a.printer, v4(a.dns), 53), 7);
+            let client = a.print_clients[(minute / 10 % 2) as usize];
+            run(self, flow(Kind::OtherTcp, client, v4(a.printer), 9100), 23);
+        }
+        if m_start < p.change {
+            return;
+        }
+        let rel = (m_start - p.change).num_minutes();
+        if rel % 10 == 1 {
+            run(self, flow(Kind::Dns, a.newcomer, v4(a.dns), 53), 11);
+        }
+        match rel {
+            2 => {
+                let mut f = flow(Kind::OtherTcp, a.service_client, v4(a.service_host), 5900);
+                f.app = Some("rfb");
+                run(self, f, 5);
+            }
+            3 => run(
+                self,
+                flow(Kind::Dns, a.printer, v4(Ipv4Addr::new(8, 8, 8, 8)), 53),
+                13,
+            ),
+            4 => {
+                let mut f = flow(Kind::OtherTcp, a.internet_client, v4(a.printer), 9100);
+                f.client_ext = true;
+                run(self, f, 17);
+            }
+            5 => {
+                for i in 0..SCAN_PORTS {
+                    let f = flow(Kind::Scan, a.scan_host, v4(a.scan_target), 1001 + i);
+                    run(self, f, i as i64);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Emits one flow and its side events (see [`Generator::gen_flow`]).
+    fn emit(
+        &mut self,
+        f: Flow,
+        log_ts: DateTime<Utc>,
+        alert: bool,
+        compress: bool,
+        out: &mut Vec<Line>,
+    ) {
         let flow_id = self.rng.next_u64() >> 12;
 
         let dur_s = match f.kind {
@@ -630,16 +841,16 @@ impl Generator {
             _ => {
                 let up = self.rng.pareto(400.0, 1.4, 5e8) as u64;
                 let down = self.rng.pareto(2000.0, 1.1, 2e9) as u64;
+                // TCP adds the handshake and the teardown: SYN, ACK, FIN to the server, SYN-ACK
+                // and FIN to the client (a completed connection, spec §5's success rule).
+                let tcp = f.proto == "TCP";
+                let (hs, hc) = if tcp { (3, 2) } else { (1, 1) };
                 (
                     up,
                     down,
-                    up / 800 + 1,
-                    down / 1200 + 1,
-                    if f.proto == "TCP" {
-                        "closed"
-                    } else {
-                        "established"
-                    },
+                    up / 800 + hs,
+                    down / 1200 + hc,
+                    if tcp { "closed" } else { "established" },
                 )
             }
         };
@@ -809,7 +1020,7 @@ const MINUTES_PER_DAY: u64 = 1440;
 
 impl Batch {
     pub fn new(cfg: Config) -> Self {
-        let total = cfg.days as u64 * MINUTES_PER_DAY;
+        let total = cfg.total_minutes();
         Batch {
             gen_: Generator::new(cfg),
             minute: 0,
@@ -854,8 +1065,9 @@ impl Batch {
             let alert = self.alert_idx.contains(&k);
             self.gen_.gen_flow(log_ts, alert, false, &mut lines);
         }
-        // stats every 8 s of the timeline
         let m_start = day_start + Duration::minutes(mi as i64);
+        self.gen_.scripted(m_start, &mut lines);
+        // stats every 8 s of the timeline
         let uptime0 = (self.minute * 60) as i64;
         let mut s = 0;
         while s < 60 {
@@ -900,13 +1112,19 @@ USAGE: evegen --out <file|-> [options]
   --flows-per-day <n>   flows per generated day (default 1000000)
   --hosts <n>           internal hosts in 10.0.0.0/8, at least 30 (default 2000)
   --days <n>            days to generate (default 1)
-  --start <RFC3339>     start of day 1 (default: 00:00 UTC, <days> days ago)
+  --hours <n>           hours to generate instead of days
+  --start <RFC3339>     start of the timeline (default: 00:00 UTC, <days> days ago;
+                        with --hours, <hours> hours ago)
   --seed <n>            RNG seed (default 42)
   --alerts-per-day <n>  alert events per day (default 20)
   --scanner-share <f>   share of flows from the scanner host (default 0.02)
   --sensor <name>       EVE `host` value (default suricata)
   --out <file|->        output file (`-` for stdout)
   --rate <lines/s>      live mode: append at this rate, timestamps = now
+  --behaviour-change-after <hours>
+                        batch mode: add a regular printer, then after <hours> the changes the
+                        baseline alerts catch (new host, new served port, first Internet access
+                        out and in, 30-port scan, x10 hour, silent host)
 ";
 
 pub fn parse_args<I: IntoIterator<Item = String>>(
@@ -928,6 +1146,10 @@ pub fn parse_args<I: IntoIterator<Item = String>>(
             "--flows-per-day" => cfg.flows_per_day = num(val(&a)?, &a)?,
             "--hosts" => cfg.hosts = num(val(&a)?, &a)? as u32,
             "--days" => cfg.days = num(val(&a)?, &a)? as u32,
+            "--hours" => cfg.hours = Some(num(val(&a)?, &a)? as u32),
+            "--behaviour-change-after" => {
+                cfg.behaviour_change_after = Some(num(val(&a)?, &a)? as u32)
+            }
             "--seed" => cfg.seed = num(val(&a)?, &a)?,
             "--alerts-per-day" => cfg.alerts_per_day = num(val(&a)?, &a)? as u32,
             "--sensor" => cfg.sensor = val(&a)?,
@@ -960,11 +1182,17 @@ pub fn parse_args<I: IntoIterator<Item = String>>(
             other => return Err(format!("unknown argument {other}\n\n{USAGE}")),
         }
     }
-    cfg.start = start.unwrap_or_else(|| {
-        let midnight = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
-        midnight - Duration::days(cfg.days as i64)
+    cfg.start = start.unwrap_or_else(|| match cfg.hours {
+        Some(h) => now - Duration::hours(h as i64),
+        None => {
+            let midnight = now.date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc();
+            midnight - Duration::days(cfg.days as i64)
+        }
     });
     cfg.validate()?;
+    if rate.is_some() && cfg.behaviour_change_after.is_some() {
+        return Err("--behaviour-change-after needs batch mode (no --rate)".into());
+    }
     Ok(Args {
         cfg,
         out: out.ok_or("--out is required")?,
