@@ -80,7 +80,7 @@ jobs:
           outputs: type=local,dest=web-dist
           cache-from: type=gha,scope=netmap
           cache-to: type=gha,scope=netmap,mode=max
-      - name: Front-end size gate (gzip wasm + js + css < 650 000 B)
+      - name: Front-end size gate (gzip wasm + js + css < 700 000 B)
         run: |
           total=0
           while IFS= read -r f; do
@@ -89,7 +89,7 @@ jobs:
             total=$((total + n))
           done < <(find web-dist -type f \( -name '*.wasm' -o -name '*.js' -o -name '*.css' \))
           echo "total gzip bytes: $total"
-          test "$total" -lt 650000
+          test "$total" -lt 700000
       - name: Build the image
         uses: docker/build-push-action@v6
         with:

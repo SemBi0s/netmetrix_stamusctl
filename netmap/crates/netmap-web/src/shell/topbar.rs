@@ -17,6 +17,9 @@ pub const TABS: [(&str, &str); 5] = [
     ("alertes", "Alertes"),
 ];
 
+/// Gear outline (Feather "settings", MIT).
+const GEAR: &str = "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z";
+
 /// Fetches `/alerts/summary` into `into`; a failed poll keeps the last value
 /// (a lost session still sends the browser to the login page).
 pub fn refresh_alerts(into: RwSignal<Option<Summary>>) {
@@ -102,6 +105,8 @@ pub fn TopBar() -> impl IntoView {
             .with(|s| s.as_ref().and_then(badge_count))
             .map(|n| (n, badge_label(n)))
     });
+    let on_settings =
+        Memo::new(move |_| relative_path(&location.pathname.get()).starts_with("/parametres"));
     // Alerts are live-only: the dataset picker does not apply there.
     let on_alerts = Memo::new(move |_| tab.get() == "alertes");
 
@@ -131,6 +136,28 @@ pub fn TopBar() -> impl IntoView {
                 <div class="topbar__spacer"></div>
                 <SearchBox />
                 <ThemeSwitch />
+                <a
+                    class="topbar__settings"
+                    href="/netmap/parametres"
+                    aria-current=move || on_settings.get().then_some("page")
+                >
+                    <svg
+                        class="topbar__gear"
+                        viewBox="0 0 24 24"
+                        width="16"
+                        height="16"
+                        aria-hidden="true"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                    >
+                        <circle cx="12" cy="12" r="3"></circle>
+                        <path d=GEAR></path>
+                    </svg>
+                    <span>"Paramètres"</span>
+                </a>
             </div>
             <div class="topbar__row topbar__row--sub">
                 <RangeChips />

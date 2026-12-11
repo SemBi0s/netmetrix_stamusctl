@@ -114,8 +114,9 @@ cargo test --workspace
 ```
 
 - Front-end budget: gzip -9 of the `.wasm`, `.js` and `.css` files in
-  `crates/netmap-web/dist` must stay under 650 000 B (checked in CI; raised
-  from 600 000 B for the baseline alerts pages).
+  `crates/netmap-web/dist` must stay under 700 000 B (checked in CI; raised
+  from 600 000 B for the baseline alerts pages: Alertes, Paramètres and the
+  host page's alerts card).
 - Browser smoke tests: `e2e/` (Playwright in its official image, pinned by
   digest in `e2e/run.sh`), against a running netmap:
   `BASE_URL=http://127.0.0.1:18080 REPLAY=<replay name> e2e/run.sh`.

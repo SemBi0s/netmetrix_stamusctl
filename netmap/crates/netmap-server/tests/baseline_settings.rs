@@ -182,3 +182,50 @@ fn type_errors_are_french() {
     assert_eq!(e.to_string(), "Type d'alerte inconnu : foo");
     assert!(settings::load(&conn, &defaults()).unwrap().saved.is_empty());
 }
+
+/// `defaults` with `key` set to `v` (a whole number unless `spike_factor`).
+fn with_value(key: &str, v: f64) -> BaselineSettings {
+    let mut obj = serde_json::to_value(defaults()).unwrap();
+    obj[key] = if key == "spike_factor" {
+        json!(v)
+    } else {
+        json!(v as u64)
+    };
+    serde_json::from_value(obj).unwrap()
+}
+
+/// The server's ranges are the shared table the web form also follows
+/// (`netmap_types::BASELINE_RANGES`): both bounds accepted, one step
+/// beyond each refused, unbounded fields take a huge value.
+#[test]
+fn validate_matches_the_shared_range_table() {
+    for (key, lo, hi) in netmap_types::BASELINE_RANGES {
+        let step = if key == "spike_factor" { 0.1 } else { 1.0 };
+        assert!(
+            settings::validate(&with_value(key, lo)).is_ok(),
+            "{key}={lo}"
+        );
+        if lo >= step {
+            assert!(
+                settings::validate(&with_value(key, lo - step)).is_err(),
+                "{key} below {lo}"
+            );
+        }
+        match hi {
+            Some(hi) => {
+                assert!(
+                    settings::validate(&with_value(key, hi)).is_ok(),
+                    "{key}={hi}"
+                );
+                assert!(
+                    settings::validate(&with_value(key, hi + step)).is_err(),
+                    "{key} above {hi}"
+                );
+            }
+            None => assert!(
+                settings::validate(&with_value(key, 1e12)).is_ok(),
+                "{key} unbounded"
+            ),
+        }
+    }
+}

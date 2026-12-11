@@ -64,6 +64,8 @@ pub struct HostData {
     pub names: Signal<Raw>,
     pub alerts: Signal<Raw>,
     pub files: Signal<Raw>,
+    /// The host's open baseline alerts (`AlertPage`), live only.
+    pub baseline: Signal<Raw>,
     pub flows: Signal<Load<FlowsList>>,
     pub more: Signal<More>,
     pub retry: Callback<Res>,
@@ -169,6 +171,33 @@ pub fn list_card<T: DeserializeOwned>(
     )
 }
 
+/// The host's open baseline alerts, refreshed with the page (no window: an
+/// open alert counts whenever it was last seen). A failed refresh keeps
+/// the last list; the card is optional, so an error shows nothing.
+fn use_baseline(app: AppCtx, ip: String, skip: Signal<bool>) -> Signal<Raw> {
+    let path = super::alertes_vm::host_alerts_path(&ip);
+    let res = LocalResource::new(move || {
+        app.tick.track();
+        let skip = skip.get();
+        let path = path.clone();
+        async move {
+            if skip {
+                return Ok(serde_json::Value::Null);
+            }
+            api::get_plain::<serde_json::Value>(&path).await
+        }
+    });
+    let out = RwSignal::new(Load::Loading);
+    Effect::new(move |_| {
+        if let Some(Ok(v)) = res.get()
+            && out.with_untracked(|o| !matches!(o, Load::Ready(x) if *x == v))
+        {
+            out.set(Load::Ready(v));
+        }
+    });
+    out.into()
+}
+
 #[component]
 fn HostLoader(ip: String) -> impl IntoView {
     let app = use_app();
@@ -206,6 +235,7 @@ fn HostLoader(ip: String) -> impl IntoView {
     let names = raw(Res::Names, "/names");
     let alerts = raw(Res::Alerts, "/alerts");
     let files = raw(Res::Files, "/files");
+    let baseline = use_baseline(app, ip.clone(), unknown.into());
 
     // Flows: first page on a key change (window or filters), then keyset pages
     // on demand. No 30 s refresh: it would drop the pages already appended.
@@ -316,6 +346,7 @@ fn HostLoader(ip: String) -> impl IntoView {
         names,
         alerts,
         files,
+        baseline,
         flows: flows.into(),
         more: more.into(),
         retry,
@@ -355,9 +386,30 @@ pub fn HostDashboard(ip: String, data: HostData) -> impl IntoView {
 fn HostCards(ip: String, data: HostData) -> impl IntoView {
     let retry = data.retry;
     let ip_n = ip.clone();
+    // "Alertes de ligne de base": left out when the host has none open.
+    let links = link_state();
+    let baseline = Memo::new(move |_| {
+        data.baseline.with(|b| match b {
+            Load::Ready(v) => serde_json::from_value::<netmap_types::AlertPage>(v.clone())
+                .ok()
+                .map(|p| super::alertes_vm::host_alerts_html(&p, &links.get()))
+                .filter(|h| !h.is_empty()),
+            _ => None,
+        })
+    });
+    let baseline_card = move || {
+        baseline.get().map(|h| {
+            view! {
+                <Panel title="Alertes de ligne de base" class="span-12">
+                    <div inner_html=h></div>
+                </Panel>
+            }
+        })
+    };
     view! {
         <header::Kpis summary=data.summary retry=retry />
         <div class="host-grid">
+            {baseline_card}
             <Panel title="Trafic dans le temps" class="span-8">
                 <timeline::TimelineCard timeline=data.timeline retry=retry />
             </Panel>

@@ -7,7 +7,7 @@ use super::graphe_vm::fetch_state;
 use super::host::{host_click, link_state};
 use crate::api;
 use crate::shell::{
-    common::{EmptyState, ErrorBanner, LoadingBar},
+    common::{ConfirmBar, EmptyState, ErrorBanner, LoadingBar, find_html, refocus_if_lost},
     relative_path,
     topbar::refresh_alerts,
     use_app,
@@ -34,6 +34,9 @@ impl AlertsCtx {
     }
 }
 
+/// The alert table's wrapper (focus target when its row is gone).
+const TABLE: &str = ".tbl-wrap--alerts";
+
 /// `/alertes/<id>` -> `id`.
 fn open_id(pathname: &str) -> Option<i64> {
     relative_path(pathname)
@@ -52,66 +55,6 @@ fn has(el: &web_sys::Element, sel: &str) -> bool {
 
 fn set_prop(el: &web_sys::Element, name: &str, on: bool) {
     let _ = js_sys::Reflect::set(el, &name.into(), &on.into());
-}
-
-/// Inline confirmation (`alertdialog`): focus goes to "Confirmer" when it
-/// opens, Escape or "Annuler" cancels, and focus returns to the control that
-/// opened it.
-#[component]
-fn ConfirmBar(
-    #[prop(into)] text: Signal<String>,
-    #[prop(into)] busy: Signal<bool>,
-    on_confirm: Callback<()>,
-    on_cancel: Callback<()>,
-) -> impl IntoView {
-    let trigger = send_wrapper::SendWrapper::new(document().active_element());
-    let back = move || {
-        if let Some(t) = trigger
-            .as_ref()
-            .and_then(|e| e.dyn_ref::<web_sys::HtmlElement>())
-        {
-            let _ = t.focus();
-        }
-    };
-    let back2 = back.clone();
-    let cancel = move || {
-        on_cancel.run(());
-        back();
-    };
-    let cancel2 = cancel.clone();
-    let ok = NodeRef::<leptos::html::Button>::new();
-    Effect::new(move |_| {
-        if let Some(b) = ok.get() {
-            let _ = b.focus();
-        }
-    });
-    view! {
-        <span
-            class="dataset-row__confirm"
-            role="alertdialog"
-            aria-label="Confirmer l'acceptation"
-            on:keydown=move |ev| {
-                if ev.key() == "Escape" {
-                    ev.stop_propagation();
-                    cancel();
-                }
-            }
-        >
-            {move || text.get()}
-            <button type="button" class="nmx-btn nmx-btn--danger nmx-btn--sm" node_ref=ok
-                disabled=move || busy.get()
-                on:click=move |_| {
-                    on_confirm.run(());
-                    back2();
-                }>
-                "Confirmer"
-            </button>
-            <button type="button" class="nmx-btn nmx-btn--ghost nmx-btn--sm"
-                on:click=move |_| cancel2()>
-                "Annuler"
-            </button>
-        </span>
-    }
 }
 
 #[component]
@@ -317,6 +260,8 @@ pub fn AlertsPage() -> impl IntoView {
                     notice.set(Some(vm::bulk_message(&r)));
                     selected.set(Vec::new());
                     ctx.changed();
+                    // The bulk bar closes with the selection.
+                    refocus_if_lost(|| find_html(TABLE));
                 }
                 Err(e) => error.set(Some(e.message())),
             }
@@ -438,6 +383,7 @@ pub fn AlertsPage() -> impl IntoView {
                     </Button>
                     <Show when=move || confirm.get()>
                         <ConfirmBar
+                            label="Confirmer l'acceptation"
                             text=Signal::derive(move || vm::accept_question(selected.with(|s| s.len())))
                             busy=busy
                             on_confirm=Callback::new(move |_| bulk("accept"))
@@ -473,6 +419,10 @@ pub fn AlertsPage() -> impl IntoView {
                 <p class="graphe__legend">"Écarts à la ligne de base du trafic direct"</p>
             </div>
             {banner}
+            {move || {
+                vm::replay_note(&app.state.get())
+                    .map(|m| view! { <p class="alertes__note" role="note">{m}</p> })
+            }}
             {move || error.get().map(|m| view! { <ErrorBanner message=m /> })}
             <div class="host-kpis">
                 {move || {
@@ -518,6 +468,7 @@ pub fn AlertsPage() -> impl IntoView {
                     {state_line}
                     <div
                         class="tbl-wrap tbl-wrap--alerts"
+                        tabindex="-1"
                         hidden=move || listed.get() != Some(true)
                         node_ref=wrap
                         inner_html=move || html.get().unwrap_or_default()
@@ -582,6 +533,11 @@ fn AlertPanel(#[prop(into)] id: Signal<Option<i64>>) -> impl IntoView {
     });
 
     let close = move |_: ()| {
+        // Focus goes back to the row that opened the panel, else the table.
+        let row = id
+            .get_untracked()
+            .map(|id| format!("{TABLE} [data-open=\"{id}\"]"));
+        refocus_if_lost(move || row.and_then(|r| find_html(&r)).or_else(|| find_html(TABLE)));
         let q = location.search.get_untracked();
         let q = if q.is_empty() || q.starts_with('?') {
             q
@@ -615,6 +571,8 @@ fn AlertPanel(#[prop(into)] id: Signal<Option<i64>>) -> impl IntoView {
                 Ok(a) => {
                     refused.set(None);
                     alert.set(Some(a));
+                    // The new status may hide the button that had focus.
+                    refocus_if_lost(|| find_html(".alert-panel"));
                 }
                 // 409: the server says why (already handled, final); the
                 // refetch below shows the alert as it now is.
@@ -712,6 +670,7 @@ fn AlertPanel(#[prop(into)] id: Signal<Option<i64>>) -> impl IntoView {
                     {buttons}
                 <Show when=move || confirm.get()>
                     <ConfirmBar
+                        label="Confirmer l'acceptation"
                         text=Signal::derive(|| vm::accept_question(1))
                         busy=busy
                         on_confirm=Callback::new(move |_| act("accept"))

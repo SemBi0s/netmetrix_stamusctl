@@ -341,9 +341,10 @@ pub fn get_alert(c: &Connection, id: i64) -> Result<Option<Alert>> {
     row.map(Row::into_alert).transpose()
 }
 
-/// Counts per value of an indexed text column (`status` or `kind`): every
+/// Counts per value of a narrow text column (`status` or `kind`): every
 /// known value is present, zero included; unknown values are left out.
-/// `since`: only rows whose `updated_at` is at or after it (ruling R31).
+/// `since`: only rows whose `updated_at` is at or after it (ruling R31;
+/// `updated_at` has no index, DuckDB scans the column).
 fn counts<T: DeserializeOwned + Ord + Copy>(
     c: &Connection,
     col: &str,
@@ -394,13 +395,14 @@ pub fn learning_status(c: &Connection, min_hours: u32) -> Result<LearningStatus>
 }
 
 /// The summary: counts by status and by kind over every stored alert
-/// (only the indexed `status` / `kind` columns are read, never the
-/// evidence), and the learning progress.
+/// (only the narrow `status`, `kind` and `updated_at` columns are read,
+/// never the evidence), and the learning progress.
 pub fn summary(c: &Connection, min_hours: u32, now: DateTime<Utc>) -> Result<AlertsSummary> {
     Ok(AlertsSummary {
         by_status: counts(c, "status", &STATUSES, None)?,
         by_kind: counts(c, "kind", &AlertKind::ALL, None)?,
-        // Ruling R31: status and updated_at only, never evidence.
+        // Ruling R31: status and updated_at only (narrow columns, no
+        // index on updated_at), never evidence.
         changed_7d: counts(
             c,
             "status",

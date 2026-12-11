@@ -243,14 +243,16 @@ rebuilt `netmap:dev`: 9/9 passed; both fold nodes are labelled in
 ## Web bundle budget (baseline alerts)
 
 The gzip budget of the `.wasm`, `.js` and `.css` files in
-`crates/netmap-web/dist` is raised from 600 000 to **650 000 B** (alerts
-spec §9; CI step "Front-end size gate"). Measured with `trunk build
---release`, `gzip -9`, same machine:
+`crates/netmap-web/dist` is raised from 600 000 to 650 000 B (alerts
+spec §9), then to **700 000 B** (ruling R30: the Paramètres page and the
+host page's alerts card; CI step "Front-end size gate"). Measured with
+`trunk build --release`, `gzip -9`, same machine:
 
 | Build | Total gzip |
 |---|---|
 | Before the Alertes page (a9635df) | 592 362 B |
 | With the Alertes page and the nav badge (Task 7, fix round 1) | 647 219 B |
+| With the Paramètres page and the host alerts card (Task 8) | 685 819 B |
 
 ## Benches (`#[ignore]`, release, `--test-threads=1`, slow machine phase)
 

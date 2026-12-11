@@ -295,6 +295,7 @@ fn HostFixture() -> impl IntoView {
             names: lst(notice, f.names),
             alerts: lst(notice, f.alerts),
             files: lst(notice, f.files),
+            baseline: Signal::stored(Load::NotFound),
             flows: Signal::stored(Load::Ready(flows)),
             more: Signal::stored(More::Idle),
             retry: noop,

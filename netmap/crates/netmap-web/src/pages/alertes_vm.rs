@@ -205,6 +205,81 @@ pub fn page_auto_refresh(st: &ViewState) -> bool {
     matches!(page_range(st), RangeSel::Last(_))
 }
 
+/// The note shown when [`page_range`] replaces a replay's window.
+pub fn replay_note(st: &ViewState) -> Option<&'static str> {
+    (page_range(st) != st.range).then_some(
+        "Rejeu sélectionné : les alertes portent sur les 7 derniers jours du trafic direct.",
+    )
+}
+
+/// Open alerts listed on the host page's card.
+pub const HOST_CARD_MAX: usize = 10;
+
+/// `GET /alerts` path of a host's open alerts (host page card): no window,
+/// an open alert counts whenever it was last seen.
+pub fn host_alerts_path(ip: &str) -> String {
+    format!(
+        "/alerts?host={}&status=nouvelle,vue&limit={HOST_CARD_MAX}",
+        encode(ip)
+    )
+}
+
+/// `/netmap/alertes/<id>?<view query>`: the alert's side panel.
+fn alert_href(id: i64, st: &ViewState) -> String {
+    let q = st.to_query();
+    let base = format!("{}/alertes", crate::shell::BASE_PATH);
+    match (id, q.is_empty()) {
+        (0, true) => base,
+        (0, false) => format!("{base}?{q}"),
+        (_, true) => format!("{base}/{id}"),
+        (_, false) => format!("{base}/{id}?{q}"),
+    }
+}
+
+/// The host page's "Alertes de ligne de base" list as escaped HTML, newest
+/// first, each line a link to the alert's panel; empty when the host has no
+/// open alert (the card is then left out).
+pub fn host_alerts_html(p: &AlertPage, st: &ViewState) -> String {
+    if p.items.is_empty() {
+        return String::new();
+    }
+    let mut items: Vec<&Alert> = p.items.iter().collect();
+    items.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then(b.id.cmp(&a.id)));
+    let mut h = String::from("<ul class=\"host-alerts\">");
+    for a in items {
+        let _ = write!(
+            h,
+            "<li><a class=\"host-alerts__link\" href=\"{}\">",
+            esc(&alert_href(a.id, st))
+        );
+        badge(&mut h, kind_tone(a.kind), kind_label(a.kind), false);
+        if !a.key.is_empty() {
+            let _ = write!(h, "<span class=\"mono\">{}</span>", esc(&a.key));
+        }
+        let _ = write!(
+            h,
+            "<span class=\"host-alerts__time\">{}</span>",
+            esc(&fmt_time_local(a.last_ts))
+        );
+        badge(
+            &mut h,
+            status_tone(a.status),
+            status_label(a.status),
+            a.status == AlertStatus::Nouvelle,
+        );
+        h.push_str("</a></li>");
+    }
+    h.push_str("</ul>");
+    if p.next_cursor.is_some() {
+        let _ = write!(
+            h,
+            "<p class=\"host-none\"><a href=\"{}\">Voir toutes les alertes</a></p>",
+            esc(&alert_href(0, st))
+        );
+    }
+    h
+}
+
 /// Spoken text of the nav badge.
 pub fn badge_label(n: u64) -> String {
     if n > 1 {
@@ -1166,5 +1241,67 @@ mod tests {
     fn badge_label_is_spoken() {
         assert_eq!(badge_label(1), "1 nouvelle alerte");
         assert_eq!(badge_label(11), "11 nouvelles alertes");
+    }
+
+    #[test]
+    fn replay_note_only_when_the_page_overrides_the_window() {
+        use crate::state::{Dur, RangeSel};
+        let replay = ViewState {
+            dataset: "capture-1".into(),
+            range: RangeSel::Custom {
+                from: t(1, 0),
+                to: t(2, 0),
+            },
+            ..ViewState::default()
+        };
+        assert_eq!(
+            replay_note(&replay),
+            Some(
+                "Rejeu sélectionné : les alertes portent sur les 7 derniers jours du trafic direct."
+            )
+        );
+        let rel = ViewState {
+            range: RangeSel::Last(Dur::H24),
+            ..replay.clone()
+        };
+        assert_eq!(replay_note(&rel), None);
+        let live = ViewState {
+            dataset: crate::state::LIVE.into(),
+            ..replay
+        };
+        assert_eq!(replay_note(&live), None);
+    }
+
+    #[test]
+    fn host_card_lists_open_alerts_escaped_with_panel_links() {
+        assert_eq!(
+            host_alerts_path("fd00::1"),
+            "/alerts?host=fd00::1&status=nouvelle,vue&limit=10"
+        );
+        let empty = AlertPage {
+            items: vec![],
+            next_cursor: None,
+        };
+        assert_eq!(host_alerts_html(&empty, &ViewState::default()), "");
+        let mut a = alert(7, AlertKind::NewService, t(10, 0), vec![]);
+        a.key = "<img src=x onerror=alert(1)>".into();
+        let mut b = alert(9, AlertKind::NewHost, t(11, 0), vec![]);
+        b.key = String::new();
+        b.status = AlertStatus::Vue;
+        let page = AlertPage {
+            items: vec![a, b],
+            next_cursor: Some("c".into()),
+        };
+        let html = host_alerts_html(&page, &ViewState::default());
+        assert!(!html.contains("<img"), "{html}");
+        assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+        assert!(html.contains("href=\"/netmap/alertes/7\""), "{html}");
+        assert!(html.contains("href=\"/netmap/alertes/9\""));
+        // Newest first; labels and statuses in French.
+        assert!(html.find("/alertes/9").unwrap() < html.find("/alertes/7").unwrap());
+        assert!(html.contains("Nouveau port en écoute"));
+        assert!(html.contains(">Vue<"));
+        // More open alerts than shown: a link to the Alertes page.
+        assert!(html.contains("Voir toutes les alertes"), "{html}");
     }
 }

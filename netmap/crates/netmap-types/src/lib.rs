@@ -464,6 +464,21 @@ pub struct BaselineSettings {
     pub new_host_ipv6: bool,
 }
 
+/// Allowed values of each numeric [`BaselineSettings`] field (spec §7):
+/// `(key, min, max)`, both inclusive, `max` `None` when unbounded. Every
+/// field but `spike_factor` is a whole number. The server's validation and
+/// the web form are both tested against this one table.
+pub const BASELINE_RANGES: [(&str, f64, Option<f64>); 8] = [
+    ("min_learning_hours", 24.0, Some(720.0)),
+    ("spike_factor", 1.5, Some(20.0)),
+    ("spike_floor_bytes", 0.0, None),
+    ("spike_floor_flows", 0.0, None),
+    ("silence_min_flows", 1.0, None),
+    ("scan_min_ports", 5.0, Some(10_000.0)),
+    ("alert_retention_days", 7.0, Some(3650.0)),
+    ("baseline_forget_days", 7.0, Some(3650.0)),
+];
+
 /// Effective settings, the defaults (env or built-in), the keys saved in the
 /// UI and read-only facts (spec §7).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

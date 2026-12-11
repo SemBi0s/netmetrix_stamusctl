@@ -8,6 +8,8 @@ pub mod host;
 pub mod host_vm;
 pub mod networks;
 pub mod networks_vm;
+pub mod parametres;
+pub mod parametres_vm;
 pub mod paths_vm;
 pub mod ports;
 pub mod ports_vm;
