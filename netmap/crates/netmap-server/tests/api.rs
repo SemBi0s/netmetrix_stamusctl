@@ -2154,7 +2154,13 @@ mod baseline_api {
             96
         );
 
-        let (s, v) = call(&app, Method::DELETE, "/netmap/api/settings", None).await;
+        let (s, v) = call(
+            &app,
+            Method::DELETE,
+            "/netmap/api/settings",
+            Some(("application/json", "")),
+        )
+        .await;
         assert_eq!(s, StatusCode::OK, "{v}");
         let view: SettingsView = serde_json::from_value(v).unwrap();
         assert_eq!(view.values, view.defaults);
@@ -2311,7 +2317,13 @@ mod baseline_api {
         assert_eq!(v["learning"]["min_hours"], 96);
         assert_eq!(v["learning"]["learned_hours"], 73);
         // Back to the defaults: the next novelty alerts.
-        let (s, _) = call(&app, Method::DELETE, "/netmap/api/settings", None).await;
+        let (s, _) = call(
+            &app,
+            Method::DELETE,
+            "/netmap/api/settings",
+            Some(("application/json", "")),
+        )
+        .await;
         assert_eq!(s, StatusCode::OK);
         feed(
             &app,
@@ -2359,7 +2371,23 @@ mod baseline_api {
     /// must never hold the settings write lock while it waits for the store.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn put_settings_while_collector_ingests_does_not_deadlock() {
-        let app = empty_app();
+        // A deadlock would keep the runtime (and the whole run) from ever
+        // finishing: a watchdog thread ends the process instead.
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watchdog = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let start = Instant::now();
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    if start.elapsed() > StdDuration::from_secs(60) {
+                        eprintln!("PUT /settings deadlocked against the collector");
+                        std::process::exit(101);
+                    }
+                    std::thread::sleep(StdDuration::from_millis(100));
+                }
+            })
+        };
+        let app = Arc::new(empty_app());
         let now = Utc::now();
         past_learning(&lock_store(&app.state.store), now);
         let dir = tempfile::TempDir::new().unwrap();
@@ -2383,24 +2411,19 @@ mod baseline_api {
         cfg.baseline_settings = app.state.baseline_settings.clone();
         let health = Arc::new(HealthCounters::new(dir.path()));
         let h = tokio::spawn(run_collector(cfg, app.state.store.clone(), health));
-        let puts = async {
-            for i in 0..60u32 {
-                let f = if i % 2 == 0 { 3.0 } else { 4.0 };
-                let (s, v) =
-                    send_json(&app, Method::PUT, "/settings", json!({"spike_factor": f})).await;
-                assert_eq!(s, StatusCode::OK, "{v}");
-                tokio::time::sleep(StdDuration::from_millis(5)).await;
-            }
+        let puts = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                for i in 0..60u32 {
+                    let f = if i % 2 == 0 { 3.0 } else { 4.0 };
+                    let (s, v) =
+                        send_json(&app, Method::PUT, "/settings", json!({"spike_factor": f})).await;
+                    assert_eq!(s, StatusCode::OK, "{v}");
+                    tokio::time::sleep(StdDuration::from_millis(5)).await;
+                }
+            })
         };
-        if tokio::time::timeout(StdDuration::from_secs(60), puts)
-            .await
-            .is_err()
-        {
-            // Deadlocked threads would keep the runtime (and the test run)
-            // from ever finishing: end the process.
-            eprintln!("PUT /settings deadlocked against the collector");
-            std::process::exit(101);
-        }
+        puts.await.unwrap();
         let ingested = count(&app, "SELECT count(*) FROM flows");
         assert!(ingested > 0, "the collector ingested nothing meanwhile");
         tx.send(true).unwrap();
@@ -2409,5 +2432,195 @@ mod baseline_api {
             .expect("collector did not stop")
             .unwrap();
         assert_eq!(shared(&app).spike_factor, 4.0);
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        watchdog.join().unwrap();
+    }
+
+    // ------------------------------------------------- fix round 1
+
+    #[tokio::test]
+    async fn delete_settings_requires_json_content_type() {
+        let app = empty_app();
+        let (s, _) = send_json(
+            &app,
+            Method::PUT,
+            "/settings",
+            json!({"scan_min_ports": 50}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        for ct in [
+            None,
+            Some("text/plain"),
+            Some("application/x-www-form-urlencoded"),
+        ] {
+            let (s, v) = call(
+                &app,
+                Method::DELETE,
+                "/netmap/api/settings",
+                ct.map(|c| (c, "")),
+            )
+            .await;
+            assert_eq!(s, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{ct:?}: {v}");
+            assert_eq!(error_text(&v), "Le corps doit être du JSON");
+        }
+        assert_eq!(count(&app, "SELECT count(*) FROM settings"), 1);
+        assert_eq!(shared(&app).scan_min_ports, 50);
+    }
+
+    /// The saved value (DB) as JSON text.
+    fn saved(app: &App, key: &str) -> Option<String> {
+        use duckdb::OptionalExt;
+        lock_store(&app.state.store)
+            .reader()
+            .unwrap()
+            .query_row("SELECT value FROM settings WHERE key = ?", [key], |r| {
+                r.get(0)
+            })
+            .optional()
+            .unwrap()
+    }
+
+    /// A PUT whose request is dropped (API timeout, client gone) while it
+    /// waits for the store lock still publishes what it saves.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_settings_write_still_publishes() {
+        let app = empty_app();
+        for (method, body, expect) in [
+            (Method::PUT, json!({"scan_min_ports": 77}).to_string(), 77),
+            (Method::DELETE, String::new(), 25),
+        ] {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let store = app.state.store.clone();
+            let holder = std::thread::spawn(move || {
+                let _guard = lock_store(&store);
+                locked_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+            });
+            locked_rx.recv().unwrap();
+            let req = call(
+                &app,
+                method.clone(),
+                "/netmap/api/settings",
+                Some(("application/json", &body)),
+            );
+            // The request future is dropped while the store is locked.
+            assert!(
+                tokio::time::timeout(StdDuration::from_millis(200), req)
+                    .await
+                    .is_err()
+            );
+            release_tx.send(()).unwrap();
+            holder.join().unwrap();
+            let start = Instant::now();
+            while shared(&app).scan_min_ports != expect {
+                assert!(
+                    start.elapsed() < StdDuration::from_secs(10),
+                    "{method}: saved {:?} but never published",
+                    saved(&app, "scan_min_ports")
+                );
+                tokio::time::sleep(StdDuration::from_millis(10)).await;
+            }
+            let db = saved(&app, "scan_min_ports");
+            assert_eq!(db, (expect == 77).then(|| "77".to_owned()), "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn traitee_then_vue_is_409() {
+        let app = empty_app();
+        five(&app);
+        // Alert 3 is traitee.
+        let (s, v) = send_json(&app, Method::PATCH, "/alerts/3", json!({"status": "vue"})).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert_eq!(
+            error_text(&v),
+            "Alerte déjà traitée : elle ne peut pas redevenir « vue »"
+        );
+        assert_eq!(
+            count(
+                &app,
+                "SELECT count(*) FROM baseline_alerts WHERE id = 3 AND status = 'traitee'"
+            ),
+            1
+        );
+        // Already traitee: idempotent.
+        let (s, v) = send_json(
+            &app,
+            Method::PATCH,
+            "/alerts/3",
+            json!({"status": "traitee"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
+
+    #[tokio::test]
+    async fn traitee_then_accept_volume_still_pushes_and_rebaselines() {
+        let app = empty_app();
+        let ev = r#"[{"hour":"2026-12-09T10:00:00Z","observed_bytes":2000,"observed_flows":20,"expected":"0–1 Ko","top_peers":[]}]"#;
+        alert(
+            &app,
+            7,
+            HOST,
+            "volume_silence",
+            "tcp/445",
+            "nouvelle",
+            t(60),
+            ev,
+        );
+        let (s, v) = send_json(
+            &app,
+            Method::PATCH,
+            "/alerts/7",
+            json!({"status": "traitee"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let h = ip(HOST);
+        // traitee changes the status only.
+        assert_eq!(count(&app, "SELECT count(*) FROM baseline_volume"), 0);
+        assert_eq!(count(&app, "SELECT count(*) FROM baseline_rebaseline"), 0);
+        let (s, v) = send_json(&app, Method::POST, "/alerts/7/accept", json!({})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["status"], "acceptee");
+        assert_eq!(
+            count(
+                &app,
+                &format!(
+                    "SELECT count(*) FROM baseline_volume WHERE host = {h} AND key = 'tcp/445' \
+                     AND hour = 10 AND flows = [20]::UBIGINT[]"
+                )
+            ),
+            1
+        );
+        assert_eq!(
+            count(
+                &app,
+                &format!(
+                    "SELECT count(*) FROM baseline_rebaseline WHERE host = {h} AND key = 'tcp/445'"
+                )
+            ),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn traitee_never_downgrades_an_accepted_key() {
+        let app = empty_app();
+        five(&app);
+        seen(&app, HOST, "service", "tcp/445", "accepted");
+        seen(&app, HOST, "service", "tcp/22", "alerted");
+        let (_, v) = send_json(
+            &app,
+            Method::POST,
+            "/alerts/bulk",
+            json!({"ids": [1, 5], "action": "traitee"}),
+        )
+        .await;
+        assert_eq!(v, json!({"updated": 2, "skipped": 0}));
+        assert_eq!(origin(&app, HOST, "service", "tcp/445"), "accepted");
+        assert_eq!(origin(&app, HOST, "service", "tcp/22"), "learned");
     }
 }

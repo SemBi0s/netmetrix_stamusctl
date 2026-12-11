@@ -79,6 +79,23 @@ impl<S: Send + Sync> FromRequest<S> for JsonBody {
     }
 }
 
+/// Requires `Content-Type: application/json` on a write without a body to
+/// read (`POST /alerts/{id}/accept`, `DELETE /settings`, ruling R27): a
+/// plain cross-site form `POST` is refused (415).
+pub struct JsonContentType;
+
+impl<S: Send + Sync> FromRequestParts<S> for JsonContentType {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
+        if is_json(parts) {
+            Ok(JsonContentType)
+        } else {
+            Err(ApiError::UnsupportedMediaType)
+        }
+    }
+}
+
 /// `Failed to deserialize query string: port: invalid digit…` → `paramètre
 /// « port » invalide` (axum's text is English; only the field name is kept).
 fn query_message(body: &str) -> String {

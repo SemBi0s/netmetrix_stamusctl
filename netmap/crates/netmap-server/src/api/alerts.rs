@@ -21,8 +21,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
 use axum::Json;
-use axum::extract::{FromRequestParts, State};
-use axum::http::request::Parts;
+use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use duckdb::types::Value as DbValue;
@@ -36,7 +35,7 @@ use serde_json::Value;
 use tracing::warn;
 
 use super::error::ApiError;
-use super::extract::{JsonBody, P, Q, is_json};
+use super::extract::{JsonBody, JsonContentType, P, Q};
 use super::{AppState, with_store};
 use crate::baseline::rules::ObsKind;
 use crate::baseline::store::{LEARNED_HOUR_PREFIX, kind_str};
@@ -606,22 +605,6 @@ pub async fn patch(
         }
     };
     triage_one(&st, id, action).await
-}
-
-/// Requires `Content-Type: application/json` on a write without a body
-/// to read (`accept`): a plain cross-site form `POST` is refused (415).
-pub struct JsonContentType;
-
-impl<S: Send + Sync> FromRequestParts<S> for JsonContentType {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
-        if is_json(parts) {
-            Ok(JsonContentType)
-        } else {
-            Err(ApiError::UnsupportedMediaType)
-        }
-    }
 }
 
 /// `POST /alerts/{id}/accept` (any JSON body, ignored).

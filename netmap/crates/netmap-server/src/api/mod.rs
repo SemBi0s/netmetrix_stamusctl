@@ -7,8 +7,9 @@
 //!   never under the collector's store lock; only the writes take that
 //!   lock (`DELETE /datasets/{id}`, alert triage, settings), on the store's
 //!   write connection.
-//! - Writes with a body (and `POST /alerts/{id}/accept`) require
-//!   `Content-Type: application/json`, else 415 ([`extract::JsonBody`]).
+//! - Every write (`PATCH`, `PUT`, `POST`, `DELETE /settings`) requires
+//!   `Content-Type: application/json`, else 415 ([`extract::JsonBody`],
+//!   [`extract::JsonContentType`]; ruling R27).
 //! - Every response carries the security headers of [`security_headers`]. No
 //!   CORS header is ever sent: the app is same-origin only, so a cross-site
 //!   `DELETE` fails its CORS preflight (our CSRF defence behind nginx
@@ -90,10 +91,11 @@ pub struct AppState {
     pub baseline_settings: Arc<std::sync::RwLock<netmap_types::BaselineSettings>>,
     /// The settings' defaults (environment, else built-in).
     pub baseline_defaults: Arc<netmap_types::BaselineSettings>,
-    /// Held by a settings write across its DB save and its update of
+    /// Held by a settings write (on a blocking thread, taken before the
+    /// store lock) across its DB save and its update of
     /// [`baseline_settings`](Self::baseline_settings), so two writes publish
     /// in the order they saved. Never taken by the collector.
-    pub settings_write: Arc<tokio::sync::Mutex<()>>,
+    pub settings_write: Arc<Mutex<()>>,
 }
 
 /// Request bounds. Defaults: JSON routes 30 s; at most 2 CSV exports at
@@ -163,7 +165,7 @@ impl AppState {
                 crate::baseline::settings::builtin(),
             )),
             baseline_defaults: Arc::new(crate::baseline::settings::builtin()),
-            settings_write: Arc::new(tokio::sync::Mutex::new(())),
+            settings_write: Arc::new(Mutex::new(())),
         })
     }
 

@@ -14,7 +14,7 @@ use netmap_types::Dir;
 use serde::Serialize;
 
 use super::error::ApiError;
-use super::extract::{ApiQuery, JsonBody, P, Q, host_ip};
+use super::extract::{ApiQuery, JsonBody, JsonContentType, P, Q, host_ip};
 use super::graph_cache::{GraphKey, round_window};
 use super::{AppState, with_store};
 use crate::baseline::settings::{self, SettingsError};
@@ -491,12 +491,38 @@ async fn settings_answer(st: &AppState) -> ApiResult {
     )
 }
 
-/// Makes `values` the effective settings (collector, maintenance, API).
-/// Called with the store lock released (see `AppState::baseline_settings`).
-fn publish_settings(st: &AppState, values: netmap_types::BaselineSettings) {
-    *st.baseline_settings
-        .write()
-        .unwrap_or_else(|e| e.into_inner()) = values;
+/// Saves `patch` (or, for `None`, forgets every saved value) and makes the
+/// result the effective settings, in **one blocking step that runs to its
+/// end** even when the request is dropped (API timeout, client gone): the
+/// DB and the shared settings never disagree. Lock order: `settings_write`,
+/// then the store lock, released before the settings write lock (see
+/// `AppState::baseline_settings`).
+async fn write_settings(st: &AppState, patch: Option<serde_json::Value>) -> Result<(), ApiError> {
+    let store = st.store.clone();
+    let shared = st.baseline_settings.clone();
+    let turn = st.settings_write.clone();
+    let defaults = st.baseline_defaults.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+        let values = super::with_store_blocking(&store, |s| match &patch {
+            Some(p) => match settings::save(s.writer(), p, &defaults) {
+                Ok(v) => Ok(Ok(v.values)),
+                Err(SettingsError::Db(e)) => Err(e),
+                Err(e) => Ok(Err(ApiError::bad(e.to_string()))),
+            },
+            None => {
+                settings::reset(s.writer())?;
+                Ok(Ok((*defaults).clone()))
+            }
+        })??;
+        // The store lock is released: only now the settings write lock.
+        *shared.write().unwrap_or_else(|e| e.into_inner()) = values;
+        Ok(())
+    });
+    match task.await {
+        Ok(r) => r,
+        Err(e) => Err(ApiError::internal(&e.into())),
+    }
 }
 
 pub async fn get_settings(State(st): State<AppState>) -> ApiResult {
@@ -506,25 +532,13 @@ pub async fn get_settings(State(st): State<AppState>) -> ApiResult {
 /// `PUT /settings`: a partial object; unknown keys, wrong types and out of
 /// range values are a French 400 and nothing is saved.
 pub async fn put_settings(State(st): State<AppState>, JsonBody(patch): JsonBody) -> ApiResult {
-    let _turn = st.settings_write.lock().await;
-    let defaults = st.baseline_defaults.clone();
-    let saved = with_store(st.store.clone(), move |s| {
-        match settings::save(s.writer(), &patch, &defaults) {
-            Ok(v) => Ok(Ok(v.values)),
-            Err(SettingsError::Db(e)) => Err(e),
-            Err(e) => Ok(Err(ApiError::bad(e.to_string()))),
-        }
-    })
-    .await??;
-    // The store lock is released: only now the settings write lock.
-    publish_settings(&st, saved);
+    write_settings(&st, Some(patch)).await?;
     settings_answer(&st).await
 }
 
 /// `DELETE /settings`: forgets every saved value, back to the defaults.
-pub async fn reset_settings(State(st): State<AppState>) -> ApiResult {
-    let _turn = st.settings_write.lock().await;
-    with_store(st.store.clone(), |s| settings::reset(s.writer())).await?;
-    publish_settings(&st, (*st.baseline_defaults).clone());
+/// Requires the JSON content type like every write (ruling R27).
+pub async fn reset_settings(State(st): State<AppState>, _json: JsonContentType) -> ApiResult {
+    write_settings(&st, None).await?;
     settings_answer(&st).await
 }
