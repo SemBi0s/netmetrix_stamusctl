@@ -10,14 +10,16 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, Timelike, Utc};
 use tokio::sync::watch;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::api::graph_cache::GraphCache;
 use crate::api::{AppState, Limits, router, with_store_blocking};
+use crate::baseline::volume::{self, HourStep};
 use crate::collector::{CollectorConfig, run_collector};
 use crate::config::{Config, DEFAULT_LISTEN};
 use crate::health::HealthCounters;
 use crate::store::{Retention, Store, StoreConfig};
+use netmap_types::BaselineSettings;
 
 /// Maintenance period.
 pub const MAINTENANCE_EVERY: Duration = Duration::from_secs(60);
@@ -67,12 +69,16 @@ pub async fn run(cfg: Config) -> Result<()> {
     ccfg.backfill = cfg.backfill;
     ccfg.batch_max_bytes = cfg.batch_max_bytes;
     ccfg.stop = Some(stop_rx.clone());
-    ccfg.baseline_settings = baseline_settings;
-    let collector = tokio::spawn(run_collector(ccfg, store.clone(), health));
+    ccfg.baseline_settings = baseline_settings.clone();
+    let collector = tokio::spawn(run_collector(ccfg, store.clone(), health.clone()));
     let maintenance = tokio::spawn(maintenance_loop(
         store.clone(),
         cfg.retention,
         state.graph_cache.clone(),
+        Baseline {
+            settings: baseline_settings,
+            health,
+        },
         stop_rx.clone(),
     ));
 
@@ -203,15 +209,35 @@ pub fn release_free_memory() {
     }
 }
 
+/// What the maintenance loop needs for the baseline.
+pub struct Baseline {
+    /// Effective settings, shared with the API and the collector.
+    pub settings: Arc<RwLock<BaselineSettings>>,
+    /// The collector's counters: [`HealthCounters::caught_up_through`]
+    /// drives the hourly volume evaluation.
+    pub health: Arc<HealthCounters>,
+}
+
+impl Baseline {
+    fn settings(&self) -> BaselineSettings {
+        self.settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
 /// Every [`MAINTENANCE_EVERY`] (and once at start): archive finished days
 /// and idle replays one part per store lock ([`Store::archive_next`], which
 /// does what `roll_over` and `seal_idle_replays` do, but releases the lock
 /// between parts so ingestion never waits for more than one COPY), then the
-/// daily retention when [`retention_due`] ([`run_retention`]).
+/// ready volume hours one hour per store lock ([`evaluate_volume_hours`]),
+/// then the daily retention when [`retention_due`] ([`run_retention`]).
 pub async fn maintenance_loop(
     store: Arc<Mutex<Store>>,
     retention: Retention,
     graph_cache: Arc<GraphCache>,
+    baseline: Baseline,
     mut stop: watch::Receiver<bool>,
 ) {
     let mut last_retention: Option<NaiveDate> = None;
@@ -238,22 +264,76 @@ pub async fn maintenance_loop(
                 _ => break,
             }
         }
+        if let Some(through) = baseline.health.caught_up_through() {
+            let settings = baseline.settings();
+            if !evaluate_volume_hours(&store, &settings, through, &stop).await {
+                return;
+            }
+        }
         // Off the runtime threads: trimming walks every arena (a few ms).
         let _ = tokio::task::spawn_blocking(release_free_memory).await;
         let now = Utc::now();
         if retention_due(now, last_retention) {
             last_retention = Some(now.date_naive());
-            run_retention(&store, retention, now, &graph_cache).await;
+            let settings = baseline.settings();
+            run_retention(&store, retention, &settings, now, &graph_cache).await;
+        }
+    }
+}
+
+/// Evaluates the ready volume hours, oldest first, taking the store lock
+/// for one hour at a time (ruling R17: ingestion waits for at most one
+/// hour's transaction). Stops at the first error (logged; retried at the
+/// next tick). Returns `false` when a stop was requested.
+pub async fn evaluate_volume_hours(
+    store: &Arc<Mutex<Store>>,
+    settings: &BaselineSettings,
+    caught_up_through: DateTime<Utc>,
+    stop: &watch::Receiver<bool>,
+) -> bool {
+    loop {
+        if *stop.borrow() {
+            return false;
+        }
+        let s = store.clone();
+        let set = settings.clone();
+        let step = tokio::task::spawn_blocking(move || {
+            with_store_blocking(&s, |st| {
+                let t0 = std::time::Instant::now();
+                let r = volume::evaluate_next_hour(
+                    st.writer_mut(),
+                    &set,
+                    caught_up_through,
+                    Utc::now(),
+                )?;
+                Ok((r, t0.elapsed()))
+            })
+        })
+        .await;
+        match step {
+            Ok(Ok((Some(HourStep::Evaluated(h)), held))) => {
+                info!(hour = %h, lock_ms = held.as_millis() as u64, "volume hour evaluated");
+            }
+            Ok(Ok((Some(HourStep::Skipped { last, hours }), held))) => {
+                debug!(last = %last, hours, lock_ms = held.as_millis() as u64,
+                       "volume hours skipped: no live flow");
+            }
+            // Nothing ready; or an error, logged by `with_store_blocking`.
+            _ => return true,
         }
     }
 }
 
 /// Applies the retention on the blocking pool; once it succeeded, clears
 /// the `/graph` cache, so an expired replay is not served from it for up to
-/// its TTL. Returns whether it succeeded (failures are logged).
+/// its TTL. Then the baseline's own (alerts older than
+/// `alert_retention_days`, hosts unseen for `baseline_forget_days`, see
+/// [`volume::baseline_retention`]), in its own lock. Returns whether both
+/// succeeded (failures are logged).
 pub async fn run_retention(
     store: &Arc<Mutex<Store>>,
     retention: Retention,
+    baseline: &BaselineSettings,
     now: DateTime<Utc>,
     graph_cache: &GraphCache,
 ) -> bool {
@@ -267,7 +347,22 @@ pub async fn run_retention(
         graph_cache.clear();
         info!("retention applied");
     }
-    ok
+    let s = store.clone();
+    let b = baseline.clone();
+    let r = tokio::task::spawn_blocking(move || {
+        with_store_blocking(&s, |st| {
+            volume::baseline_retention(st.writer_mut(), &b, now)
+        })
+    })
+    .await;
+    let baseline_ok = match r {
+        Ok(Ok((alerts, hosts))) => {
+            info!(alerts, hosts, "baseline retention applied");
+            true
+        }
+        _ => false,
+    };
+    ok && baseline_ok
 }
 
 /// Whether the daily retention should run now: once per UTC day, from

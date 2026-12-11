@@ -276,8 +276,11 @@ CREATE TABLE IF NOT EXISTS baseline_alert_log (
     count          UBIGINT,
     first_evidence TEXT,
     evidence       TEXT,
-    may_open       BOOLEAN
+    may_open       BOOLEAN,
+    expected       TEXT  -- volume alerts: what was normal, in words
 );
+-- Logs created before `expected` existed (development stores).
+ALTER TABLE baseline_alert_log ADD COLUMN IF NOT EXISTS expected TEXT;
 
 -- Learning hours, seed progress.
 CREATE TABLE IF NOT EXISTS baseline_meta (

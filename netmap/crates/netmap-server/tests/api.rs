@@ -483,6 +483,7 @@ async fn retention_clears_the_graph_cache() {
         run_retention(
             &app.state.store,
             expire_replays,
+            &netmap_server::baseline::settings::builtin(),
             now,
             &app.state.graph_cache
         )

@@ -108,6 +108,12 @@ impl Store {
         &self.conn
     }
 
+    /// The writer connection, for maintenance work that opens its own
+    /// transactions (the hourly volume evaluation, the baseline retention).
+    pub(crate) fn writer_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
     /// Test hook: makes the next [`write_batch`](Self::write_batch) fail
     /// after writing everything but before committing (rolled back).
     #[doc(hidden)]

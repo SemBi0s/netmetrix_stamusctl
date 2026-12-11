@@ -31,6 +31,10 @@ pub struct HealthCounters {
     /// Timestamp (µs since epoch) of the newest committed line from the live
     /// sensor, of any event type (`stats` included, every 8 s on ClearNDR).
     pub last_event_ts: AtomicI64,
+    /// `last_event_ts` as it was when the collector last reached the end of
+    /// `eve.json` (µs since epoch, [`NONE`] before): see
+    /// [`HealthCounters::caught_up_through`].
+    caught_up_ts: AtomicI64,
     /// When the collector last reached the end of `eve.json`, everything
     /// before it committed.
     at_eof: Mutex<Option<Instant>>,
@@ -52,6 +56,7 @@ impl HealthCounters {
         HealthCounters {
             eve_present: AtomicBool::new(false),
             last_event_ts: AtomicI64::new(NONE),
+            caught_up_ts: AtomicI64::new(NONE),
             at_eof: Mutex::new(None),
             events_total: AtomicU64::new(0),
             skipped_lines: AtomicU64::new(0),
@@ -106,7 +111,26 @@ impl HealthCounters {
 
     /// [`HealthCounters::record_caught_up`] at a given instant (tests).
     pub fn record_caught_up_at(&self, at: Instant) {
+        // Everything read so far is committed: so is every live line up to
+        // the newest live timestamp committed.
+        let last = self.last_event_ts.load(Ordering::Relaxed);
+        if last != NONE {
+            self.caught_up_ts.fetch_max(last, Ordering::Relaxed);
+        }
         *lock(&self.at_eof) = Some(at);
+    }
+
+    /// Newest live event timestamp committed in a batch that ended at the
+    /// end of `eve.json` (ruling R1): every live line up to it is in the
+    /// store. `None` until the collector first catches up.
+    ///
+    /// Drives the hourly volume evaluation (event time, §6.3). Like
+    /// `last_event_ts`, a future-dated line counts as read at commit time.
+    pub fn caught_up_through(&self) -> Option<DateTime<Utc>> {
+        match self.caught_up_ts.load(Ordering::Relaxed) {
+            NONE => None,
+            us => DateTime::from_timestamp_micros(us),
+        }
     }
 
     /// Time since the collector last reached the end of `eve.json`.
@@ -287,6 +311,41 @@ mod tests {
         let lag = s.ingest_lag_secs.unwrap();
         assert!((3.0..4.0).contains(&lag), "{lag}");
         assert!(s.last_event_age_secs.unwrap() >= 3599.0);
+    }
+
+    #[test]
+    fn caught_up_through_is_the_newest_live_event_committed_at_eof() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let h = HealthCounters::new(dir.path());
+        assert_eq!(h.caught_up_through(), None);
+        let t1 = Utc::now() - chrono::Duration::hours(2);
+        let t2 = t1 + chrono::Duration::minutes(30);
+        // Committed, but the end of the file is not reached yet.
+        h.record_commit(10, Some(t1));
+        assert_eq!(h.caught_up_through(), None);
+        h.record_caught_up();
+        assert_eq!(
+            h.caught_up_through().map(|t| t.timestamp_micros()),
+            Some(t1.timestamp_micros())
+        );
+        // A later batch moves it only once it reaches the end again.
+        h.record_commit(10, Some(t2));
+        assert_eq!(
+            h.caught_up_through().map(|t| t.timestamp_micros()),
+            Some(t1.timestamp_micros())
+        );
+        h.record_caught_up();
+        assert_eq!(
+            h.caught_up_through().map(|t| t.timestamp_micros()),
+            Some(t2.timestamp_micros())
+        );
+        // Never moves back.
+        h.record_commit(1, Some(t1));
+        h.record_caught_up();
+        assert_eq!(
+            h.caught_up_through().map(|t| t.timestamp_micros()),
+            Some(t2.timestamp_micros())
+        );
     }
 
     #[test]

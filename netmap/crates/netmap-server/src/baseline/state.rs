@@ -114,6 +114,9 @@ pub struct AlertUpsert {
     /// open alert (ruling R14: a novelty marked `traitee`, or purged by
     /// retention, never reopens).
     pub may_open: bool,
+    /// What was normal, in words (volume alerts; `None` for the others).
+    /// The latest non-NULL one wins in the fold.
+    pub expected: Option<String>,
 }
 
 type SeenKey = (u128, ObsKind, String);
@@ -226,6 +229,7 @@ impl BaselineDelta {
                     first_evidence: ev.clone(),
                     evidence: ev,
                     may_open,
+                    expected: None,
                 });
             }
         }

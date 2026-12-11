@@ -1149,7 +1149,7 @@ async fn unfolded_log_left_by_a_previous_run_folds_when_idle() {
         .unwrap()
         .execute(
             "INSERT INTO baseline_alert_log VALUES (?::UHUGEINT, 'new_service', 'tcp/445', 'service', \
-             ?::TIMESTAMPTZ, ?::TIMESTAMPTZ, 1, '{}', '{}', true)",
+             ?::TIMESTAMPTZ, ?::TIMESTAMPTZ, 1, '{}', '{}', true, NULL)",
             duckdb::params![
                 ip("10.0.0.2").to_string(),
                 now.to_rfc3339(),

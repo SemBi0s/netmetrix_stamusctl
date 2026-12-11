@@ -9,7 +9,7 @@ use netmap_types::AlertKind;
 use serde_json::Value;
 
 use super::rules::ObsKind;
-use super::state::{BACKFILL_PENDING, BaselineDelta, Origin, SeenRow};
+use super::state::{AlertUpsert, BACKFILL_PENDING, BaselineDelta, Origin, SeenRow};
 
 /// Reads a `baseline_meta` value.
 pub fn meta_get(conn: &Connection, key: &str) -> Result<Option<String>> {
@@ -171,31 +171,41 @@ pub fn apply_delta(tx: &Transaction, d: &BaselineDelta) -> Result<()> {
             st.execute([key]).context("recording a learned hour")?;
         }
     }
-    if !d.alerts.is_empty() {
-        let mut app = tx.appender("baseline_alert_log")?;
-        for a in &d.alerts {
-            let seen_kind = ObsKind::ALL
-                .into_iter()
-                .find(|k| k.alert_kind() == a.kind)
-                .map_or(DbValue::Null, |k| DbValue::Text(k.as_str().to_owned()));
-            app.append_row(appender_params_from_iter([
-                DbValue::UHugeInt(a.host),
-                DbValue::Text(kind_str(a.kind)),
-                DbValue::Text(a.key.clone()),
-                seen_kind,
-                crate::store::ts(a.first_at),
-                crate::store::ts(a.at),
-                DbValue::UBigInt(a.count),
-                DbValue::Text(a.first_evidence.to_string()),
-                DbValue::Text(a.evidence.to_string()),
-                DbValue::Boolean(a.may_open),
-            ]))?;
-        }
-        app.flush().context("logging baseline alerts")?;
-    }
+    log_alerts(tx, &d.alerts)?;
     if d.fold_alerts {
         fold_alerts(tx, now)?;
     }
+    Ok(())
+}
+
+/// Appends alert occurrences to `baseline_alert_log`; [`fold_alerts`]
+/// turns them into `baseline_alerts` rows. The one write path for every
+/// alert kind (novelties, scans, volume).
+pub fn log_alerts(tx: &Transaction, alerts: &[AlertUpsert]) -> Result<()> {
+    if alerts.is_empty() {
+        return Ok(());
+    }
+    let mut app = tx.appender("baseline_alert_log")?;
+    for a in alerts {
+        let seen_kind = ObsKind::ALL
+            .into_iter()
+            .find(|k| k.alert_kind() == a.kind)
+            .map_or(DbValue::Null, |k| DbValue::Text(k.as_str().to_owned()));
+        app.append_row(appender_params_from_iter([
+            DbValue::UHugeInt(a.host),
+            DbValue::Text(kind_str(a.kind)),
+            DbValue::Text(a.key.clone()),
+            seen_kind,
+            crate::store::ts(a.first_at),
+            crate::store::ts(a.at),
+            DbValue::UBigInt(a.count),
+            DbValue::Text(a.first_evidence.to_string()),
+            DbValue::Text(a.evidence.to_string()),
+            DbValue::Boolean(a.may_open),
+            a.expected.clone().map_or(DbValue::Null, DbValue::Text),
+        ]))?;
+    }
+    app.flush().context("logging baseline alerts")?;
     Ok(())
 }
 
@@ -226,7 +236,8 @@ pub fn fold_alerts(tx: &Transaction, now: DateTime<Utc>) -> Result<()> {
          SELECT host, kind, key, any_value(seen_kind) AS seen_kind,
                 min(first_at) AS first_at, max(last_at) AS last_at, sum(count)::UBIGINT AS cnt,
                 arg_min(first_evidence, first_at) AS first_ev, arg_max(evidence, last_at) AS ev,
-                bool_or(may_open) AS may_open
+                bool_or(may_open) AS may_open,
+                arg_max(expected, last_at) FILTER (WHERE expected IS NOT NULL) AS expected
          FROM baseline_alert_log GROUP BY host, kind, key",
     )
     .context("aggregating the alert log")?;
@@ -238,6 +249,7 @@ pub fn fold_alerts(tx: &Transaction, now: DateTime<Utc>) -> Result<()> {
                                   THEN substr(a.evidence, 2, strpos(a.evidence, ',' || chr(10)) - 2)
                                   ELSE substr(a.evidence, 2, length(a.evidence) - 2) END
                       || ',' || chr(10) || f.ev || ']',
+           expected = coalesce(f.expected, a.expected),
            updated_at = ?
          FROM temp.fold_alerts AS f
          WHERE a.host = f.host AND a.kind = f.kind AND a.key = f.key
@@ -252,7 +264,7 @@ pub fn fold_alerts(tx: &Transaction, now: DateTime<Utc>) -> Result<()> {
                 f.cnt,
                 CASE WHEN f.cnt > 1 THEN '[' || f.first_ev || ',' || chr(10) || f.ev || ']'
                      ELSE '[' || f.first_ev || ']' END,
-                NULL, ?
+                f.expected, ?
          FROM temp.fold_alerts AS f
          WHERE f.may_open
            AND NOT EXISTS (SELECT 1 FROM baseline_alerts AS a
