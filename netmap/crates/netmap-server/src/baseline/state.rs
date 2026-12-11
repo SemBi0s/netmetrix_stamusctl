@@ -42,6 +42,9 @@ pub const HOST_LAST_SEEN_REFRESH: Duration = Duration::hours(1);
 pub const KEY_LAST_SEEN_REFRESH: Duration = Duration::hours(24);
 /// `baseline_meta` key whose value `done` ends seeding (ruling R6).
 pub const SEED_STATE: &str = "seed_state";
+/// `baseline_meta` key present while a first back-fill has not reached the
+/// end of `eve.json`: it stays learn-only across restarts (§6.2).
+pub const BACKFILL_PENDING: &str = "backfill_pending";
 /// Buffered `last_seen` refreshes are written once this many are waiting…
 const REFRESH_FLUSH_ROWS: usize = 4096;
 /// …or this long (wall clock) after the previous write: each write costs a
@@ -176,12 +179,15 @@ pub struct BaselineDelta {
     /// Fold `baseline_alert_log` into `baseline_alerts` in this batch
     /// (after appending `alerts`).
     pub fold_alerts: bool,
+    /// `Some(true)`: record `BACKFILL_PENDING`; `Some(false)`: clear it.
+    pub backfill_pending: Option<bool>,
     alert_at: HashMap<AlertKey, usize>,
 }
 
 impl BaselineDelta {
     pub fn is_empty(&self) -> bool {
         !self.fold_alerts
+            && self.backfill_pending.is_none()
             && self.seen.is_empty()
             && self.refreshed.is_empty()
             && self.alerts.is_empty()
@@ -293,12 +299,13 @@ impl BaselineState {
             scan_ticks: 0,
             refresh_buf: Vec::new(),
             refresh_flushed: None,
-            // A previous run may have left occurrences in the log.
-            unfolded: true,
+            unfolded: false,
             last_fold: None,
             fold_every: ALERT_FOLD_EVERY,
         };
         st.reload(conn)?;
+        // A previous run may have left occurrences in the log.
+        st.unfolded = bstore::alert_log_rows(conn)? > 0;
         Ok(st)
     }
 

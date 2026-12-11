@@ -17,7 +17,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant};
 
@@ -28,7 +28,7 @@ use tracing::{error, info, warn};
 
 use netmap_types::BaselineSettings;
 
-use crate::baseline::state::{BaselineDelta, BaselineState};
+use crate::baseline::state::{BACKFILL_PENDING, BaselineDelta, BaselineState};
 use crate::eve::{Event, parse_line_ts};
 use crate::health::HealthCounters;
 use crate::net::Networks;
@@ -667,6 +667,10 @@ pub struct CollectorConfig {
     /// How often logged alert occurrences are folded into `baseline_alerts`
     /// (`ALERT_FOLD_EVERY`, 30 s).
     pub alert_fold_every: chrono::Duration,
+    /// Test hook: when set to `n > 0`, the `n`-th read of `eve.json` from
+    /// now fails (an I/O error, as a real one is handled).
+    #[doc(hidden)]
+    pub fail_read_at: Arc<AtomicU64>,
 }
 
 impl CollectorConfig {
@@ -685,6 +689,7 @@ impl CollectorConfig {
             stop: None,
             baseline_settings: Arc::new(RwLock::new(crate::baseline::settings::builtin())),
             alert_fold_every: crate::baseline::state::ALERT_FOLD_EVERY,
+            fail_read_at: Arc::default(),
         }
     }
 }
@@ -716,6 +721,7 @@ struct Shared {
     networks: Arc<Networks>,
     baseline_settings: Arc<RwLock<BaselineSettings>>,
     alert_fold_every: chrono::Duration,
+    fail_read_at: Arc<AtomicU64>,
 }
 
 /// Collector state, moved into each blocking tick and back.
@@ -732,9 +738,13 @@ struct State {
     /// of a batch that never committed are observed again). `None` until a
     /// load succeeds: nothing is observed meanwhile.
     baseline: Option<BaselineState>,
-    /// The collector has reached the end of `eve.json` at least once. Until
-    /// then a first back-fill (`Plan::Backfill`) only learns (§6.2).
-    caught_up_once: bool,
+    /// A first back-fill has not reached the end of `eve.json` yet: flows
+    /// are only learned (§6.2). Set by a fresh `Plan::Backfill` or by the
+    /// stored `BACKFILL_PENDING` flag (a restart mid back-fill), never
+    /// derived from `plan` (a reopen at the checkpoint keeps it).
+    learn_only: bool,
+    /// `BACKFILL_PENDING` is committed in the store.
+    backfill_marked: bool,
     /// Last open error logged, to log each distinct one once.
     open_err: Option<String>,
 }
@@ -757,6 +767,7 @@ pub async fn run_collector(
         networks: cfg.networks.clone(),
         baseline_settings: cfg.baseline_settings.clone(),
         alert_fold_every: cfg.alert_fold_every,
+        fail_read_at: cfg.fail_read_at.clone(),
     });
     let mut stop = cfg.stop.clone();
     let mut start = cfg.start.clone();
@@ -800,21 +811,29 @@ pub async fn run_collector(
 /// end of the file (or back-fill).
 async fn initial_state(cfg: &CollectorConfig, sh: &Arc<Shared>, start: Option<StartAt>) -> State {
     let s = sh.clone();
-    let committed =
-        tokio::task::spawn_blocking(move || lock(&s.store).checkpoint(&s.path.to_string_lossy()))
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|r| r)
-            .unwrap_or_else(|e| {
-                error!("reading the eve.json checkpoint failed: {e:#}");
-                None
-            });
+    let (committed, backfill_marked) = tokio::task::spawn_blocking(move || {
+        let store = lock(&s.store);
+        let cp = store.checkpoint(&s.path.to_string_lossy())?;
+        let pending = crate::baseline::store::meta_get(store.writer(), BACKFILL_PENDING)?;
+        anyhow::Ok((cp, pending.is_some()))
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|r| r)
+    .unwrap_or_else(|e| {
+        error!("reading the eve.json checkpoint failed: {e:#}");
+        (None, false)
+    });
     let plan = match (start, &committed) {
         (Some(s), _) => Plan::Start(s),
         (None, Some(cp)) => Plan::Start(StartAt::Checkpoint(cp.clone())),
         (None, None) if cfg.backfill => Plan::Backfill,
         (None, None) => Plan::Start(StartAt::End),
     };
+    let learn_only = backfill_marked || plan == Plan::Backfill;
+    if backfill_marked {
+        info!("resuming an unfinished back-fill: learning only until caught up");
+    }
     State {
         tailer: None,
         plan,
@@ -822,7 +841,8 @@ async fn initial_state(cfg: &CollectorConfig, sh: &Arc<Shared>, start: Option<St
         pending: None,
         agg: Aggregator::new(cfg.networks.clone()),
         baseline: None,
-        caught_up_once: false,
+        learn_only,
+        backfill_marked,
         open_err: None,
     }
 }
@@ -902,7 +922,12 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
     let mut oversized = 0;
     // `at_eof`: the last read found nothing more (end of the file).
     let (checkpoint, at_eof) = loop {
-        match t.read_available(sh.batch_lines - lines.len(), sh.batch_max_bytes - bytes) {
+        let read = if injected_read_fault(&sh.fail_read_at) {
+            Err(io::Error::other("test hook: read refused"))
+        } else {
+            t.read_available(sh.batch_lines - lines.len(), sh.batch_max_bytes - bytes)
+        };
+        match read {
             Ok(c) => {
                 let empty = c.lines.is_empty() && c.oversized == 0;
                 let limited = c.limited;
@@ -936,9 +961,13 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
         .store(t.path_present(), Ordering::Relaxed);
     let read_something = !lines.is_empty() || oversized > 0;
     if !read_something && st.committed.as_ref() == Some(&checkpoint) {
-        st.caught_up_once = true;
         sh.health.record_caught_up();
-        fold_when_idle(st, sh, checkpoint);
+        if st.baseline.is_none() {
+            // Loads it (and so folds what a previous run left in the log)
+            // without waiting for the next line.
+            prepare_baseline(st, sh);
+        }
+        idle_batch(st, sh, checkpoint);
         return Tick::Idle;
     }
 
@@ -983,7 +1012,14 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
     // The novelty check runs on its own thread while DuckDB writes the
     // rest of the batch; its delta joins the same transaction.
     let now = Utc::now();
-    let learn_only = st.plan == Plan::Backfill && !st.caught_up_once;
+    let learn_only = st.learn_only;
+    // Persist the unfinished back-fill with its first batch; clear it with
+    // the batch that reaches the end of the file.
+    let backfill_pending = match (learn_only, at_eof, st.backfill_marked) {
+        (true, false, false) => Some(true),
+        (true, true, true) => Some(false),
+        _ => None,
+    };
     let baseline = &mut st.baseline;
     let (res, delta) = std::thread::scope(|s| {
         let events = &batch.events;
@@ -997,6 +1033,7 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
                 }
                 b.finish_batch(now, &mut delta);
             }
+            delta.backfill_pending = backfill_pending;
             delta
         });
         lock(&sh.store).write_batch_with(&batch, || {
@@ -1009,8 +1046,12 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
     if !committed(st, batch, newest_live, res, sh) {
         return Tick::Retry;
     }
+    if let Some(m) = backfill_pending {
+        st.backfill_marked = m;
+    }
     if at_eof {
-        st.caught_up_once = true;
+        st.learn_only = false;
+        st.backfill_marked = false;
         sh.health.record_caught_up();
     }
     if read_something {
@@ -1020,22 +1061,41 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
     }
 }
 
-/// While nothing is read, still folds logged alert occurrences once due
-/// (an empty batch: same checkpoint, the fold only).
-fn fold_when_idle(st: &mut State, sh: &Shared, checkpoint: Checkpoint) {
+/// While nothing is read (caught up): ends an unfinished back-fill and
+/// folds logged alert occurrences once due, in an empty batch (same
+/// checkpoint). Commits nothing when there is neither.
+fn idle_batch(st: &mut State, sh: &Shared, checkpoint: Checkpoint) {
     let now = Utc::now();
-    let Some(b) = st.baseline.as_mut().filter(|b| b.fold_due(now)) else {
-        return;
-    };
     let mut delta = BaselineDelta::default();
-    b.finish_batch(now, &mut delta);
+    if st.learn_only && st.backfill_marked {
+        delta.backfill_pending = Some(false);
+    }
+    if let Some(b) = st.baseline.as_mut().filter(|b| b.fold_due(now)) {
+        b.finish_batch(now, &mut delta);
+    }
+    if delta.is_empty() {
+        st.learn_only = false;
+        return;
+    }
     let batch = Batch {
         events: Vec::new(),
         rollups: Default::default(),
         checkpoint,
         baseline: delta,
     };
-    commit(st, sh, batch, None);
+    if commit(st, sh, batch, None) {
+        st.learn_only = false;
+        st.backfill_marked = false;
+    }
+}
+
+/// Counts a read down for [`CollectorConfig::fail_read_at`]; `true` for
+/// the read that must fail.
+fn injected_read_fault(at: &AtomicU64) -> bool {
+    at.load(Ordering::Relaxed) > 0
+        && at
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok_and(|n| n == 1)
 }
 
 /// Writes `batch`; on failure keeps it for the next tick (the tailer is

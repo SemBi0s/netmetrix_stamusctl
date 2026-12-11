@@ -917,3 +917,265 @@ fn alert_occurrences_fold_at_most_every_30_s() {
     let a = r.alerts_of("10.0.0.2");
     assert_eq!(a[0].evidence.len(), 2);
 }
+
+// ------------------------------------- back-fill progress across restarts
+
+fn sql(store: &Arc<Mutex<Store>>, q: &str) -> i64 {
+    store
+        .lock()
+        .unwrap()
+        .reader()
+        .unwrap()
+        .query_row(q, [], |r| r.get(0))
+        .unwrap()
+}
+
+async fn wait_for(store: &Arc<Mutex<Store>>, q: &str, n: i64) {
+    for _ in 0..500 {
+        if sql(store, q) == n {
+            return;
+        }
+        tokio::time::sleep(StdDuration::from_millis(20)).await;
+    }
+    panic!("{q} never reached {n}");
+}
+
+async fn wait_caught_up(health: &HealthCounters) {
+    for _ in 0..500 {
+        if health.snapshot().caught_up {
+            return;
+        }
+        tokio::time::sleep(StdDuration::from_millis(20)).await;
+    }
+    panic!("never caught up");
+}
+
+fn collector_cfg(eve: &std::path::Path, rx: watch::Receiver<bool>) -> CollectorConfig {
+    let mut cfg = CollectorConfig::new(eve.to_path_buf(), "suricata".into(), nets());
+    cfg.idle_sleep = StdDuration::from_millis(20);
+    cfg.missing_retry = StdDuration::from_millis(20);
+    cfg.stop = Some(rx);
+    cfg.alert_fold_every = Duration::zero();
+    cfg
+}
+
+/// A seeded store and an `eve.json` of 80 h (160 flows): a known pair and,
+/// each hour, a port never seen before. Learning completes inside it, so
+/// its last ports would alert if the back-fill were not learn-only.
+fn backfill_rig() -> (TempDir, std::path::PathBuf, Arc<Mutex<Store>>) {
+    let dir = TempDir::new().unwrap();
+    let eve = dir.path().join("eve.json");
+    let store = open(&dir);
+    meta_set(&store.reader().unwrap(), "seed_state", "done").unwrap();
+    let now = Utc::now();
+    let mut lines = String::new();
+    for h in (0..80i64).rev() {
+        let t = now - Duration::hours(h) - Duration::minutes(5);
+        lines.push_str(&eve_flow("10.0.0.1", "10.0.0.2", 22, t));
+        lines.push_str(&eve_flow("10.0.0.1", "10.0.0.2", 1000 + h as u16, t));
+    }
+    std::fs::write(&eve, lines).unwrap();
+    (dir, eve, Arc::new(Mutex::new(store)))
+}
+
+const FLOWS: &str = "SELECT count(*) FROM flows";
+const PENDING: &str = "SELECT count(*) FROM baseline_meta WHERE key = 'backfill_pending'";
+
+/// After the catch-up: nothing raised, the flag cleared; then a live line
+/// with a new port alerts.
+async fn assert_learned_then_live(
+    store: &Arc<Mutex<Store>>,
+    health: &HealthCounters,
+    eve: &std::path::Path,
+) {
+    wait_for(store, FLOWS, 160).await;
+    wait_caught_up(health).await;
+    wait_for(store, PENDING, 0).await;
+    assert!(
+        sql(
+            store,
+            "SELECT count(*) FROM baseline_meta WHERE key LIKE 'learned_hour:%'"
+        ) >= 72
+    );
+    assert_eq!(sql(store, "SELECT count(*) FROM baseline_alerts"), 0);
+    let mut f = std::fs::OpenOptions::new().append(true).open(eve).unwrap();
+    std::io::Write::write_all(
+        &mut f,
+        eve_flow("10.0.0.1", "10.0.0.2", 9999, Utc::now()).as_bytes(),
+    )
+    .unwrap();
+    wait_for(store, FLOWS, 161).await;
+    wait_for(
+        store,
+        "SELECT count(*) FROM baseline_alerts WHERE key = 'tcp/9999'",
+        2,
+    )
+    .await;
+    assert_eq!(sql(store, "SELECT count(*) FROM baseline_alerts"), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backfill_restart_midway_stays_learn_only() {
+    let (dir, eve, store) = backfill_rig();
+    let health = Arc::new(HealthCounters::new(dir.path().join("data")));
+    // First run: stop requested up front, so exactly one tick (one batch
+    // of 40 lines) commits, then the process "dies".
+    let (_tx, rx) = watch::channel(true);
+    let mut cfg = collector_cfg(&eve, rx);
+    cfg.backfill = true;
+    cfg.batch_lines = 40;
+    tokio::time::timeout(
+        StdDuration::from_secs(10),
+        run_collector(cfg, store.clone(), health.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sql(&store, FLOWS), 40);
+    assert_eq!(sql(&store, PENDING), 1);
+    // Restart on the same store: a checkpoint exists (plan `Start`), the
+    // stored flag keeps it learn-only until the end of the file.
+    let (tx, rx) = watch::channel(false);
+    let mut cfg = collector_cfg(&eve, rx);
+    cfg.backfill = true;
+    cfg.batch_lines = 40;
+    let h = tokio::spawn(run_collector(cfg, store.clone(), health.clone()));
+    assert_learned_then_live(&store, &health, &eve).await;
+    tx.send(true).unwrap();
+    tokio::time::timeout(StdDuration::from_secs(10), h)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backfill_read_error_stays_learn_only() {
+    let (dir, eve, store) = backfill_rig();
+    let health = Arc::new(HealthCounters::new(dir.path().join("data")));
+    let (tx, rx) = watch::channel(false);
+    let mut cfg = collector_cfg(&eve, rx);
+    cfg.backfill = true;
+    cfg.batch_lines = 40;
+    // Reads 1 and 2 commit a batch each; read 3 fails: reopened at the
+    // checkpoint (plan `Start`) in the middle of the back-fill.
+    cfg.fail_read_at
+        .store(3, std::sync::atomic::Ordering::Relaxed);
+    let fault = cfg.fail_read_at.clone();
+    let h = tokio::spawn(run_collector(cfg, store.clone(), health.clone()));
+    assert_learned_then_live(&store, &health, &eve).await;
+    assert_eq!(fault.load(std::sync::atomic::Ordering::Relaxed), 0);
+    tx.send(true).unwrap();
+    tokio::time::timeout(StdDuration::from_secs(10), h)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+fn seeded_store(dir: &TempDir, now: DateTime<Utc>) -> Store {
+    let store = open(dir);
+    {
+        let c = store.reader().unwrap();
+        meta_set(&c, "seed_state", "done").unwrap();
+        for h in 0..72 {
+            let t = (now - Duration::days(9) + Duration::hours(h))
+                .format("%Y-%m-%dT%H:00:00Z")
+                .to_string();
+            meta_set(&c, &format!("learned_hour:{t}"), "1").unwrap();
+        }
+        for h in ["10.0.0.1", "10.0.0.2"] {
+            know(&c, h, "host", "", "learned", now - Duration::days(10));
+        }
+    }
+    store
+}
+
+const LOG: &str = "SELECT count(*) FROM baseline_alert_log";
+const CP: &str = r#"SELECT "offset"::BIGINT FROM ingest_state"#;
+const CP_AT: &str = "SELECT epoch_us(updated_at) FROM ingest_state";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_collector_folds_once_in_an_empty_batch() {
+    let dir = TempDir::new().unwrap();
+    let eve = dir.path().join("eve.json");
+    let now = Utc::now();
+    let store = Arc::new(Mutex::new(seeded_store(&dir, now)));
+    std::fs::write(&eve, eve_flow("10.0.0.1", "10.0.0.2", 445, now)).unwrap();
+    let health = Arc::new(HealthCounters::new(dir.path().join("data")));
+    let (tx, rx) = watch::channel(false);
+    let mut cfg = collector_cfg(&eve, rx);
+    cfg.start = Some(StartAt::Beginning);
+    cfg.alert_fold_every = Duration::seconds(2);
+    let h = tokio::spawn(run_collector(cfg, store.clone(), health.clone()));
+    // The first batch folds at once (no fold yet).
+    wait_for(&store, "SELECT count(*) FROM baseline_alerts", 2).await;
+    // A repeat inside the interval: logged, not folded.
+    let mut f = std::fs::OpenOptions::new().append(true).open(&eve).unwrap();
+    std::io::Write::write_all(
+        &mut f,
+        eve_flow("10.0.0.1", "10.0.0.2", 445, Utc::now()).as_bytes(),
+    )
+    .unwrap();
+    wait_for(&store, FLOWS, 2).await;
+    assert_eq!(sql(&store, LOG), 2);
+    let offset = sql(&store, CP);
+    let line_commit = sql(&store, CP_AT);
+    // No more lines: the idle collector folds once the interval passed.
+    wait_for(&store, LOG, 0).await;
+    assert_eq!(
+        sql(&store, "SELECT sum(count)::BIGINT FROM baseline_alerts"),
+        4
+    );
+    assert_eq!(sql(&store, CP), offset, "the fold keeps the checkpoint");
+    let fold_commit = sql(&store, CP_AT);
+    assert!(fold_commit > line_commit, "the fold is its own commit");
+    // Later idle ticks (well past another interval) commit nothing.
+    tokio::time::sleep(StdDuration::from_millis(2500)).await;
+    assert_eq!(sql(&store, CP_AT), fold_commit);
+    tx.send(true).unwrap();
+    tokio::time::timeout(StdDuration::from_secs(10), h)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unfolded_log_left_by_a_previous_run_folds_when_idle() {
+    let dir = TempDir::new().unwrap();
+    let eve = dir.path().join("eve.json");
+    let now = Utc::now();
+    let store = seeded_store(&dir, now);
+    // An occurrence logged by a previous run that stopped before its fold.
+    store
+        .reader()
+        .unwrap()
+        .execute(
+            "INSERT INTO baseline_alert_log VALUES (?::UHUGEINT, 'new_service', 'tcp/445', 'service', \
+             ?::TIMESTAMPTZ, ?::TIMESTAMPTZ, 1, '{}', '{}', true)",
+            duckdb::params![
+                ip("10.0.0.2").to_string(),
+                now.to_rfc3339(),
+                now.to_rfc3339()
+            ],
+        )
+        .unwrap();
+    std::fs::write(&eve, "").unwrap();
+    let store = Arc::new(Mutex::new(store));
+    let health = Arc::new(HealthCounters::new(dir.path().join("data")));
+    let (tx, rx) = watch::channel(false);
+    let mut cfg = collector_cfg(&eve, rx);
+    cfg.start = Some(StartAt::Beginning);
+    let h = tokio::spawn(run_collector(cfg, store.clone(), health.clone()));
+    // No eve line ever arrives: folded on an idle tick.
+    wait_for(&store, LOG, 0).await;
+    assert_eq!(
+        sql(
+            &store,
+            "SELECT count(*) FROM baseline_alerts WHERE key = 'tcp/445'"
+        ),
+        1
+    );
+    tx.send(true).unwrap();
+    tokio::time::timeout(StdDuration::from_secs(10), h)
+        .await
+        .unwrap()
+        .unwrap();
+}

@@ -9,7 +9,7 @@ use netmap_types::AlertKind;
 use serde_json::Value;
 
 use super::rules::ObsKind;
-use super::state::{BaselineDelta, Origin, SeenRow};
+use super::state::{BACKFILL_PENDING, BaselineDelta, Origin, SeenRow};
 
 /// Reads a `baseline_meta` value.
 pub fn meta_get(conn: &Connection, key: &str) -> Result<Option<String>> {
@@ -19,6 +19,11 @@ pub fn meta_get(conn: &Connection, key: &str) -> Result<Option<String>> {
         Some(r) => r.get(0)?,
         None => None,
     })
+}
+
+/// Rows waiting in `baseline_alert_log`.
+pub fn alert_log_rows(conn: &Connection) -> Result<u64> {
+    Ok(conn.query_row("SELECT count(*) FROM baseline_alert_log", [], |r| r.get(0))?)
 }
 
 /// Writes a `baseline_meta` value.
@@ -136,6 +141,23 @@ pub fn apply_delta(tx: &Transaction, d: &BaselineDelta) -> Result<()> {
              WHERE b.host = s.host AND b.kind = s.kind AND b.key = s.key",
         )
         .context("refreshing baseline_seen")?;
+    }
+    match d.backfill_pending {
+        Some(true) => {
+            tx.execute(
+                "INSERT INTO baseline_meta (key, value) VALUES (?, '1') ON CONFLICT (key) DO NOTHING",
+                [BACKFILL_PENDING],
+            )
+            .context("recording the pending back-fill")?;
+        }
+        Some(false) => {
+            tx.execute(
+                "DELETE FROM baseline_meta WHERE key = ?",
+                [BACKFILL_PENDING],
+            )
+            .context("clearing the pending back-fill")?;
+        }
+        None => {}
     }
     if !d.learned_hours.is_empty() {
         let mut st = tx.prepare(
