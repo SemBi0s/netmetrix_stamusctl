@@ -250,7 +250,7 @@ spec §9; CI step "Front-end size gate"). Measured with `trunk build
 | Build | Total gzip |
 |---|---|
 | Before the Alertes page (a9635df) | 592 362 B |
-| With the Alertes page and the nav badge (Task 7) | 645 785 B |
+| With the Alertes page and the nav badge (Task 7, fix round 1) | 647 219 B |
 
 ## Benches (`#[ignore]`, release, `--test-threads=1`, slow machine phase)
 

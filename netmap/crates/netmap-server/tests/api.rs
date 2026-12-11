@@ -1425,7 +1425,7 @@ mod baseline_api {
     use netmap_server::health::HealthCounters;
     use netmap_server::net::{Networks, parse_ip};
     use netmap_server::store::{Batch, Checkpoint, Store};
-    use netmap_types::{AlertPage, AlertsSummary, BaselineSettings, SettingsView};
+    use netmap_types::{AlertPage, AlertStatus, AlertsSummary, BaselineSettings, SettingsView};
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
@@ -1721,6 +1721,55 @@ mod baseline_api {
         );
         let (_, v) = get(&app, "/alerts/summary").await;
         assert_eq!(v["learning"]["seeding"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn summary_changed_7d_counts_recent_status_changes() {
+        let app = empty_app();
+        let day = Duration::days(1);
+        // updated_at = last_ts in the helper; `now` is 2026-12-09T12:00Z.
+        alert(&app, 1, HOST, "port_scan", "", "traitee", t(0), "[{}]");
+        alert(
+            &app,
+            2,
+            HOST,
+            "port_scan",
+            "",
+            "traitee",
+            t(0) - day * 8,
+            "[{}]",
+        );
+        alert(
+            &app,
+            3,
+            HOST,
+            "volume_spike",
+            "",
+            "acceptee",
+            t(0) - day * 6,
+            "[{}]",
+        );
+        alert(
+            &app,
+            4,
+            HOST,
+            "volume_spike",
+            "",
+            "acceptee",
+            t(0) - day * 9,
+            "[{}]",
+        );
+        alert(&app, 5, HOST, "new_host", "", "nouvelle", t(0), "[{}]");
+        let (s, v) = get(&app, "/alerts/summary").await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(
+            v["changed_7d"],
+            json!({"nouvelle": 1, "vue": 0, "traitee": 1, "acceptee": 1})
+        );
+        // The all-time counts are unchanged.
+        assert_eq!(v["by_status"]["traitee"], 2);
+        let sum: AlertsSummary = serde_json::from_value(v).unwrap();
+        assert_eq!(sum.changed_7d.get(&AlertStatus::Acceptee), Some(&1));
     }
 
     #[tokio::test]

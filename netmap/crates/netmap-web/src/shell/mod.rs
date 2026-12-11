@@ -103,9 +103,16 @@ pub fn Shell(children: Children) -> impl IntoView {
         });
     }
 
-    // 30 s auto-refresh, relative ranges only.
+    // 30 s auto-refresh, relative ranges only (the Alertes page ignores a
+    // replay's window, so it keeps refreshing then).
     Interval::new(REFRESH_MS, move || {
-        if state.get_untracked().auto_refresh() {
+        let st = state.get_untracked();
+        let on = if relative_path(&location.pathname.get_untracked()).starts_with("/alertes") {
+            crate::pages::alertes_vm::page_auto_refresh(&st)
+        } else {
+            st.auto_refresh()
+        };
+        if on {
             tick.update(|t| *t = t.wrapping_add(1));
         }
     })

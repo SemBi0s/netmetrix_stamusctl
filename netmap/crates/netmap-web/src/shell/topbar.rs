@@ -3,7 +3,7 @@ use super::{
     search::SearchBox, theme::ThemeSwitch, use_app,
 };
 use crate::api;
-use crate::pages::alertes_vm::{Summary, badge_count};
+use crate::pages::alertes_vm::{Summary, badge_count, badge_label};
 use crate::state::LIVE;
 use leptos::prelude::*;
 use leptos_router::hooks::{use_location, use_navigate};
@@ -97,7 +97,11 @@ pub fn TopBar() -> impl IntoView {
         })
         .collect();
 
-    let new_alerts = Signal::derive(move || app.alerts.with(|s| s.as_ref().and_then(badge_count)));
+    let new_alerts = Signal::derive(move || {
+        app.alerts
+            .with(|s| s.as_ref().and_then(badge_count))
+            .map(|n| (n, badge_label(n)))
+    });
     // Alerts are live-only: the dataset picker does not apply there.
     let on_alerts = Memo::new(move |_| tab.get() == "alertes");
 

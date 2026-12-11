@@ -343,16 +343,22 @@ pub fn get_alert(c: &Connection, id: i64) -> Result<Option<Alert>> {
 
 /// Counts per value of an indexed text column (`status` or `kind`): every
 /// known value is present, zero included; unknown values are left out.
+/// `since`: only rows whose `updated_at` is at or after it (ruling R31).
 fn counts<T: DeserializeOwned + Ord + Copy>(
     c: &Connection,
     col: &str,
     all: &[T],
+    since: Option<DateTime<Utc>>,
 ) -> Result<BTreeMap<T, u64>> {
     let mut out: BTreeMap<T, u64> = all.iter().map(|v| (*v, 0)).collect();
+    let (filter, params): (&str, Vec<DbValue>) = match since {
+        Some(t) => (" WHERE updated_at >= ?", vec![ts(t)]),
+        None => ("", Vec::new()),
+    };
     let mut stmt = c.prepare(&format!(
-        "SELECT {col}, count(*) FROM baseline_alerts GROUP BY {col}"
+        "SELECT {col}, count(*) FROM baseline_alerts{filter} GROUP BY {col}"
     ))?;
-    let rows = stmt.query_map([], |r| {
+    let rows = stmt.query_map(params_from_iter(params), |r| {
         Ok((r.get::<_, Option<String>>(0)?, r.get::<_, u64>(1)?))
     })?;
     for r in rows {
@@ -390,10 +396,17 @@ pub fn learning_status(c: &Connection, min_hours: u32) -> Result<LearningStatus>
 /// The summary: counts by status and by kind over every stored alert
 /// (only the indexed `status` / `kind` columns are read, never the
 /// evidence), and the learning progress.
-pub fn summary(c: &Connection, min_hours: u32) -> Result<AlertsSummary> {
+pub fn summary(c: &Connection, min_hours: u32, now: DateTime<Utc>) -> Result<AlertsSummary> {
     Ok(AlertsSummary {
-        by_status: counts(c, "status", &STATUSES)?,
-        by_kind: counts(c, "kind", &AlertKind::ALL)?,
+        by_status: counts(c, "status", &STATUSES, None)?,
+        by_kind: counts(c, "kind", &AlertKind::ALL, None)?,
+        // Ruling R31: status and updated_at only, never evidence.
+        changed_7d: counts(
+            c,
+            "status",
+            &STATUSES,
+            Some(now - chrono::TimeDelta::days(7)),
+        )?,
         learning: learning_status(c, min_hours)?,
     })
 }
@@ -558,8 +571,12 @@ pub async fn list(State(st): State<AppState>, Q(q): Q<AlertsQuery>) -> ApiResult
 }
 
 pub async fn summary_route(State(st): State<AppState>) -> ApiResult {
-    let min = min_hours(&st);
-    json(st.reader_pool.run(move |c, _| Ok(summary(c, min)?)).await?)
+    let (min, now) = (min_hours(&st), (st.clock)());
+    json(
+        st.reader_pool
+            .run(move |c, _| Ok(summary(c, min, now)?))
+            .await?,
+    )
 }
 
 pub async fn one(State(st): State<AppState>, P(id): P<i64>) -> ApiResult {

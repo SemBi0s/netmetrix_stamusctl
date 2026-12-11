@@ -5,7 +5,7 @@
 use super::alertes_vm as vm;
 use super::graphe_vm::fetch_state;
 use super::host::{host_click, link_state};
-use crate::api::{self, ApiError};
+use crate::api;
 use crate::shell::{
     common::{EmptyState, ErrorBanner, LoadingBar},
     relative_path,
@@ -54,18 +54,64 @@ fn set_prop(el: &web_sys::Element, name: &str, on: bool) {
     let _ = js_sys::Reflect::set(el, &name.into(), &on.into());
 }
 
-/// Counts `status` alerts of the last 7 days (ruling R26), page by page.
-async fn count7(status: AlertStatus) -> Result<(u64, bool), ApiError> {
-    let (mut n, mut cursor) = (0u64, None::<String>);
-    for _ in 0..vm::COUNT_PAGES {
-        let p: AlertPage = api::get_plain(&vm::count_path(status, cursor.as_deref())).await?;
-        n += p.items.len() as u64;
-        match p.next_cursor {
-            Some(c) if !p.items.is_empty() => cursor = Some(c),
-            _ => return Ok((n, false)),
+/// Inline confirmation (`alertdialog`): focus goes to "Confirmer" when it
+/// opens, Escape or "Annuler" cancels, and focus returns to the control that
+/// opened it.
+#[component]
+fn ConfirmBar(
+    #[prop(into)] text: Signal<String>,
+    #[prop(into)] busy: Signal<bool>,
+    on_confirm: Callback<()>,
+    on_cancel: Callback<()>,
+) -> impl IntoView {
+    let trigger = send_wrapper::SendWrapper::new(document().active_element());
+    let back = move || {
+        if let Some(t) = trigger
+            .as_ref()
+            .and_then(|e| e.dyn_ref::<web_sys::HtmlElement>())
+        {
+            let _ = t.focus();
         }
+    };
+    let back2 = back.clone();
+    let cancel = move || {
+        on_cancel.run(());
+        back();
+    };
+    let cancel2 = cancel.clone();
+    let ok = NodeRef::<leptos::html::Button>::new();
+    Effect::new(move |_| {
+        if let Some(b) = ok.get() {
+            let _ = b.focus();
+        }
+    });
+    view! {
+        <span
+            class="dataset-row__confirm"
+            role="alertdialog"
+            aria-label="Confirmer l'acceptation"
+            on:keydown=move |ev| {
+                if ev.key() == "Escape" {
+                    ev.stop_propagation();
+                    cancel();
+                }
+            }
+        >
+            {move || text.get()}
+            <button type="button" class="nmx-btn nmx-btn--danger nmx-btn--sm" node_ref=ok
+                disabled=move || busy.get()
+                on:click=move |_| {
+                    on_confirm.run(());
+                    back2();
+                }>
+                "Confirmer"
+            </button>
+            <button type="button" class="nmx-btn nmx-btn--ghost nmx-btn--sm"
+                on:click=move |_| cancel2()>
+                "Annuler"
+            </button>
+        </span>
     }
-    Ok((n, true))
 }
 
 #[component]
@@ -98,7 +144,8 @@ pub fn AlertsPage() -> impl IntoView {
         ctx.version.track();
         let (st, f) = (fetch.get(), filters.get());
         async move {
-            let (from, to) = st.window(api::now());
+            // A replay's window does not apply to live-only alerts.
+            let (from, to) = vm::page_window(&st, api::now());
             api::get_plain::<AlertPage>(&vm::list_path(&f, from, to)).await
         }
     });
@@ -114,21 +161,9 @@ pub fn AlertsPage() -> impl IntoView {
         }
         Some(Err(e)) => error.set(Some(e.message())),
     });
-    let counts = LocalResource::new(move || {
-        app.tick.track();
-        ctx.version.track();
-        async move {
-            (
-                count7(AlertStatus::Traitee).await.ok(),
-                count7(AlertStatus::Acceptee).await.ok(),
-            )
-        }
-    });
-
-    let rows = Memo::new(move |_| {
-        app.tick.track();
-        page.with(|p| p.as_ref().map(|p| vm::rows(p, api::now())))
-    });
+    // Rebuilt only when the page data changes ("il y a …" is updated in
+    // place below), so focus and scroll in the table survive a refresh.
+    let rows = Memo::new(move |_| page.with(|p| p.as_ref().map(|p| vm::rows(p, api::now()))));
     let selected = RwSignal::new(Vec::<i64>::new());
     let opened = Memo::new(move |_| open_id(&location.pathname.get()));
     let is_open = Memo::new(move |_| opened.get().is_some());
@@ -238,6 +273,31 @@ pub fn AlertsPage() -> impl IntoView {
         }
     });
 
+    // "il y a …" of each row, at every tick, without touching the table.
+    Effect::new(move |_| {
+        app.tick.track();
+        html.track();
+        let Some(el) = wrap.get() else { return };
+        let Ok(list) = el.query_selector_all("[data-ago]") else {
+            return;
+        };
+        let now = api::now();
+        for i in 0..list.length() {
+            if let Some(e) = list
+                .item(i)
+                .and_then(|e| e.dyn_into::<web_sys::Element>().ok())
+            {
+                let t = e
+                    .get_attribute("data-ago")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .and_then(|s| chrono::DateTime::from_timestamp(s, 0));
+                if let Some(t) = t {
+                    e.set_text_content(Some(&vm::fmt_ago(now, t)));
+                }
+            }
+        }
+    });
+
     // Bulk triage.
     let confirm = RwSignal::new(false);
     let notice = RwSignal::new(None::<String>);
@@ -272,12 +332,19 @@ pub fn AlertsPage() -> impl IntoView {
             })
             .unwrap_or_else(|| "—".into())
     };
-    // `accepted`: the second count (Acceptées), else Traitées.
-    let week = move |accepted: bool| {
-        counts
-            .get()
-            .and_then(|(t, a)| if accepted { a } else { t })
-            .map(|(n, more)| vm::count_text(n, more))
+    // Ruling R31: status changed in the last 7 days, from the same summary.
+    let week = move |st: AlertStatus| {
+        app.alerts
+            .with(|s| {
+                s.as_ref().map(|s| {
+                    let c = &s.changed_7d;
+                    crate::i18n::fmt_count(if st == AlertStatus::Traitee {
+                        c.traitee
+                    } else {
+                        c.acceptee
+                    })
+                })
+            })
             .unwrap_or_else(|| "—".into())
     };
     let banner = move || {
@@ -370,21 +437,12 @@ pub fn AlertsPage() -> impl IntoView {
                         "Accepter comme normales"
                     </Button>
                     <Show when=move || confirm.get()>
-                        <span class="dataset-row__confirm" role="alertdialog"
-                            aria-label="Confirmer l'acceptation">
-                            {move || format!(
-                                "Accepter {} comme normal ? Ce comportement ne sera plus signalé.",
-                                if selected.with(|s| s.len()) > 1 { "ces alertes" } else { "cette alerte" },
-                            )}
-                            <Button size=Size::Sm variant=ButtonVariant::Danger disabled=busy
-                                on_click=Callback::new(move |_| bulk("accept"))>
-                                "Confirmer"
-                            </Button>
-                            <Button size=Size::Sm variant=ButtonVariant::Ghost
-                                on_click=Callback::new(move |_| confirm.set(false))>
-                                "Annuler"
-                            </Button>
-                        </span>
+                        <ConfirmBar
+                            text=Signal::derive(move || vm::accept_question(selected.with(|s| s.len())))
+                            busy=busy
+                            on_confirm=Callback::new(move |_| bulk("accept"))
+                            on_cancel=Callback::new(move |_| confirm.set(false))
+                        />
                     </Show>
                 </div>
             }
@@ -421,8 +479,8 @@ pub fn AlertsPage() -> impl IntoView {
                     [
                         ("Nouvelles", summary(AlertStatus::Nouvelle)),
                         ("Vues", summary(AlertStatus::Vue)),
-                        ("Traitées 7 j", week(false)),
-                        ("Acceptées 7 j", week(true)),
+                        ("Traitées 7 j", week(AlertStatus::Traitee)),
+                        ("Acceptées 7 j", week(AlertStatus::Acceptee)),
                     ]
                         .into_iter()
                         .map(|(label, value)| view! { <MetricStat label=label value=value /> })
@@ -523,7 +581,7 @@ fn AlertPanel(#[prop(into)] id: Signal<Option<i64>>) -> impl IntoView {
         now
     });
 
-    let close = move |_| {
+    let close = move |_: ()| {
         let q = location.search.get_untracked();
         let q = if q.is_empty() || q.starts_with('?') {
             q
@@ -534,7 +592,10 @@ fn AlertPanel(#[prop(into)] id: Signal<Option<i64>>) -> impl IntoView {
     };
 
     let busy = RwSignal::new(false);
+    // Accepting is final: it asks first (same confirmation as the bulk action).
+    let confirm = RwSignal::new(false);
     let act = move |what: &'static str| {
+        confirm.set(false);
         let Some(id) = id.get_untracked() else { return };
         if busy.get_untracked() {
             return;
@@ -593,7 +654,13 @@ fn AlertPanel(#[prop(into)] id: Signal<Option<i64>>) -> impl IntoView {
         .map(|(_, label, what, variant)| {
             view! {
                 <Button size=Size::Sm variant=variant disabled=busy
-                    on_click=Callback::new(move |_| act(what))>
+                    on_click=Callback::new(move |_| {
+                        if what == "accept" {
+                            confirm.set(true);
+                        } else {
+                            act(what);
+                        }
+                    })>
                     {label}
                 </Button>
             }
@@ -609,12 +676,33 @@ fn AlertPanel(#[prop(into)] id: Signal<Option<i64>>) -> impl IntoView {
             .unwrap_or_else(|| "Alerte".into())
     };
 
+    // The panel takes focus when it opens or shows another alert.
+    let aside = NodeRef::<leptos::html::Aside>::new();
+    Effect::new(move |_| {
+        id.track();
+        confirm.set(false);
+        if let Some(a) = aside.get() {
+            let _ = a.focus();
+        }
+    });
+
+    let close_btn = close.clone();
     view! {
-        <aside class="alert-panel" aria-label="Détail de l'alerte">
+        <aside
+            class="alert-panel"
+            aria-label="Détail de l'alerte"
+            tabindex="-1"
+            node_ref=aside
+            on:keydown=move |ev| {
+                if ev.key() == "Escape" {
+                    close(());
+                }
+            }
+        >
             <Card padding="16px">
                 <div class="alert-panel__head">
                     <h2>{title}</h2>
-                    <button type="button" class="chip" on:click=close>"Fermer"</button>
+                    <button type="button" class="chip" on:click=move |_| close_btn(())>"Fermer"</button>
                 </div>
                 {move || error.get().or(refused.get()).map(|m| view! { <ErrorBanner message=m /> })}
                 {move || (html.with(Option::is_none) && error.with(Option::is_none))
@@ -622,6 +710,14 @@ fn AlertPanel(#[prop(into)] id: Signal<Option<i64>>) -> impl IntoView {
                 <div inner_html=move || html.get().unwrap_or_default() on:click=host_click()></div>
                 <div class="alert-panel__actions">
                     {buttons}
+                <Show when=move || confirm.get()>
+                    <ConfirmBar
+                        text=Signal::derive(|| vm::accept_question(1))
+                        busy=busy
+                        on_confirm=Callback::new(move |_| act("accept"))
+                        on_cancel=Callback::new(move |_| confirm.set(false))
+                    />
+                </Show>
                     {move || (allowed.get().is_some_and(|a| !a.vue && !a.traitee && !a.accept)).then(|| view! {
                         <p class="detail__hint">"Alerte acceptée : plus aucune action possible."</p>
                     })}

@@ -9,7 +9,7 @@
 use super::graphe_vm::host_path;
 use super::host_vm::{esc, fmt_endpoint, parse_host_param};
 use crate::i18n::{fmt_bytes, fmt_count, fmt_time_local, fmt_time_local_secs, local_parts};
-use crate::state::{ViewState, encode};
+use crate::state::{Dur, LIVE, RangeSel, ViewState, encode};
 use chrono::{DateTime, Utc};
 use netmap_types::{Alert, AlertKind, AlertPage, AlertStatus, BulkResult};
 use nmx_ds::{BadgeVariant, Tone};
@@ -23,6 +23,9 @@ use std::fmt::Write;
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct Summary {
     pub by_status: StatusCounts,
+    /// By status, alerts whose status changed in the last 7 days (R31).
+    #[serde(default)]
+    pub changed_7d: StatusCounts,
     pub learning: Learning,
 }
 
@@ -47,8 +50,6 @@ pub struct Learning {
 pub const PAGE: usize = 100;
 /// Largest page the API serves (and largest bulk request).
 pub const PAGE_MAX: usize = 500;
-/// Pages walked at most for a 7-day count (beyond: "plus de …").
-pub const COUNT_PAGES: usize = 20;
 /// Tooltip of the dataset picker on this page.
 pub const LIVE_ONLY: &str = "Les alertes portent uniquement sur le trafic direct";
 pub const EMPTY: &str = "Aucune alerte sur la période.";
@@ -170,30 +171,6 @@ pub fn list_path(f: &Filters, from: DateTime<Utc>, to: DateTime<Utc>) -> String 
     p
 }
 
-/// One page of a 7-day count (ruling R26: the summary has no window).
-pub fn count_path(status: AlertStatus, cursor: Option<&str>) -> String {
-    let s = match status {
-        AlertStatus::Nouvelle => "nouvelle",
-        AlertStatus::Vue => "vue",
-        AlertStatus::Traitee => "traitee",
-        AlertStatus::Acceptee => "acceptee",
-    };
-    let mut p = format!("/alerts?status={s}&from=-7d&limit={PAGE_MAX}");
-    if let Some(c) = cursor {
-        let _ = write!(p, "&cursor={}", encode(c));
-    }
-    p
-}
-
-/// A 7-day count: exact, or a floor when [`COUNT_PAGES`] pages were not enough.
-pub fn count_text(n: u64, more: bool) -> String {
-    if more {
-        format!("plus de {}", fmt_count(n))
-    } else {
-        fmt_count(n)
-    }
-}
-
 /// The host filter field: `Ok(None)` when empty, the canonical IP, or a French error.
 pub fn parse_host_filter(s: &str) -> Result<Option<String>, &'static str> {
     if s.trim().is_empty() {
@@ -202,6 +179,39 @@ pub fn parse_host_filter(s: &str) -> Result<Option<String>, &'static str> {
     parse_host_param(s)
         .map(Some)
         .ok_or("Indiquez une adresse IP complète.")
+}
+
+/// The range the page uses. Alerts are live-only: a replay's custom window
+/// (dataset other than live) gives way to the last 7 days; the shared state
+/// is left as is for the other pages.
+pub fn page_range(st: &ViewState) -> RangeSel {
+    match &st.range {
+        RangeSel::Custom { .. } if st.dataset != LIVE => RangeSel::Last(Dur::D7),
+        r => r.clone(),
+    }
+}
+
+/// The page's time window at `now`.
+pub fn page_window(st: &ViewState, now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+    ViewState {
+        range: page_range(st),
+        ..ViewState::default()
+    }
+    .window(now)
+}
+
+/// Whether the page refreshes every 30 s (relative ranges only).
+pub fn page_auto_refresh(st: &ViewState) -> bool {
+    matches!(page_range(st), RangeSel::Last(_))
+}
+
+/// Spoken text of the nav badge.
+pub fn badge_label(n: u64) -> String {
+    if n > 1 {
+        format!("{} nouvelles alertes", fmt_count(n))
+    } else {
+        format!("{n} nouvelle alerte")
+    }
 }
 
 /// Count of `nouvelle` alerts for the nav badge, `None` (hidden) at 0.
@@ -249,6 +259,8 @@ pub fn fmt_ago(now: DateTime<Utc>, t: DateTime<Utc>) -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub id: i64,
+    /// Last occurrence, Unix seconds (the page refreshes `ago` in place).
+    pub last: i64,
     /// Last occurrence, browser-local.
     pub time: String,
     pub ago: String,
@@ -270,6 +282,7 @@ pub fn rows(p: &AlertPage, now: DateTime<Utc>) -> Vec<Row> {
         .into_iter()
         .map(|a| Row {
             id: a.id,
+            last: a.last_ts.timestamp(),
             time: fmt_time_local(a.last_ts),
             ago: fmt_ago(now, a.last_ts),
             kind: kind_label(a.kind),
@@ -330,9 +343,9 @@ pub fn table_html(rows: &[Row], st: &ViewState) -> String {
             "<tr data-id=\"{id}\"><td class=\"tbl__check\"><input type=\"checkbox\" data-sel=\"{id}\" \
              aria-label=\"Sélectionner l'alerte {id}\"></td><td><button type=\"button\" \
              class=\"tbl__pick mono\" data-open=\"{id}\" aria-pressed=\"false\">{}</button>\
-             <span class=\"tbl__sub\">{}</span></td><td>",
+             <span class=\"tbl__sub\" data-ago=\"{}\"></span></td><td>",
             esc(&r.time),
-            esc(&r.ago),
+            r.last,
             id = r.id
         );
         badge(&mut h, r.kind_tone, r.kind, false);
@@ -482,6 +495,14 @@ pub fn actions(s: AlertStatus) -> Actions {
     }
 }
 
+/// Question of the accept confirmation for `n` alerts.
+pub fn accept_question(n: usize) -> String {
+    format!(
+        "Accepter {} comme normal ? Ce comportement ne sera plus signalé.",
+        if n > 1 { "ces alertes" } else { "cette alerte" }
+    )
+}
+
 /// Result line of a bulk action.
 pub fn bulk_message(r: &BulkResult) -> String {
     let s = |n: u64| if n > 1 { "s" } else { "" };
@@ -600,8 +621,13 @@ fn event_lines(a: &Alert, e: &Value, head: &str, out: &mut Vec<(String, String)>
             if let Some(f) = num(e, "observed_flows") {
                 push("Flux observés", fmt_count(f));
             }
-            // Each event carries the range of its own hour.
-            if let Some(r) = text(e, "expected").or_else(|| a.expected.clone()) {
+            // Each event carries the range of its own hour; a single event's
+            // is the panel's "Habituellement" line already.
+            let two = head != "Événement";
+            if let Some(r) = text(e, "expected")
+                .or_else(|| a.expected.clone())
+                .filter(|_| two)
+            {
                 match instant(e, "hour") {
                     Some(t) => {
                         let (h1, h2) = local_hours(t);
@@ -805,7 +831,12 @@ mod tests {
         assert_eq!(get(&l, "Heure"), "11/12/2026 14 h – 15 h");
         assert_eq!(get(&l, "Octets observés"), "12 Mo");
         assert_eq!(get(&l, "Flux observés"), "830");
-        assert_eq!(get(&l, "Habituellement"), "2–4 Mo entre 14 h et 15 h");
+        // One event: "what was normal" is the panel's own line, not repeated.
+        assert!(l.iter().all(|(k, _)| k != "Habituellement"), "{l:?}");
+        assert_eq!(
+            expected_text(&a).as_deref(),
+            Some("2–4 Mo entre 14 h et 15 h")
+        );
         assert_eq!(get(&l, "Principaux pairs"), "10.0.0.9, 8.8.8.8");
 
         // Scan.
@@ -819,7 +850,7 @@ mod tests {
 
         // Unknown shapes never panic and show nothing.
         let a = alert(5, AlertKind::NewHost, t(9, 0), vec![json!("x"), json!({})]);
-        let _ = evidence_lines(&a);
+        assert!(evidence_lines(&a).is_empty());
     }
 
     #[test]
@@ -851,6 +882,7 @@ mod tests {
         let full = AlertsSummary {
             by_status: by_status.iter().copied().collect(),
             by_kind: AlertKind::ALL.into_iter().map(|k| (k, 1)).collect(),
+            changed_7d: BTreeMap::new(),
             learning: LearningStatus::default(),
         };
         serde_json::from_value(serde_json::to_value(full).unwrap()).unwrap()
@@ -877,6 +909,7 @@ mod tests {
             ]
             .into(),
             by_kind: BTreeMap::new(),
+            changed_7d: [(AlertStatus::Traitee, 5), (AlertStatus::Acceptee, 6)].into(),
             learning: LearningStatus {
                 learned_hours: 41,
                 min_hours: 72,
@@ -894,6 +927,11 @@ mod tests {
                     vue: 2,
                     traitee: 3,
                     acceptee: 4
+                },
+                changed_7d: StatusCounts {
+                    traitee: 5,
+                    acceptee: 6,
+                    ..Default::default()
                 },
                 learning: Learning {
                     learned_hours: 41,
@@ -980,15 +1018,6 @@ mod tests {
             list_path(&f, t(10, 0), t(11, 0)),
             "/alerts?from=2026-12-11T10:00:00Z&to=2026-12-11T11:00:00Z&limit=500&kind=volume_spike&host=fe80::1"
         );
-        assert_eq!(
-            count_path(AlertStatus::Traitee, None),
-            "/alerts?status=traitee&from=-7d&limit=500"
-        );
-        assert_eq!(
-            count_path(AlertStatus::Acceptee, Some("123_4")),
-            "/alerts?status=acceptee&from=-7d&limit=500&cursor=123_4"
-        );
-        assert_eq!(count_text(500, true), "plus de 500");
         assert_eq!(parse_host_filter(" "), Ok(None));
         assert_eq!(parse_host_filter("10.0.0.5"), Ok(Some("10.0.0.5".into())));
         assert!(parse_host_filter("10.0.0").is_err());
@@ -1080,5 +1109,62 @@ mod tests {
         assert!(!h.contains("Habituellement"));
         let none = alert(7, AlertKind::NewHost, t(10, 5), vec![]);
         assert!(panel_html(&none, &ViewState::default()).contains("Aucun détail enregistré."));
+    }
+
+    #[test]
+    fn page_window_ignores_a_replay_window() {
+        use crate::state::{Dur, RangeSel};
+        let now = t(12, 0);
+        let replay = ViewState {
+            dataset: "capture-1".into(),
+            range: RangeSel::Custom {
+                from: t(1, 0),
+                to: t(2, 0),
+            },
+            ..ViewState::default()
+        };
+        // Replay window: the last 7 days of live traffic, refreshed.
+        assert_eq!(page_range(&replay), RangeSel::Last(Dur::D7));
+        assert_eq!(
+            page_window(&replay, now),
+            (now - chrono::TimeDelta::days(7), now)
+        );
+        assert!(page_auto_refresh(&replay));
+        // A relative range chosen while a replay is selected still applies.
+        let rel = ViewState {
+            range: RangeSel::Last(Dur::H24),
+            ..replay.clone()
+        };
+        assert_eq!(page_range(&rel), RangeSel::Last(Dur::H24));
+        // Live: the range as chosen, a custom one included (no refresh).
+        let live = ViewState {
+            dataset: crate::state::LIVE.into(),
+            ..replay.clone()
+        };
+        assert_eq!(page_window(&live, now), (t(1, 0), t(2, 0)));
+        assert!(!page_auto_refresh(&live));
+        assert_eq!(page_range(&ViewState::default()), RangeSel::Last(Dur::H1));
+    }
+
+    #[test]
+    fn table_keeps_the_age_out_of_the_html() {
+        let page = AlertPage {
+            items: vec![alert(3, AlertKind::NewHost, t(10, 0), vec![])],
+            next_cursor: None,
+        };
+        let a = table_html(&rows(&page, t(10, 5)), &ViewState::default());
+        let b = table_html(&rows(&page, t(11, 30)), &ViewState::default());
+        assert_eq!(a, b, "a tick must not change the table");
+        assert!(
+            a.contains(&format!("data-ago=\"{}\"", t(10, 0).timestamp())),
+            "{a}"
+        );
+        assert!(!a.contains("il y a"));
+    }
+
+    #[test]
+    fn badge_label_is_spoken() {
+        assert_eq!(badge_label(1), "1 nouvelle alerte");
+        assert_eq!(badge_label(11), "11 nouvelles alertes");
     }
 }

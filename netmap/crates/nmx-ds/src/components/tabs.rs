@@ -9,13 +9,16 @@ pub struct TabItem {
     pub count: Option<u32>,
 }
 
-/// - `badge`: `(tab id, count)`: a live count shown as a solid critical
-///   badge on that tab, hidden while `None`.
+/// A tab badge's live `(count, spoken label)`, `None` to hide it.
+pub type TabBadge = Signal<Option<(u64, String)>>;
+
+/// - `badge`: `(tab id, (count, spoken label))`: a live count shown as a
+///   solid critical badge on that tab (read as its label), hidden while `None`.
 #[component]
 pub fn Tabs(
     items: Vec<TabItem>,
     value: RwSignal<String>,
-    #[prop(optional)] badge: Option<(String, Signal<Option<u64>>)>,
+    #[prop(optional)] badge: Option<(String, TabBadge)>,
 ) -> impl IntoView {
     let ids: Vec<String> = items.iter().map(|i| i.id.clone()).collect();
     let on_keydown = move |ev: leptos::ev::KeyboardEvent| {
@@ -58,11 +61,13 @@ pub fn Tabs(
                         .map(|(_, n)| *n)
                         .map(|n| {
                             move || {
-                                n.get().map(|n| {
+                                n.get().map(|(n, label)| {
                                     view! {
-                                        <Badge tone=Tone::Crit variant=BadgeVariant::Solid>
-                                            {n.to_string()}
-                                        </Badge>
+                                        <span role="img" aria-label=label>
+                                            <Badge tone=Tone::Crit variant=BadgeVariant::Solid>
+                                                {n.to_string()}
+                                            </Badge>
+                                        </span>
                                     }
                                 })
                             }

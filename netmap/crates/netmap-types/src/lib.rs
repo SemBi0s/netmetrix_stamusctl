@@ -535,6 +535,9 @@ pub struct AlertPage {
 pub struct AlertsSummary {
     pub by_status: BTreeMap<AlertStatus, u64>,
     pub by_kind: BTreeMap<AlertKind, u64>,
+    /// Alerts by status whose status last changed (`updated_at`) in the
+    /// last 7 days (ruling R31: the "Traitées 7 j" / "Acceptées 7 j" KPIs).
+    pub changed_7d: BTreeMap<AlertStatus, u64>,
     pub learning: LearningStatus,
 }
 
