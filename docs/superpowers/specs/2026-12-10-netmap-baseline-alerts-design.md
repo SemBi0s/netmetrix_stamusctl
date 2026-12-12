@@ -56,7 +56,7 @@ Alert kinds (all per internal host H; the user's list, my precise definitions):
 |---|---|---|
 | `new_host` ("Nouvelle machine") — *never-seen IP* | H appears for the first time (off by default for IPv6, whose temporary addresses change daily) | — |
 | `new_service` ("Nouveau port en écoute") — *never-seen port*, server side | H answers on (proto, port) for the first time (H is the flow's server/dst) | `tcp/445` |
-| `new_dst_port` ("Nouveau port contacté") — *never-seen port*, client side | H opens a flow to a (proto, port) it never used as client | `udp/123` |
+| `new_dst_port` ("Nouveau port contacté") — *never-seen port*, client side | H opens a flow to a (proto, port) it never used as client | `udp/123`. One open alert per host, listing its new ports (user decision 2026-12-12); a new port makes a `vue` alert `nouvelle` again |
 | `new_protocol` ("Nouveau protocole") — *never-seen protocol* | H uses an L7 `app_proto` (or, when none, an L4 protocol other than TCP/UDP, e.g. ICMP, GRE, ESP) it never used | `smb` |
 | `first_internet_out` ("Premier accès Internet") | H opens a flow to an Internet peer for the first time | — |
 | `first_internet_in` ("Première connexion depuis Internet") | an Internet peer opens a **successful** flow to H for the first time | — |
@@ -92,7 +92,7 @@ Port keys use the flow's server port (the main spec's "service port": `dst_port`
 - **Silence** (my call, tunable): 0 flows this hour while **every** one of the last ≥ 3 same-hour values had ≥ `silence_min_flows` (default 20). Silence for a (host, port) needs the host itself to be active this hour (otherwise only the host-level silence fires).
 - Volume checks also respect per-host learning.
 - Driven by **event time**, not wall clock: an hour is evaluated once the collector has ingested past its end plus the rollup grace window; evaluated hours are recorded (`baseline_hours_done`) so a restart neither skips nor repeats one. Hours older than 24 h when they become evaluable are learned without alerting (same rule as §6.2).
-- **Sensor outage**: an hour in which the whole `live` dataset has 0 flows (or the collector reported eve.json missing) is skipped — no silence alerts, and it does not enter the profiles.
+- **Sensor outage**: an hour in which the whole `live` dataset has 0 flows (or the collector reported eve.json missing) is skipped — no silence alerts, and it does not enter the profiles. Also skipped (final review): an hour with live flows in fewer than 50 of its minutes while the same hour of the day before had them in at least 50. When more than 10 % of the regular hosts (at least 3) would be silent in the same hour, that hour raises no silence and stays out of the profiles.
 
 ### 6.4 Alerts
 

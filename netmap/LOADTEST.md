@@ -304,6 +304,25 @@ this case, with the old generator (not comparable). Just over the 5 % target; it
 applies while the maintenance loop has days to archive (day roll, or after
 a back-fill). Peak RSS 575–601 MiB before, 593–614 MiB after.
 
+**After the final review (2026-12-12).** The collector took the store lock on
+every batch even with the baseline loaded and seeded, so it waited for an
+archive COPY twice per batch. It no longer does (b71d2a5). Re-measured from
+tail start with three binaries in rotated order, the template learned and
+seeded, no volume hour evaluated inside the window, new data set (2 146 640
+lines). Lines/s:
+
+| Machine speed | Before (8b0552e) | Feature, with the lock (a1c424f) | Lock removed (781575f) |
+|---|---|---|---|
+| slower | 25 457 / 25 910 / 26 347 / 25 545 | 22 186 / 23 940 / 24 150 / 23 828 / 24 406 (−8.2 %) | 24 743 / 24 145 / 25 473 / 25 736 (**−3.1 %**) |
+| faster | 37 150 / 35 764 | 33 452 (−8.2 %) | 36 913 (+1.3 %) |
+
+Within the 5 % target. The machine's speed changed during the series (all
+binaries went from about 85 s to 58 s a run), so means are compared only
+within one speed; the faster row has too few runs to conclude on its own.
+Every valid run is listed. One run of 781575f was void: the VM was suspended
+during it. Peak RSS 521–553 MiB before, 532–568 MiB after. The absolute
+numbers are not comparable with rounds 1 and 2.
+
 (iii) **Upgrade seeding of 7 days under live input.** A 7-day store
 (`--days 7 --seed 7`, 15 040 099 lines, 1 M flows/day) back-filled by the
 **before** binary (no baseline tables), then restarted on a copy of it with
