@@ -1270,6 +1270,151 @@ async fn fold_by_another_writer_leaves_no_empty_commit() {
         .unwrap();
 }
 
+// ------------------------- new_dst_port: one open alert per host (user decision 2026-12-12)
+
+fn dst_port_alerts(r: &Rig, host: &str) -> Vec<Alert> {
+    r.alerts_of(host)
+        .into_iter()
+        .filter(|a| a.kind == "new_dst_port")
+        .collect()
+}
+
+#[test]
+fn new_dst_ports_of_a_host_share_one_open_alert() {
+    let mut r = rig(PAST_LEARNING);
+    let now = r.now;
+    r.feed(&[flow(
+        "10.0.0.1",
+        "10.0.0.2",
+        1001,
+        true,
+        now - Duration::minutes(10),
+    )]);
+    // Another new port, later: appended to the open alert.
+    r.feed(&[flow(
+        "10.0.0.1",
+        "10.0.0.2",
+        1002,
+        true,
+        now - Duration::minutes(5),
+    )]);
+    let a = dst_port_alerts(&r, "10.0.0.1");
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert_eq!(a[0].key, "tcp/1001,tcp/1002");
+    assert_eq!(a[0].count, 2);
+    assert_eq!(a[0].evidence.len(), 2);
+    assert_eq!(a[0].evidence[0]["dst_port"], 1001);
+    assert_eq!(a[0].evidence[1]["dst_port"], 1002);
+    // Two more new ports in one batch, and a repeat of a listed one.
+    r.feed(&[
+        flow(
+            "10.0.0.1",
+            "10.0.0.2",
+            1004,
+            true,
+            now - Duration::minutes(2),
+        ),
+        flow(
+            "10.0.0.1",
+            "10.0.0.2",
+            1003,
+            true,
+            now - Duration::minutes(3),
+        ),
+        flow("10.0.0.1", "10.0.0.2", 1001, true, now),
+    ]);
+    let a = dst_port_alerts(&r, "10.0.0.1");
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert_eq!(a[0].key, "tcp/1001,tcp/1002,tcp/1003,tcp/1004");
+    assert_eq!(a[0].count, 5);
+    assert_eq!(a[0].evidence[0]["dst_port"], 1001);
+    // Latest: the repeat of 1001 at `now`.
+    assert_eq!(a[0].evidence[1]["dst_port"], 1001);
+    // Other kinds are unchanged: one new_service per served port.
+    let svc: Vec<Alert> = r
+        .alerts_of("10.0.0.2")
+        .into_iter()
+        .filter(|a| a.kind == "new_service")
+        .collect();
+    assert_eq!(svc.len(), 4);
+}
+
+#[test]
+fn first_new_dst_ports_in_one_batch_open_one_alert() {
+    let mut r = rig(PAST_LEARNING);
+    let now = r.now;
+    r.feed(&[
+        flow("10.0.0.1", "10.0.0.2", 2002, true, now),
+        flow(
+            "10.0.0.1",
+            "10.0.0.2",
+            2001,
+            true,
+            now - Duration::seconds(1),
+        ),
+        flow("10.0.0.2", "10.0.0.1", 2003, true, now),
+    ]);
+    let a = dst_port_alerts(&r, "10.0.0.1");
+    assert_eq!(a.len(), 1, "{a:?}");
+    // Ports in order of first sight.
+    assert_eq!(a[0].key, "tcp/2001,tcp/2002");
+    assert_eq!(a[0].count, 2);
+    // Another host has its own alert.
+    let b = dst_port_alerts(&r, "10.0.0.2");
+    assert_eq!(b.len(), 1, "{b:?}");
+    assert_eq!(b[0].key, "tcp/2003");
+}
+
+#[test]
+fn new_dst_port_after_traitee_opens_a_new_alert() {
+    let mut r = rig(PAST_LEARNING);
+    let now = r.now;
+    r.feed(&[flow(
+        "10.0.0.1",
+        "10.0.0.2",
+        3001,
+        true,
+        now - Duration::minutes(10),
+    )]);
+    r.store
+        .reader()
+        .unwrap()
+        .execute_batch("UPDATE baseline_alerts SET status = 'traitee'")
+        .unwrap();
+    r.feed(&[flow(
+        "10.0.0.1",
+        "10.0.0.2",
+        3002,
+        true,
+        now - Duration::minutes(5),
+    )]);
+    // A repeat of the handled port is not counted in the new alert.
+    r.feed(&[flow("10.0.0.1", "10.0.0.2", 3001, true, now)]);
+    let a = dst_port_alerts(&r, "10.0.0.1");
+    assert_eq!(a.len(), 2, "{a:?}");
+    assert_eq!(
+        (a[0].key.as_str(), a[0].status.as_str(), a[0].count),
+        ("tcp/3001", "traitee", 1)
+    );
+    assert_eq!(
+        (a[1].key.as_str(), a[1].status.as_str(), a[1].count),
+        ("tcp/3002", "nouvelle", 1)
+    );
+    // `vue` is still open: new ports are appended to it.
+    r.store
+        .reader()
+        .unwrap()
+        .execute_batch("UPDATE baseline_alerts SET status = 'vue' WHERE status = 'nouvelle'")
+        .unwrap();
+    r.feed(&[flow("10.0.0.1", "10.0.0.2", 3003, true, now)]);
+    let a = dst_port_alerts(&r, "10.0.0.1");
+    assert_eq!(a.len(), 2, "{a:?}");
+    assert_eq!(
+        (a[1].key.as_str(), a[1].status.as_str(), a[1].count),
+        ("tcp/3002,tcp/3003", "vue", 2)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_first_batch_retried_still_clears_the_flag() {
     // The first back-fill batch (which records BACKFILL_PENDING) fails and

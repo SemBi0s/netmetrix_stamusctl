@@ -1921,6 +1921,57 @@ mod baseline_api {
     }
 
     #[tokio::test]
+    async fn triage_of_a_dst_port_alert_covers_all_its_ports() {
+        // new_dst_port: one open alert per host, its key lists the ports.
+        let app = empty_app();
+        alert(
+            &app,
+            10,
+            HOST,
+            "new_dst_port",
+            "tcp/1001,tcp/1002",
+            "nouvelle",
+            t(10),
+            FLOW_EV,
+        );
+        alert(
+            &app,
+            11,
+            "10.0.0.3",
+            "new_dst_port",
+            "tcp/2001,udp/2002",
+            "vue",
+            t(10),
+            FLOW_EV,
+        );
+        for (h, k) in [
+            (HOST, "tcp/1001"),
+            (HOST, "tcp/1002"),
+            (HOST, "tcp/1003"),
+            ("10.0.0.3", "tcp/2001"),
+            ("10.0.0.3", "udp/2002"),
+        ] {
+            seen(&app, h, "dst_port", k, "alerted");
+        }
+        let (s, v) = send_json(&app, Method::POST, "/alerts/10/accept", json!({})).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(origin(&app, HOST, "dst_port", "tcp/1001"), "accepted");
+        assert_eq!(origin(&app, HOST, "dst_port", "tcp/1002"), "accepted");
+        // Not listed in the alert: unchanged.
+        assert_eq!(origin(&app, HOST, "dst_port", "tcp/1003"), "alerted");
+        let (s, v) = send_json(
+            &app,
+            Method::PATCH,
+            "/alerts/11",
+            json!({"status": "traitee"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(origin(&app, "10.0.0.3", "dst_port", "tcp/2001"), "learned");
+        assert_eq!(origin(&app, "10.0.0.3", "dst_port", "udp/2002"), "learned");
+    }
+
+    #[tokio::test]
     async fn accept_volume_alert_pushes_value_and_rebaselines() {
         let app = empty_app();
         let ev = r#"[{"hour":"2026-12-09T10:00:00Z","observed_bytes":2000,"observed_flows":20,"expected":"0–1 Ko","top_peers":[]}]"#;

@@ -250,6 +250,10 @@ fn seen_values(r: &SeenRow) -> [DbValue; 6] {
     ]
 }
 
+/// Separator of the ports listed in a `new_dst_port` alert's key
+/// (`tcp/8080,udp/5353`): keys never contain it.
+pub const PORT_LIST_SEP: &str = ",";
+
 /// Folds `baseline_alert_log` into `baseline_alerts`, set-based:
 /// - the open alert (`nouvelle` or `vue`) of each (host, kind, key) gets
 ///   `count += n`, `last_ts`, and evidence `[its first, latest]`;
@@ -257,10 +261,18 @@ fn seen_values(r: &SeenRow) -> [DbValue; 6] {
 ///   may open one (a first sight, or a recurring kind; ruling R14) and the
 ///   key is not `accepted`.
 ///
+/// `new_dst_port` (user decision 2026-12-12): at most one open alert per
+/// host, whose key lists its ports ([`PORT_LIST_SEP`], in order of first
+/// sight). A new port of a host with an open one is appended to it; a
+/// repeat of a listed port counts in it; a repeat of a port of a handled
+/// alert counts nowhere. Without an open one, the host's new ports of the
+/// fold open one alert listing them all.
+///
 /// Evidence is a JSON array of compact JSON objects separated by `,\n`:
 /// compact JSON never holds a raw newline, so the first element is found
 /// without a JSON parser (the json extension is not linked, R7).
 pub fn fold_alerts(tx: &Transaction, now: DateTime<Utc>) -> Result<()> {
+    let dst = kind_str(AlertKind::NewDstPort);
     tx.execute_batch(
         "CREATE OR REPLACE TEMP TABLE fold_alerts AS
          SELECT host, kind, key, any_value(seen_kind) AS seen_kind,
@@ -271,41 +283,104 @@ pub fn fold_alerts(tx: &Transaction, now: DateTime<Utc>) -> Result<()> {
          FROM baseline_alert_log GROUP BY host, kind, key",
     )
     .context("aggregating the alert log")?;
-    tx.execute(
-        "UPDATE baseline_alerts AS a SET
-           count = a.count + f.cnt,
-           last_ts = greatest(a.last_ts, f.last_at),
-           evidence = '[' || CASE WHEN strpos(a.evidence, ',' || chr(10)) > 0
+    // `[first element of a.evidence, f.ev]`.
+    const EVIDENCE: &str = "'[' || CASE WHEN strpos(a.evidence, ',' || chr(10)) > 0
                                   THEN substr(a.evidence, 2, strpos(a.evidence, ',' || chr(10)) - 2)
                                   ELSE substr(a.evidence, 2, length(a.evidence) - 2) END
-                      || ',' || chr(10) || f.ev || ']',
-           expected = coalesce(f.expected, a.expected),
-           updated_at = ?
-         FROM temp.fold_alerts AS f
-         WHERE a.host = f.host AND a.kind = f.kind AND a.key = f.key
-           AND a.status IN ('nouvelle', 'vue')",
+                      || ',' || chr(10) || f.ev || ']'";
+    const NOT_ACCEPTED: &str = "NOT EXISTS (SELECT 1 FROM baseline_seen AS b
+                           WHERE b.host = f.host AND b.kind = f.seen_kind AND b.key = f.key
+                             AND b.origin = 'accepted')";
+    tx.execute(
+        &format!(
+            "UPDATE baseline_alerts AS a SET
+               count = a.count + f.cnt,
+               last_ts = greatest(a.last_ts, f.last_at),
+               evidence = {EVIDENCE},
+               expected = coalesce(f.expected, a.expected),
+               updated_at = ?
+             FROM temp.fold_alerts AS f
+             WHERE a.host = f.host AND a.kind = f.kind AND a.key = f.key
+               AND a.status IN ('nouvelle', 'vue') AND f.kind <> '{dst}'"
+        ),
         params![crate::store::ts(now)],
     )
     .context("updating open baseline alerts")?;
+    // new_dst_port: the host's open alert (the oldest, should a store
+    // hold several) takes its listed ports' repeats and the new ports.
     tx.execute(
-        "INSERT INTO baseline_alerts
-           (id, host, kind, key, status, first_ts, last_ts, count, evidence, expected, updated_at)
-         SELECT nextval('baseline_alert_id'), f.host, f.kind, f.key, 'nouvelle', f.first_at, f.last_at,
-                f.cnt,
-                CASE WHEN f.cnt > 1 THEN '[' || f.first_ev || ',' || chr(10) || f.ev || ']'
-                     ELSE '[' || f.first_ev || ']' END,
-                f.expected, ?
-         FROM temp.fold_alerts AS f
-         WHERE f.may_open
-           AND NOT EXISTS (SELECT 1 FROM baseline_alerts AS a
-                           WHERE a.host = f.host AND a.kind = f.kind AND a.key = f.key
-                             AND a.status IN ('nouvelle', 'vue'))
-           AND NOT EXISTS (SELECT 1 FROM baseline_seen AS b
-                           WHERE b.host = f.host AND b.kind = f.seen_kind AND b.key = f.key
-                             AND b.origin = 'accepted')",
+        &format!(
+            "UPDATE baseline_alerts AS a SET
+               count = a.count + f.cnt,
+               last_ts = greatest(a.last_ts, f.last_at),
+               evidence = {EVIDENCE},
+               key = CASE WHEN f.added IS NULL THEN a.key
+                          ELSE a.key || '{PORT_LIST_SEP}' || f.added END,
+               updated_at = ?
+             FROM (SELECT o.id, sum(f.cnt)::UBIGINT AS cnt, max(f.last_at) AS last_at,
+                          arg_max(f.ev, f.last_at) AS ev,
+                          string_agg(f.key, '{PORT_LIST_SEP}' ORDER BY f.first_at, f.key)
+                            FILTER (WHERE NOT list_contains(o.ports, f.key)) AS added
+                   FROM temp.fold_alerts AS f
+                   JOIN (SELECT host, min(id) AS id,
+                                string_split(arg_min(key, id), '{PORT_LIST_SEP}') AS ports
+                         FROM baseline_alerts
+                         WHERE kind = '{dst}' AND status IN ('nouvelle', 'vue')
+                         GROUP BY host) AS o ON o.host = f.host
+                   WHERE f.kind = '{dst}'
+                     AND (list_contains(o.ports, f.key) OR (f.may_open AND {NOT_ACCEPTED}))
+                   GROUP BY o.id) AS f
+             WHERE a.id = f.id"
+        ),
+        params![crate::store::ts(now)],
+    )
+    .context("updating open new_dst_port alerts")?;
+    tx.execute(
+        &format!(
+            "INSERT INTO baseline_alerts
+               (id, host, kind, key, status, first_ts, last_ts, count, evidence, expected, updated_at)
+             SELECT nextval('baseline_alert_id'), f.host, f.kind, f.key, 'nouvelle', f.first_at, f.last_at,
+                    f.cnt,
+                    CASE WHEN f.cnt > 1 THEN '[' || f.first_ev || ',' || chr(10) || f.ev || ']'
+                         ELSE '[' || f.first_ev || ']' END,
+                    f.expected, ?
+             FROM temp.fold_alerts AS f
+             WHERE f.may_open AND f.kind <> '{dst}'
+               AND NOT EXISTS (SELECT 1 FROM baseline_alerts AS a
+                               WHERE a.host = f.host AND a.kind = f.kind AND a.key = f.key
+                                 AND a.status IN ('nouvelle', 'vue'))
+               AND {NOT_ACCEPTED}"
+        ),
         params![crate::store::ts(now)],
     )
     .context("inserting baseline alerts")?;
+    // new_dst_port without an open alert: one alert per host for its new
+    // ports of this fold.
+    tx.execute(
+        &format!(
+            "INSERT INTO baseline_alerts
+               (id, host, kind, key, status, first_ts, last_ts, count, evidence, expected, updated_at)
+             SELECT nextval('baseline_alert_id'), host, kind, key, 'nouvelle', first_at, last_at, cnt,
+                    CASE WHEN cnt > 1 THEN '[' || first_ev || ',' || chr(10) || ev || ']'
+                         ELSE '[' || first_ev || ']' END,
+                    NULL, ?
+             FROM (SELECT f.host, f.kind,
+                          string_agg(f.key, '{PORT_LIST_SEP}' ORDER BY f.first_at, f.key) AS key,
+                          min(f.first_at) AS first_at, max(f.last_at) AS last_at,
+                          sum(f.cnt)::UBIGINT AS cnt,
+                          arg_min(f.first_ev, f.first_at) AS first_ev,
+                          arg_max(f.ev, f.last_at) AS ev
+                   FROM temp.fold_alerts AS f
+                   WHERE f.may_open AND f.kind = '{dst}'
+                     AND NOT EXISTS (SELECT 1 FROM baseline_alerts AS a
+                                     WHERE a.host = f.host AND a.kind = f.kind
+                                       AND a.status IN ('nouvelle', 'vue'))
+                     AND {NOT_ACCEPTED}
+                   GROUP BY f.host, f.kind)"
+        ),
+        params![crate::store::ts(now)],
+    )
+    .context("inserting new_dst_port alerts")?;
     tx.execute_batch("DELETE FROM baseline_alert_log; DROP TABLE temp.fold_alerts;")
         .context("clearing the alert log")?;
     Ok(())

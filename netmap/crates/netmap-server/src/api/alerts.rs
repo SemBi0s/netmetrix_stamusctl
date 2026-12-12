@@ -10,8 +10,9 @@
 //!   back to `vue` (409: it could become a second open alert of its key).
 //! - Ruling R14: for the novelty kinds, `traitee` moves the key's
 //!   `baseline_seen` origin to `learned` and `accept` to `accepted`, in the
-//!   same transaction; `port_scan` and the volume kinds change status only,
-//!   except that accepting a volume alert first calls
+//!   same transaction (for `new_dst_port`, every port its key lists);
+//!   `port_scan` and the volume kinds change status only, except that
+//!   accepting a volume alert first calls
 //!   [`volume::accept_value`] (rulings R2, R19, R21). The API never inserts
 //!   `baseline_seen` rows (the collector appends keys it believes absent):
 //!   a key forgotten meanwhile is left absent.
@@ -38,7 +39,7 @@ use super::error::ApiError;
 use super::extract::{JsonBody, JsonContentType, P, Q};
 use super::{AppState, with_store};
 use crate::baseline::rules::ObsKind;
-use crate::baseline::store::{LEARNED_HOUR_PREFIX, kind_str};
+use crate::baseline::store::{LEARNED_HOUR_PREFIX, PORT_LIST_SEP, kind_str};
 use crate::baseline::{seed, volume};
 use crate::net::{ip_text, parse_ip};
 use crate::query::{from_micros, ip_val, parse_instant, ts};
@@ -528,13 +529,19 @@ pub fn triage(
         Action::Accept => Some(("accepted", "")),
     };
     if let Some((origin, guard)) = origin {
+        // A new_dst_port alert lists its ports: each one moves.
         tx.execute(
             &format!(
                 "UPDATE baseline_seen AS b SET origin = ?
-                 FROM (SELECT host, key, {} AS seen_kind
+                 FROM (SELECT host,
+                              unnest(CASE WHEN kind = '{dst}' THEN string_split(key, '{sep}')
+                                          ELSE [key] END) AS key,
+                              {} AS seen_kind
                        FROM baseline_alerts WHERE id IN ({list})) AS a
                  WHERE b.host = a.host AND b.kind = a.seen_kind AND b.key = a.key {guard}",
-                seen_kind_sql("kind")
+                seen_kind_sql("kind"),
+                dst = kind_str(AlertKind::NewDstPort),
+                sep = PORT_LIST_SEP,
             ),
             [origin],
         )

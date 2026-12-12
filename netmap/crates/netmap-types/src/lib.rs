@@ -561,7 +561,9 @@ pub struct Alert {
     /// The internal host, as IP text.
     pub host: String,
     pub kind: AlertKind,
-    /// `tcp/445`, `smb`, … (empty for host-level kinds).
+    /// `tcp/445`, `smb`, … (empty for host-level kinds). `new_dst_port`
+    /// keeps one open alert per host: its key lists the host's new ports,
+    /// comma-separated, in order of first sight (`tcp/8080,udp/5353`).
     pub key: String,
     pub status: AlertStatus,
     pub first_ts: DateTime<Utc>,

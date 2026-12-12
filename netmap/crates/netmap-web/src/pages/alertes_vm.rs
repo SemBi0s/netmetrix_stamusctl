@@ -268,7 +268,11 @@ pub fn host_alerts_html(p: &AlertPage, ip: &str, st: &ViewState) -> String {
         );
         badge(&mut h, kind_tone(a.kind), kind_label(a.kind), false);
         if !a.key.is_empty() {
-            let _ = write!(h, "<span class=\"mono\">{}</span>", esc(&a.key));
+            let _ = write!(
+                h,
+                "<span class=\"mono\">{}</span>",
+                esc(&key_text(a, false))
+            );
         }
         let _ = write!(
             h,
@@ -363,6 +367,27 @@ pub struct Row {
     pub status_tone: Tone,
 }
 
+/// Ports a short key shows before "(+n)".
+const KEY_PORTS_SHOWN: usize = 3;
+
+/// The key as text: a `new_dst_port` alert lists its ports (comma-separated
+/// on the wire), all of them when `full`, else the first
+/// [`KEY_PORTS_SHOWN`] and how many more; empty for host-level kinds.
+pub fn key_text(a: &Alert, full: bool) -> String {
+    if a.kind != AlertKind::NewDstPort {
+        return a.key.clone();
+    }
+    let ports: Vec<&str> = a.key.split(',').filter(|p| !p.is_empty()).collect();
+    if full || ports.len() <= KEY_PORTS_SHOWN {
+        return ports.join(", ");
+    }
+    format!(
+        "{} (+{})",
+        ports[..KEY_PORTS_SHOWN].join(", "),
+        ports.len() - KEY_PORTS_SHOWN
+    )
+}
+
 /// Table rows, newest last occurrence first (ties: newest id).
 pub fn rows(p: &AlertPage, now: DateTime<Utc>) -> Vec<Row> {
     let mut items: Vec<&Alert> = p.items.iter().collect();
@@ -380,7 +405,7 @@ pub fn rows(p: &AlertPage, now: DateTime<Utc>) -> Vec<Row> {
             key: if a.key.is_empty() {
                 "—".into()
             } else {
-                a.key.clone()
+                key_text(a, false)
             },
             count: fmt_count(a.count),
             status: status_label(a.status),
@@ -501,9 +526,18 @@ pub fn panel_html(a: &Alert, st: &ViewState) -> String {
         }
     }
     h.push_str("</dd>");
-    let key = if a.key.is_empty() { "—" } else { &a.key };
+    let key = if a.key.is_empty() {
+        "—".to_string()
+    } else {
+        key_text(a, true)
+    };
+    let key_label = if a.kind == AlertKind::NewDstPort {
+        "Ports"
+    } else {
+        "Clé"
+    };
     for (k, v) in [
-        ("Clé", key.to_string()),
+        (key_label, key),
         ("Première occurrence", fmt_time_local(a.first_ts)),
         ("Dernière occurrence", fmt_time_local(a.last_ts)),
         ("Occurrences", fmt_count(a.count)),
@@ -965,6 +999,38 @@ mod tests {
         assert_eq!(r[2].key, "—", "host-level kinds have no key");
         assert_eq!(r[2].status, "Traitée");
         assert_eq!(r[2].ago, "il y a 1 h 35 min");
+    }
+
+    #[test]
+    fn dst_port_alert_lists_its_ports() {
+        let mut a = alert(3, AlertKind::NewDstPort, t(11, 0), vec![]);
+        a.key = "tcp/8080,udp/5353,tcp/22,tcp/3000,tcp/9000".into();
+        let page = AlertPage {
+            items: vec![a.clone()],
+            next_cursor: None,
+        };
+        // Table and host card: the first three, then how many more.
+        assert_eq!(
+            rows(&page, t(11, 5))[0].key,
+            "tcp/8080, udp/5353, tcp/22 (+2)"
+        );
+        assert!(
+            host_alerts_html(&page, "10.0.0.5", &ViewState::default())
+                .contains("tcp/8080, udp/5353, tcp/22 (+2)")
+        );
+        // Panel: all of them, under « Ports ».
+        let h = panel_html(&a, &ViewState::default());
+        assert!(h.contains("<dt>Ports</dt>"), "{h}");
+        assert!(h.contains("tcp/8080, udp/5353, tcp/22, tcp/3000, tcp/9000"));
+        // Up to three: all shown; other kinds keep « Clé ».
+        a.key = "tcp/8080,udp/5353".into();
+        let page = AlertPage {
+            items: vec![a],
+            next_cursor: None,
+        };
+        assert_eq!(rows(&page, t(11, 5))[0].key, "tcp/8080, udp/5353");
+        let b = alert(4, AlertKind::NewService, t(11, 0), vec![]);
+        assert!(panel_html(&b, &ViewState::default()).contains("<dt>Clé</dt>"));
     }
 
     fn summary(by_status: &[(AlertStatus, u64)]) -> Summary {
