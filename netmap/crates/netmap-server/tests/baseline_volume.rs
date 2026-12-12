@@ -139,6 +139,21 @@ impl Rig {
         .unwrap();
     }
 
+    /// `host_1m` rows of `host` for minutes `0..n` of hour `h` (the minute
+    /// coverage the outage gate reads; without any row the hour counts as
+    /// covered).
+    fn minutes(&self, h: DateTime<Utc>, host: &str, n: i64) {
+        let c = self.conn();
+        let day = h.date_naive().to_string();
+        for m in 0..n {
+            c.execute(
+                "INSERT INTO host_1m VALUES ('live', ?::TIMESTAMPTZ, ?::DATE, ?::UHUGEINT, 100, 100, 1, 1)",
+                duckdb::params![rfc(h + Duration::minutes(m)), day, ip(host).to_string()],
+            )
+            .unwrap();
+        }
+    }
+
     /// Evaluates everything ready, the collector caught up to `through`.
     fn eval(&self, s: &BaselineSettings, through: DateTime<Utc>, now: DateTime<Utc>) -> usize {
         evaluate_ready_hours(&mut self.conn(), s, through, now).unwrap()
@@ -740,4 +755,148 @@ fn hour_failing_three_times_is_given_up() {
     }
     assert!(steps.contains(&HourStep::Evaluated(at(3, 10))), "{steps:?}");
     assert_eq!(r.profile(A, "", 10).unwrap().1, [30]);
+}
+
+#[test]
+fn retention_forgets_nothing_while_seeding_runs() {
+    // Seeding goes oldest day first and refreshes `last_seen` late: a host
+    // seeded so far looks long unseen until it ends (T5.1).
+    let r = rig_with(false, 72);
+    let now = at(20, 0);
+    let c = r.conn();
+    let old = rfc(now - Duration::days(91));
+    c.execute(
+        "INSERT INTO baseline_alerts VALUES (1, 1, 'volume_spike', '', 'traitee',
+           ?::TIMESTAMPTZ, ?::TIMESTAMPTZ, 1, '[{}]', NULL, ?::TIMESTAMPTZ)",
+        duckdb::params![&old, &old, &old],
+    )
+    .unwrap();
+    c.execute_batch(&format!(
+        "UPDATE baseline_seen SET last_seen = '{old}' WHERE host = {a};",
+        a = ip(A)
+    ))
+    .unwrap();
+    let (alerts, hosts) = baseline_retention(&mut r.conn(), &settings(), now).unwrap();
+    // Alerts still expire; no host is forgotten.
+    assert_eq!((alerts, hosts), (1, 0));
+    assert_eq!(
+        r.sql(&format!(
+            "SELECT count(*) FROM baseline_seen WHERE host = {}",
+            ip(A)
+        )),
+        2
+    );
+    // Once seeding is done, the same host is forgotten.
+    meta_set(&r.conn(), "seed_state", "done").unwrap();
+    let (_, hosts) = baseline_retention(&mut r.conn(), &settings(), now).unwrap();
+    assert_eq!(hosts, 1);
+}
+
+#[test]
+fn hour_with_few_live_minutes_is_an_outage() {
+    // Suricata stopped at 10:03 with eve.json left in place: the hour holds
+    // flows for 4 minutes only, while 09:00 had them in every minute. No
+    // silence, nothing enters the profiles.
+    let r = rig();
+    regular(&r, 10, 50, MB);
+    r.minutes(at(4, 9), C, 60);
+    r.traffic(at(4, 10), C, EXT, 443, 30, MB);
+    r.minutes(at(4, 10), C, 4);
+    r.traffic(at(4, 11), C, EXT, 443, 30, MB);
+    r.minutes(at(4, 11), C, 60);
+    r.eval_after(at(4, 11));
+    assert!(r.alerts().is_empty(), "{:?}", r.alerts());
+    assert_eq!(r.profile(A, "", 10).unwrap().1, [50, 50, 50]);
+    assert!(r.profile(C, "", 10).is_none());
+    assert_eq!(
+        r.sql("SELECT count(*) FROM baseline_hours_done WHERE hour = '2026-11-04T10:00:00Z'::TIMESTAMPTZ"),
+        1
+    );
+    assert_eq!(r.profile(C, "", 11).unwrap().1, [30]);
+}
+
+#[test]
+fn hour_with_fifty_live_minutes_is_evaluated() {
+    let r = rig();
+    regular(&r, 10, 50, MB);
+    r.minutes(at(4, 9), C, 60);
+    r.traffic(at(4, 10), C, EXT, 443, 30, MB);
+    r.minutes(at(4, 10), C, 50);
+    r.eval_after(at(4, 10));
+    let alerts = r.alerts();
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert_eq!(
+        (alerts[0].host, alerts[0].kind.as_str()),
+        (ip(A), "volume_silence")
+    );
+}
+
+#[test]
+fn quiet_network_hour_with_few_minutes_is_evaluated() {
+    // No hour of the day before filled 50 minutes: a quiet network, not an
+    // outage. The hour is evaluated.
+    let r = rig();
+    regular(&r, 10, 50, MB);
+    r.minutes(at(4, 9), C, 20);
+    r.traffic(at(4, 10), C, EXT, 443, 30, MB);
+    r.minutes(at(4, 10), C, 4);
+    r.eval_after(at(4, 10));
+    let alerts = r.alerts();
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert_eq!(
+        (alerts[0].host, alerts[0].kind.as_str()),
+        (ip(A), "volume_silence")
+    );
+}
+
+/// 20 more known hosts, each talking 50 flows at 10:00 on days 1–3.
+fn twenty_regular_hosts(r: &Rig) -> Vec<String> {
+    let c = r.conn();
+    let hosts: Vec<String> = (1..=20).map(|i| format!("10.0.1.{i}")).collect();
+    for h in &hosts {
+        know(&c, h, "host", "", at(1, 0) - Duration::days(30));
+        for d in 1..=3 {
+            r.traffic(at(d, 10), h, EXT, 443, 50, MB);
+        }
+    }
+    hosts
+}
+
+#[test]
+fn mass_silence_raises_nothing() {
+    // 3 of the 20 profiled hosts silent in the same hour (more than 10 %):
+    // a partial sensor outage, not 3 hosts going quiet. No silence alert,
+    // and the hour stays out of the profiles.
+    let r = rig();
+    let hosts = twenty_regular_hosts(&r);
+    for h in &hosts[3..] {
+        r.traffic(at(4, 10), h, EXT, 443, 50, MB);
+    }
+    r.eval_after(at(4, 10));
+    assert!(r.alerts().is_empty(), "{:?}", r.alerts());
+    assert_eq!(r.profile(&hosts[0], "", 10).unwrap().1, [50, 50, 50]);
+    assert_eq!(r.profile(&hosts[5], "", 10).unwrap().1, [50, 50, 50]);
+    assert_eq!(
+        r.sql("SELECT count(*) FROM baseline_hours_done WHERE hour = '2026-11-04T10:00:00Z'::TIMESTAMPTZ"),
+        1
+    );
+}
+
+#[test]
+fn a_few_silent_hosts_still_alert() {
+    // 2 of 20 (10 %, not more): both alert.
+    let r = rig();
+    let hosts = twenty_regular_hosts(&r);
+    for h in &hosts[2..] {
+        r.traffic(at(4, 10), h, EXT, 443, 50, MB);
+    }
+    r.eval_after(at(4, 10));
+    let mut silent: Vec<u128> = r
+        .alerts()
+        .into_iter()
+        .filter(|a| a.kind == "volume_silence")
+        .map(|a| a.host)
+        .collect();
+    silent.sort_unstable();
+    assert_eq!(silent, [ip(&hosts[0]), ip(&hosts[1])]);
 }

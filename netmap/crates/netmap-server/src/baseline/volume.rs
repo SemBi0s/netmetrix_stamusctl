@@ -21,10 +21,21 @@
 //! the alert is accepted ([`accept_value`]); a value seen while not alerting
 //! (learning, an hour older than 24 h, a disabled kind) enters it.
 //!
-//! **Outage**: an hour without any live flow, or overlapping an interval
-//! during which `eve.json` was missing (`baseline_eve_missing`, written by
-//! the collector, kept across restarts; ruling R22), is marked done and
-//! skipped: no silence, nothing enters the profiles.
+//! **Outage**: an hour without any live flow, with live flows in fewer
+//! than [`MIN_COVERED_MINUTES`] of its minutes while an hour of the
+//! [`COVERAGE_REFERENCE`] before it had them in at least as many (Suricata
+//! stopped or restarted while `eve.json` stayed in place, on a network busy
+//! enough to fill its minutes; read from `host_1m`), or
+//! overlapping an interval during which `eve.json` was missing
+//! (`baseline_eve_missing`, written by the collector, kept across
+//! restarts; ruling R22), is marked done and skipped: no silence, nothing
+//! enters the profiles.
+//!
+//! **Mass silence**: when more than [`MASS_SILENCE_PCT`] % of the regular
+//! hosts (those whose history allows a silence), and at least
+//! [`MASS_SILENCE_MIN_HOSTS`], would be silent in the same hour, the
+//! sensor lost part of the traffic: no silence is raised and the hour
+//! stays out of the profiles (logged).
 //!
 //! **Accept** ([`accept_value`], ruling R21): the alert's values enter the
 //! history and a [`REBASELINE`] window opens for its (host, key): every
@@ -63,6 +74,26 @@ pub const HOUR_GRACE: Duration = Duration::minutes(10);
 pub const REBASELINE: Duration = Duration::hours(24);
 /// Values kept per (host, key, hour of day): about two weeks.
 pub const HISTORY: usize = 14;
+
+/// An hour whose live flows fall in fewer of its minutes than this is a
+/// partial outage, when an hour of the [`COVERAGE_REFERENCE`] before it
+/// reached it (a quiet network, whose minutes are never all busy, is not
+/// judged by this). Nor is an hour without any `host_1m` row (minute
+/// rollups already dropped by retention).
+pub const MIN_COVERED_MINUTES: i64 = 50;
+/// How far back [`MIN_COVERED_MINUTES`] looks for a well-covered hour.
+pub const COVERAGE_REFERENCE: Duration = Duration::hours(24);
+/// Silent regular hosts in one hour, in percent of them, above which the
+/// hour raises no silence (a partial sensor outage)…
+pub const MASS_SILENCE_PCT: usize = 10;
+/// …provided at least this many are silent (on a small network one or
+/// two silent hosts still alert).
+pub const MASS_SILENCE_MIN_HOSTS: usize = 3;
+
+/// `silent` of `regular` hosts silent in one hour is a mass silence.
+pub fn mass_silence(silent: usize, regular: usize) -> bool {
+    silent >= MASS_SILENCE_MIN_HOSTS && silent * 100 > regular * MASS_SILENCE_PCT
+}
 
 /// Ready hours looked at per transaction: bounds the lock time of a long
 /// run of outage hours (or of the first run on an older install).
@@ -252,7 +283,9 @@ fn ready_window(
     )))
 }
 
-/// The oldest hour of `[from, to]` not done that holds a live flow.
+/// The oldest hour of `[from, to]` not done that holds live flows in at
+/// least [`MIN_COVERED_MINUTES`] of its minutes. Hours with live flows in
+/// fewer are partial outages (logged; the caller marks them done).
 fn next_hour_with_flows(
     tx: &Transaction,
     dir: &std::path::Path,
@@ -268,23 +301,68 @@ fn next_hour_with_flows(
         to.date_naive(),
     )?;
     p.extend([ts(from), ts(to), ts(from), ts(to)]);
-    let h: Option<i64> = tx
-        .query_row(
-            &format!(
-                "SELECT min(epoch(bucket))::BIGINT FROM ({sql}) AS s
-                 WHERE bucket >= ? AND bucket <= ? AND flows_out > 0
-                   -- eve.json missing during part of the hour: an outage (R22)
-                   AND NOT EXISTS (SELECT 1 FROM baseline_eve_missing AS m
-                                   WHERE m.start_ts < bucket + INTERVAL 1 HOUR
-                                     AND coalesce(m.end_ts, 'infinity'::TIMESTAMPTZ) > bucket)
-                   AND bucket NOT IN (SELECT hour FROM baseline_hours_done
-                                      WHERE hour >= ? AND hour <= ?)"
-            ),
-            duckdb::params_from_iter(p),
-            |r| r.get(0),
-        )
+    let hours: Vec<i64> = tx
+        .prepare(&format!(
+            "SELECT DISTINCT epoch(bucket)::BIGINT FROM ({sql}) AS s
+             WHERE bucket >= ? AND bucket <= ? AND flows_out > 0
+               -- eve.json missing during part of the hour: an outage (R22)
+               AND NOT EXISTS (SELECT 1 FROM baseline_eve_missing AS m
+                               WHERE m.start_ts < bucket + INTERVAL 1 HOUR
+                                 AND coalesce(m.end_ts, 'infinity'::TIMESTAMPTZ) > bucket)
+               AND bucket NOT IN (SELECT hour FROM baseline_hours_done
+                                  WHERE hour >= ? AND hour <= ?)
+             ORDER BY 1"
+        ))?
+        .query_map(duckdb::params_from_iter(p), |r| r.get(0))?
+        .collect::<duckdb::Result<_>>()
         .context("finding the next hour with live flows")?;
-    Ok(h.and_then(|s| Utc.timestamp_opt(s, 0).single()))
+    for s in hours {
+        let Some(h) = Utc.timestamp_opt(s, 0).single() else {
+            continue;
+        };
+        let minutes = max_live_minutes(tx, dir, h, h + Duration::hours(1))?;
+        if minutes == 0 || minutes >= MIN_COVERED_MINUTES {
+            return Ok(Some(h));
+        }
+        // Rare on a busy network; a quiet one has small minute tables.
+        let reference = max_live_minutes(tx, dir, h - COVERAGE_REFERENCE, h)?;
+        if reference < MIN_COVERED_MINUTES {
+            return Ok(Some(h));
+        }
+        tracing::info!(hour = %h, minutes, reference,
+            "volume hour with live flows in few minutes: skipped as an outage");
+    }
+    Ok(None)
+}
+
+/// The most minutes holding live flows (`host_1m` buckets) of any hour in
+/// `[from, to)`; 0 without any.
+fn max_live_minutes(
+    tx: &Transaction,
+    dir: &std::path::Path,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<i64> {
+    let last = to - Duration::seconds(1);
+    let (sql, mut p) = crate::store::scan_sql(
+        tx,
+        dir,
+        "host_1m",
+        "live",
+        from.date_naive(),
+        last.date_naive(),
+    )?;
+    p.extend([ts(from), ts(to)]);
+    tx.query_row(
+        &format!(
+            "SELECT coalesce(max(n), 0)
+             FROM (SELECT epoch(bucket)::BIGINT // 3600 AS hr, count(DISTINCT bucket) AS n
+                   FROM ({sql}) AS s WHERE bucket >= ? AND bucket < ? GROUP BY 1)"
+        ),
+        duckdb::params_from_iter(p),
+        |r| r.get(0),
+    )
+    .context("counting the live minutes of an hour")
 }
 
 /// The directory holding `netmap.duckdb` (archive parts are relative to it).
@@ -479,6 +557,22 @@ fn evaluate_hour(
         rebaseline.insert(r?);
     }
 
+    // Mass silence: a partial sensor outage, not that many hosts going quiet.
+    let (mut regular, mut quiet) = (0, 0);
+    for (key, hist) in &current {
+        if key.1.is_empty() && silence(0, &hist.flows, s.silence_min_flows) {
+            regular += 1;
+            if observed.get(key).is_none_or(|&(_, f)| f == 0) {
+                quiet += 1;
+            }
+        }
+    }
+    let mass = mass_silence(quiet, regular);
+    if mass {
+        tracing::warn!(hour = %h, silent = quiet, regular,
+            "volume hour with many silent hosts: no silence raised, kept out of the profiles");
+    }
+
     let keys: BTreeSet<Key> = observed.keys().chain(current.keys()).cloned().collect();
     let mut alerts = Vec::new();
     for key in keys {
@@ -508,8 +602,9 @@ fn evaluate_hour(
         let host_active = observed
             .get(&(key.0, String::new()))
             .is_some_and(|&(_, f)| f > 0);
-        let silent =
-            silence(flows, &hist.flows, s.silence_min_flows) && (key.1.is_empty() || host_active);
+        let silent = !mass
+            && silence(flows, &hist.flows, s.silence_min_flows)
+            && (key.1.is_empty() || host_active);
         let found = if let Some((lo, hi)) = by_bytes {
             Some((AlertKind::VolumeSpike, bytes_range(lo, hi)))
         } else if let Some((lo, hi)) = by_flows {
@@ -560,7 +655,9 @@ fn evaluate_hour(
             _ => hist.push(bytes, flows),
         }
     }
-    write_hour_profiles(tx, hod, &current)?;
+    if !mass {
+        write_hour_profiles(tx, hod, &current)?;
+    }
     if !alerts.is_empty() {
         log_alerts(tx, &alerts)?;
         fold_alerts(tx, now)?;
@@ -797,6 +894,9 @@ fn push_value(
 /// older than `alert_retention_days` are deleted; a host whose `last_seen`
 /// is older than `baseline_forget_days` is forgotten (all its
 /// `baseline_seen` keys and volume profiles), so it would be new again.
+/// Nothing is forgotten while seeding runs: it writes the oldest days
+/// first and moves `last_seen` forward late, so the hosts it has seeded so
+/// far look long unseen until it ends.
 /// Returns (alerts deleted, hosts forgotten).
 pub fn baseline_retention(
     conn: &mut Connection,
@@ -810,18 +910,22 @@ pub fn baseline_retention(
         "DELETE FROM baseline_alerts WHERE last_ts < ?",
         [&alerts_before],
     )?;
-    tx.execute_batch("CREATE OR REPLACE TEMP TABLE forget_hosts (host UHUGEINT)")?;
-    let hosts = tx.execute(
-        "INSERT INTO temp.forget_hosts
-         SELECT host FROM baseline_seen WHERE kind = 'host' AND last_seen < ?",
-        [&seen_before],
-    )?;
-    tx.execute_batch(
-        "DELETE FROM baseline_volume WHERE host IN (SELECT host FROM temp.forget_hosts);
-         DELETE FROM baseline_seen WHERE host IN (SELECT host FROM temp.forget_hosts);
-         DELETE FROM baseline_rebaseline WHERE host IN (SELECT host FROM temp.forget_hosts);
-         DROP TABLE temp.forget_hosts;",
-    )?;
+    let seeded = bstore::meta_get(&tx, SEED_STATE)?.as_deref() == Some("done");
+    let mut hosts = 0;
+    if seeded {
+        tx.execute_batch("CREATE OR REPLACE TEMP TABLE forget_hosts (host UHUGEINT)")?;
+        hosts = tx.execute(
+            "INSERT INTO temp.forget_hosts
+             SELECT host FROM baseline_seen WHERE kind = 'host' AND last_seen < ?",
+            [&seen_before],
+        )?;
+        tx.execute_batch(
+            "DELETE FROM baseline_volume WHERE host IN (SELECT host FROM temp.forget_hosts);
+             DELETE FROM baseline_seen WHERE host IN (SELECT host FROM temp.forget_hosts);
+             DELETE FROM baseline_rebaseline WHERE host IN (SELECT host FROM temp.forget_hosts);
+             DROP TABLE temp.forget_hosts;",
+        )?;
+    }
     // Expired rebaseline windows; closed eve.json-missing intervals of
     // hours long evaluated.
     tx.execute(
@@ -849,6 +953,16 @@ mod tests {
         assert_eq!(s.bytes, (6..20).collect::<Vec<_>>());
         assert_eq!(s.flows.len(), HISTORY);
         assert_eq!(s.flows[0], 12);
+    }
+
+    #[test]
+    fn mass_silence_needs_more_than_10_percent_and_3_hosts() {
+        assert!(!mass_silence(1, 1));
+        assert!(!mass_silence(2, 2));
+        assert!(!mass_silence(2, 20));
+        assert!(mass_silence(3, 20));
+        assert!(!mass_silence(3, 30));
+        assert!(mass_silence(4, 30));
     }
 
     #[test]
