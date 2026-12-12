@@ -748,6 +748,8 @@ struct State {
     learn_only: bool,
     /// `BACKFILL_PENDING` is committed in the store.
     backfill_marked: bool,
+    /// When [`prepare_baseline`] last took the store lock.
+    seed_checked: Option<Instant>,
     /// Last open error logged, to log each distinct one once.
     open_err: Option<String>,
     /// Whether `eve.json` was missing at the last transition recorded in
@@ -849,6 +851,7 @@ async fn initial_state(cfg: &CollectorConfig, sh: &Arc<Shared>, start: Option<St
         baseline: None,
         learn_only,
         backfill_marked,
+        seed_checked: None,
         open_err: None,
         eve_missing: None,
     }
@@ -876,8 +879,39 @@ fn note_eve(st: &mut State, sh: &Shared, present: bool) {
     }
 }
 
+/// While seeding runs, its end is looked for at most this often.
+const SEED_POLL: Duration = Duration::from_secs(5);
+
+/// Whether a batch must take the store lock to prepare the baseline: to
+/// load it, or while seeding runs to look for its end (at most every
+/// [`SEED_POLL`]). Never once loaded and seeded, so parsing a batch never
+/// waits for another writer (an archive COPY) before its own write.
+fn baseline_prep_due(
+    loaded: bool,
+    seeded: bool,
+    last_check: Option<Instant>,
+    now: Instant,
+) -> bool {
+    match (loaded, seeded) {
+        (false, _) => true,
+        (true, true) => false,
+        (true, false) => last_check.is_none_or(|t| now.duration_since(t) >= SEED_POLL),
+    }
+}
+
 /// Loads the novelty state if needed, and notices the end of seeding.
 fn prepare_baseline(st: &mut State, sh: &Shared) {
+    let now = Instant::now();
+    let b = st.baseline.as_ref();
+    if !baseline_prep_due(
+        b.is_some(),
+        b.is_some_and(BaselineState::seeded),
+        st.seed_checked,
+        now,
+    ) {
+        return;
+    }
+    st.seed_checked = Some(now);
     let store = lock(&sh.store);
     match &mut st.baseline {
         Some(b) if b.seeded() => {}
@@ -1074,9 +1108,6 @@ fn tick(st: &mut State, sh: &Shared) -> Tick {
     if !committed(st, batch, newest_live, res, sh) {
         return Tick::Retry;
     }
-    if let Some(m) = backfill_pending {
-        st.backfill_marked = m;
-    }
     if at_eof {
         st.learn_only = false;
         st.backfill_marked = false;
@@ -1151,6 +1182,11 @@ fn committed(
             if let Some(b) = st.baseline.as_mut() {
                 b.on_committed(&batch.baseline);
             }
+            // Also when a failed batch is retried (`commit`): the flag it
+            // carries is now what the store holds.
+            if let Some(m) = batch.baseline.backfill_pending {
+                st.backfill_marked = m;
+            }
             sh.health
                 .record_commit(batch.events.len() as u64, newest_live);
             st.committed = Some(batch.checkpoint);
@@ -1194,4 +1230,36 @@ async fn sleep_or_stop(stop: &mut Option<watch::Receiver<bool>>, d: Duration) ->
         },
     }
     *rx.borrow()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn baseline_prep_skips_the_lock_once_loaded_and_seeded() {
+        let now = Instant::now();
+        let ago = |d: Duration| now.checked_sub(d).unwrap();
+        // Not loaded yet: always (the load needs the store).
+        assert!(baseline_prep_due(false, false, None, now));
+        assert!(baseline_prep_due(false, false, Some(now), now));
+        // Loaded and seeded: never (no store lock per batch, I1).
+        assert!(!baseline_prep_due(true, true, None, now));
+        assert!(!baseline_prep_due(
+            true,
+            true,
+            Some(ago(SEED_POLL * 10)),
+            now
+        ));
+        // Seeding: at most every SEED_POLL.
+        assert!(baseline_prep_due(true, false, None, now));
+        assert!(!baseline_prep_due(true, false, Some(now), now));
+        assert!(!baseline_prep_due(
+            true,
+            false,
+            Some(ago(SEED_POLL / 2)),
+            now
+        ));
+        assert!(baseline_prep_due(true, false, Some(ago(SEED_POLL)), now));
+    }
 }

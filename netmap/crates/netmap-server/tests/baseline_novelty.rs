@@ -1269,3 +1269,26 @@ async fn fold_by_another_writer_leaves_no_empty_commit() {
         .unwrap()
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backfill_first_batch_retried_still_clears_the_flag() {
+    // The first back-fill batch (which records BACKFILL_PENDING) fails and
+    // is retried: the flag must still be cleared at the end of the file.
+    let (dir, eve, store) = backfill_rig();
+    store.lock().unwrap().fail_next_commit();
+    let health = Arc::new(HealthCounters::new(dir.path().join("data")));
+    let (tx, rx) = watch::channel(false);
+    let mut cfg = collector_cfg(&eve, rx);
+    cfg.backfill = true;
+    // Two batches: the failed first one (retried), then the one reaching
+    // the end of the file.
+    cfg.batch_lines = 120;
+    let h = tokio::spawn(run_collector(cfg, store.clone(), health.clone()));
+    assert_learned_then_live(&store, &health, &eve).await;
+    tx.send(true).unwrap();
+    tokio::time::timeout(StdDuration::from_secs(10), h)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sql(&store, PENDING), 0);
+}
