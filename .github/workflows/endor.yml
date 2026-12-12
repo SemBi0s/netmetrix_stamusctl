@@ -1,0 +1,47 @@
+name: Endor Labs
+
+# Needs, once:
+#   - the repository variable ENDOR_NAMESPACE (the Endor Labs tenant namespace);
+#     without it the job is skipped;
+#   - in Endor Labs, an authorization policy for GitHub Actions allowing this
+#     repository (keyless: no secret is stored here).
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: endor-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  scan:
+    # GitHub gives no OIDC token to pull requests from forks or Dependabot.
+    if: >-
+      vars.ENDOR_NAMESPACE != '' && github.actor != 'dependabot[bot]' &&
+      (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write # keyless authentication to Endor Labs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install 1.100 --profile minimal -t wasm32-unknown-unknown && rustup default 1.100
+      - name: Endor Labs Scan
+        uses: endorlabs/github-action@v1.1.13
+        with:
+          namespace: ${{ vars.ENDOR_NAMESPACE }}
+          # main is the monitored version; a pull request is compared with it.
+          pr: ${{ github.event_name == 'pull_request' }}
+          pr_baseline: ${{ github.event_name == 'pull_request' && 'main' || '' }}
+          # This repository is public, and so are its logs and artifacts:
+          # the detailed findings stay in Endor Labs.
+          scan_summary_output_type: summary
+          export_scan_result_artifact: false
