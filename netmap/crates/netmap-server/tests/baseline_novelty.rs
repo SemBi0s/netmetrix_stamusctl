@@ -1400,18 +1400,26 @@ fn new_dst_port_after_traitee_opens_a_new_alert() {
         (a[1].key.as_str(), a[1].status.as_str(), a[1].count),
         ("tcp/3002", "nouvelle", 1)
     );
-    // `vue` is still open: new ports are appended to it.
+    // `vue` is still open: a repeat of its port leaves it `vue`…
     r.store
         .reader()
         .unwrap()
         .execute_batch("UPDATE baseline_alerts SET status = 'vue' WHERE status = 'nouvelle'")
         .unwrap();
+    r.feed(&[flow("10.0.0.1", "10.0.0.2", 3002, true, now)]);
+    let a = dst_port_alerts(&r, "10.0.0.1");
+    assert_eq!(
+        (a[1].key.as_str(), a[1].status.as_str(), a[1].count),
+        ("tcp/3002", "vue", 2)
+    );
+    // …and a new port is appended to it and makes it `nouvelle` again:
+    // nobody has seen that port yet.
     r.feed(&[flow("10.0.0.1", "10.0.0.2", 3003, true, now)]);
     let a = dst_port_alerts(&r, "10.0.0.1");
     assert_eq!(a.len(), 2, "{a:?}");
     assert_eq!(
         (a[1].key.as_str(), a[1].status.as_str(), a[1].count),
-        ("tcp/3002,tcp/3003", "vue", 2)
+        ("tcp/3002,tcp/3003", "nouvelle", 3)
     );
 }
 

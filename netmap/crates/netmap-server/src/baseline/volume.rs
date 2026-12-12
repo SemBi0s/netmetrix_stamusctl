@@ -22,8 +22,8 @@
 //! (learning, an hour older than 24 h, a disabled kind) enters it.
 //!
 //! **Outage**: an hour without any live flow, with live flows in fewer
-//! than [`MIN_COVERED_MINUTES`] of its minutes while an hour of the
-//! [`COVERAGE_REFERENCE`] before it had them in at least as many (Suricata
+//! than [`MIN_COVERED_MINUTES`] of its minutes while the same hour
+//! [`COVERAGE_REFERENCE`] before had them in at least as many (Suricata
 //! stopped or restarted while `eve.json` stayed in place, on a network busy
 //! enough to fill its minutes; read from `host_1m`), or
 //! overlapping an interval during which `eve.json` was missing
@@ -76,12 +76,13 @@ pub const REBASELINE: Duration = Duration::hours(24);
 pub const HISTORY: usize = 14;
 
 /// An hour whose live flows fall in fewer of its minutes than this is a
-/// partial outage, when an hour of the [`COVERAGE_REFERENCE`] before it
-/// reached it (a quiet network, whose minutes are never all busy, is not
-/// judged by this). Nor is an hour without any `host_1m` row (minute
+/// partial outage, when the same hour [`COVERAGE_REFERENCE`] before
+/// reached it (a quiet network, or the quiet nights of one busy by day, is
+/// not judged by this). Nor is an hour without any `host_1m` row (minute
 /// rollups already dropped by retention).
 pub const MIN_COVERED_MINUTES: i64 = 50;
-/// How far back [`MIN_COVERED_MINUTES`] looks for a well-covered hour.
+/// How far back the hour [`MIN_COVERED_MINUTES`] compares with is: the
+/// same hour of the day before.
 pub const COVERAGE_REFERENCE: Duration = Duration::hours(24);
 /// Silent regular hosts in one hour, in percent of them, above which the
 /// hour raises no silence (a partial sensor outage)…
@@ -320,12 +321,12 @@ fn next_hour_with_flows(
         let Some(h) = Utc.timestamp_opt(s, 0).single() else {
             continue;
         };
-        let minutes = max_live_minutes(tx, dir, h, h + Duration::hours(1))?;
+        let minutes = live_minutes(tx, dir, h)?;
         if minutes == 0 || minutes >= MIN_COVERED_MINUTES {
             return Ok(Some(h));
         }
         // Rare on a busy network; a quiet one has small minute tables.
-        let reference = max_live_minutes(tx, dir, h - COVERAGE_REFERENCE, h)?;
+        let reference = live_minutes(tx, dir, h - COVERAGE_REFERENCE)?;
         if reference < MIN_COVERED_MINUTES {
             return Ok(Some(h));
         }
@@ -335,29 +336,14 @@ fn next_hour_with_flows(
     Ok(None)
 }
 
-/// The most minutes holding live flows (`host_1m` buckets) of any hour in
-/// `[from, to)`; 0 without any.
-fn max_live_minutes(
-    tx: &Transaction,
-    dir: &std::path::Path,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-) -> Result<i64> {
-    let last = to - Duration::seconds(1);
-    let (sql, mut p) = crate::store::scan_sql(
-        tx,
-        dir,
-        "host_1m",
-        "live",
-        from.date_naive(),
-        last.date_naive(),
-    )?;
-    p.extend([ts(from), ts(to)]);
+/// The minutes of hour `h` holding live flows (`host_1m` buckets).
+fn live_minutes(tx: &Transaction, dir: &std::path::Path, h: DateTime<Utc>) -> Result<i64> {
+    let (sql, mut p) =
+        crate::store::scan_sql(tx, dir, "host_1m", "live", h.date_naive(), h.date_naive())?;
+    p.extend([ts(h), ts(h + Duration::hours(1))]);
     tx.query_row(
         &format!(
-            "SELECT coalesce(max(n), 0)
-             FROM (SELECT epoch(bucket)::BIGINT // 3600 AS hr, count(DISTINCT bucket) AS n
-                   FROM ({sql}) AS s WHERE bucket >= ? AND bucket < ? GROUP BY 1)"
+            "SELECT count(DISTINCT bucket) FROM ({sql}) AS s WHERE bucket >= ? AND bucket < ?"
         ),
         duckdb::params_from_iter(p),
         |r| r.get(0),

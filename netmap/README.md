@@ -93,8 +93,8 @@ each hour of day (UTC); a spike or a silence needs at least 3 of them.
 Volume hours are evaluated in event time, 10 minutes after the hour ends.
 An outage hour is skipped (no silence, nothing learned): an hour with no
 live flow at all, one during which `eve.json` was missing, or one with
-live flows in fewer than 50 of its minutes while an hour of the previous
-24 h had them in at least 50 (Suricata stopped or restarted with
+live flows in fewer than 50 of its minutes while the same hour of the day
+before had them in at least 50 (Suricata stopped or restarted with
 `eve.json` left in place). And when more than 10 % of the regular hosts
 (at least 3) would be silent in the same hour, the sensor lost part of
 the traffic: that hour raises no silence and stays out of the profiles.
@@ -127,7 +127,7 @@ count and updates its latest evidence (the first and the latest event are
 kept). `new_dst_port` is grouped per host: while a host has an open
 (Nouvelle or Vue) `new_dst_port` alert, each new port it contacts is added
 to that alert's port list (its key, comma-separated on the API) instead of
-opening another; once it is Traitée or Acceptée, the next new port opens a
+opening another, and a Vue alert becomes Nouvelle again; once it is Traitée or Acceptée, the next new port opens a
 new one. Accepting it accepts every listed port.
 
 | Status (wire) | Meaning |

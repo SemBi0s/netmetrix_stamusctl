@@ -795,11 +795,11 @@ fn retention_forgets_nothing_while_seeding_runs() {
 #[test]
 fn hour_with_few_live_minutes_is_an_outage() {
     // Suricata stopped at 10:03 with eve.json left in place: the hour holds
-    // flows for 4 minutes only, while 09:00 had them in every minute. No
-    // silence, nothing enters the profiles.
+    // flows for 4 minutes only, while 10:00 the day before had them in every
+    // minute. No silence, nothing enters the profiles.
     let r = rig();
     regular(&r, 10, 50, MB);
-    r.minutes(at(4, 9), C, 60);
+    r.minutes(at(3, 10), C, 60);
     r.traffic(at(4, 10), C, EXT, 443, 30, MB);
     r.minutes(at(4, 10), C, 4);
     r.traffic(at(4, 11), C, EXT, 443, 30, MB);
@@ -819,7 +819,7 @@ fn hour_with_few_live_minutes_is_an_outage() {
 fn hour_with_fifty_live_minutes_is_evaluated() {
     let r = rig();
     regular(&r, 10, 50, MB);
-    r.minutes(at(4, 9), C, 60);
+    r.minutes(at(3, 10), C, 60);
     r.traffic(at(4, 10), C, EXT, 443, 30, MB);
     r.minutes(at(4, 10), C, 50);
     r.eval_after(at(4, 10));
@@ -833,11 +833,11 @@ fn hour_with_fifty_live_minutes_is_evaluated() {
 
 #[test]
 fn quiet_network_hour_with_few_minutes_is_evaluated() {
-    // No hour of the day before filled 50 minutes: a quiet network, not an
+    // 10:00 the day before did not fill 50 minutes: a quiet network, not an
     // outage. The hour is evaluated.
     let r = rig();
     regular(&r, 10, 50, MB);
-    r.minutes(at(4, 9), C, 20);
+    r.minutes(at(3, 10), C, 20);
     r.traffic(at(4, 10), C, EXT, 443, 30, MB);
     r.minutes(at(4, 10), C, 4);
     r.eval_after(at(4, 10));
@@ -899,4 +899,24 @@ fn a_few_silent_hosts_still_alert() {
         .collect();
     silent.sort_unstable();
     assert_eq!(silent, [ip(&hosts[0]), ip(&hosts[1])]);
+}
+
+#[test]
+fn quiet_night_of_a_network_busy_by_day_is_evaluated() {
+    // Busy in every minute by day, in a few minutes only at night, as the
+    // night before: not an outage, so a night spike still alerts.
+    let r = rig();
+    regular(&r, 3, 50, MB);
+    r.minutes(at(3, 3), C, 10);
+    r.minutes(at(3, 14), C, 60);
+    r.traffic(at(4, 3), A, EXT, 443, 5_000, 900 * MB);
+    r.minutes(at(4, 3), A, 10);
+    r.eval_after(at(4, 3));
+    let alerts = r.alerts();
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a.host == ip(A) && a.kind == "volume_spike"),
+        "{alerts:?}"
+    );
 }

@@ -263,7 +263,8 @@ pub const PORT_LIST_SEP: &str = ",";
 ///
 /// `new_dst_port` (user decision 2026-12-12): at most one open alert per
 /// host, whose key lists its ports ([`PORT_LIST_SEP`], in order of first
-/// sight). A new port of a host with an open one is appended to it; a
+/// sight). A new port of a host with an open one is appended to it, and a
+/// `vue` one is `nouvelle` again (nobody has seen that port yet); a
 /// repeat of a listed port counts in it; a repeat of a port of a handled
 /// alert counts nowhere. Without an open one, the host's new ports of the
 /// fold open one alert listing them all.
@@ -314,6 +315,7 @@ pub fn fold_alerts(tx: &Transaction, now: DateTime<Utc>) -> Result<()> {
                count = a.count + f.cnt,
                last_ts = greatest(a.last_ts, f.last_at),
                evidence = {EVIDENCE},
+               status = CASE WHEN f.added IS NULL THEN a.status ELSE 'nouvelle' END,
                key = CASE WHEN f.added IS NULL THEN a.key
                           ELSE a.key || '{PORT_LIST_SEP}' || f.added END,
                updated_at = ?
