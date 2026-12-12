@@ -625,3 +625,35 @@ fn seeded_hours_count_for_per_host_learning() {
         "{kinds:?}"
     );
 }
+
+#[test]
+fn seed_boundary_never_lies_in_the_future() {
+    // A sensor clock that was ahead left rollups in hours still to come:
+    // the boundary is capped at the current hour, so the evaluator, not
+    // the seeder, owns those hours (T5.2).
+    let now = Utc::now();
+    let mut r = Rig::new();
+    r.history(today(), 2);
+    r.write(vec![flow(
+        "live",
+        A,
+        B,
+        445,
+        true,
+        hour(now) + Duration::hours(3) + Duration::minutes(5),
+        1000,
+    )]);
+    prepare(&r.store, now).unwrap();
+    let until = netmap_server::baseline::seed::boundary(&r.conn())
+        .unwrap()
+        .unwrap();
+    assert!(until <= hour(now), "boundary {until} after {}", hour(now));
+    r.seed(now);
+    assert_eq!(
+        r.sql(&format!(
+            "SELECT count(*) FROM baseline_hours_done WHERE hour > '{}'",
+            hour(now).to_rfc3339()
+        )),
+        0
+    );
+}

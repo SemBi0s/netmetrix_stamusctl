@@ -47,7 +47,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, NaiveDate, SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, Duration, DurationRound, NaiveDate, SecondsFormat, TimeZone, Utc};
 use duckdb::types::Value as DbValue;
 use duckdb::{Connection, params};
 use netmap_types::BaselineSettings;
@@ -152,12 +152,12 @@ pub fn progress(conn: &Connection) -> Result<Option<(u32, u32)>> {
 /// Plans seeding (see the module docs), or marks it done when there is no
 /// live history. A no-op once planned or done. Called at server start,
 /// before the collector; [`seed_step`] calls it too.
-pub fn prepare(store: &Mutex<Store>, _now: DateTime<Utc>) -> Result<SeedProgress> {
+pub fn prepare(store: &Mutex<Store>, now: DateTime<Utc>) -> Result<SeedProgress> {
     let mut st = lock(store);
-    plan_locked(&mut st)
+    plan_locked(&mut st, now)
 }
 
-fn plan_locked(st: &mut Store) -> Result<SeedProgress> {
+fn plan_locked(st: &mut Store, now: DateTime<Utc>) -> Result<SeedProgress> {
     let dir = st.data_dir().to_path_buf();
     let conn = st.writer_mut();
     if done(conn)? {
@@ -197,6 +197,9 @@ fn plan_locked(st: &mut Store) -> Result<SeedProgress> {
         Some(t) => t,
         None => midnight(last) + Duration::days(1),
     };
+    // Never in the future (the fallback, or a sensor clock that was
+    // ahead): hours after the current one are the evaluator's.
+    let until = until.min(now.duration_trunc(Duration::hours(1))?);
     let list: Vec<String> = days.iter().map(NaiveDate::to_string).collect();
     meta_set(
         &tx,
@@ -227,7 +230,7 @@ pub fn seed_step(
 ) -> Result<SeedProgress> {
     let (plan, mut reader, dir) = {
         let mut st = lock(store);
-        if plan_locked(&mut st)? == SeedProgress::Done {
+        if plan_locked(&mut st, now)? == SeedProgress::Done {
             return Ok(SeedProgress::Done);
         }
         let plan = read_plan(st.writer())?.context("seed plan missing")?;
@@ -434,7 +437,8 @@ fn read_day(
 
     // Only what changes the table: new keys and earlier first sights are
     // upserted; a known key's `last_seen` is moved when it advanced by
-    // `refresh` (each write costs lock time: ~30 000 keys a day).
+    // more than `refresh` (each write costs lock time: ~30 000 keys a day;
+    // on the last day, `refresh` is 0: only keys that moved are written).
     let mut known: HashMap<SeenKey, (i64, i64)> = HashMap::new();
     {
         let mut st = tx.prepare(
@@ -472,7 +476,7 @@ fn read_day(
             None => new.push(row),
             Some((_, l))
                 if last_seen.timestamp_micros()
-                    >= l + refresh.num_microseconds().unwrap_or(i64::MAX) =>
+                    > l + refresh.num_microseconds().unwrap_or(i64::MAX) =>
             {
                 refreshed.push(row)
             }
