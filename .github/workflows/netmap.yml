@@ -162,6 +162,10 @@ jobs:
           api=http://127.0.0.1:18080/netmap/api
           curl -fs "$api/alerts/summary"; echo
           curl -fs "$api/alerts/summary" | grep -q '"seeding":null' || { echo "baseline still seeding"; exit 1; }
+          # The back-fill only learns: no alert before the behaviour change.
+          if curl -fs "$api/alerts?limit=1" | grep -q '"id"'; then
+            echo "alerts raised by the back-fill"; curl -fs "$api/alerts?limit=20"; echo; exit 1
+          fi
           cat "$RUNNER_TEMP/after.json" >> "$RUNNER_TEMP/eve/eve.json"
           # Novelties are folded into alerts within 30 s (ruling R16).
           for _ in $(seq 1 90); do

@@ -78,7 +78,7 @@ and alerted on; replays never are.
 |---|---|---|
 | `new_host` | Nouvelle machine | an internal host is seen for the first time |
 | `new_service` | Nouveau port en écoute | an internal host serves a port it never served |
-| `new_dst_port` | Nouveau port contacté | an internal host contacts a server port it never used |
+| `new_dst_port` | Nouveau port contacté | an internal host contacts a server port it never used (one open alert per host, listing its new ports) |
 | `new_protocol` | Nouveau protocole | an internal host uses an application protocol it never used |
 | `first_internet_out` | Premier accès Internet | an internal host reaches the Internet for the first time |
 | `first_internet_in` | Première connexion depuis Internet | an internal host is reached from the Internet for the first time |
@@ -90,9 +90,14 @@ and alerted on; replays never are.
 (TCP: handshake done and data back from the server), and ephemeral ports
 (49152–65535) are not keys. A volume profile keeps the last 14 values of
 each hour of day (UTC); a spike or a silence needs at least 3 of them.
-Volume hours are evaluated in event time, 10 minutes after the hour ends;
-an hour with no live flow at all, or while `eve.json` was missing, is
-skipped (no silence on an outage).
+Volume hours are evaluated in event time, 10 minutes after the hour ends.
+An outage hour is skipped (no silence, nothing learned): an hour with no
+live flow at all, one during which `eve.json` was missing, or one with
+live flows in fewer than 50 of its minutes while an hour of the previous
+24 h had them in at least 50 (Suricata stopped or restarted with
+`eve.json` left in place). And when more than 10 % of the regular hosts
+(at least 3) would be silent in the same hour, the sensor lost part of
+the traffic: that hour raises no silence and stays out of the profiles.
 
 **Learning.** No alert is raised before global learning has seen
 `NETMAP_BASELINE_MIN_LEARNING_HOURS` hours (default **72**) that hold at
@@ -111,14 +116,19 @@ never raises an alert, and a restart resumes at the next day. Ingestion
 goes on meanwhile (each day's write holds the store for about 0.1–0.5 s);
 novelties seen during seeding are learned, not alerted, and volume alerts
 wait for it. The Alertes and Paramètres pages show "Initialisation de la
-ligne de base… n / N jours". Seeded hours count as learned, so a store with 3 days of history
-alerts as soon as seeding ends (7 days at 1 M flows/day: about 10 s, see
-`LOADTEST.md`). A fresh install has nothing to seed and starts learning at
-once.
+ligne de base… n / N jours". Seeded hours count as learned, so a store
+with 3 days of history alerts as soon as seeding ends (7 days at 1 M
+flows/day: about 10 s, see `LOADTEST.md`). A fresh install has nothing to
+seed and starts learning at once. Hosts are not forgotten
+(`NETMAP_BASELINE_FORGET_DAYS`) while seeding runs.
 
 **Statuses.** One open alert per host, kind and key: a repeat increments its
 count and updates its latest evidence (the first and the latest event are
-kept).
+kept). `new_dst_port` is grouped per host: while a host has an open
+(Nouvelle or Vue) `new_dst_port` alert, each new port it contacts is added
+to that alert's port list (its key, comma-separated on the API) instead of
+opening another; once it is Traitée or Acceptée, the next new port opens a
+new one. Accepting it accepts every listed port.
 
 | Status (wire) | Meaning |
 |---|---|
