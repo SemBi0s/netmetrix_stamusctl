@@ -240,6 +240,96 @@ Tests and gates (after the review fix round): `query_dashboards` 19, `api` 31,
 rebuilt `netmap:dev`: 9/9 passed; both fold nodes are labelled in
 `graphe-light.png` / `graphe-dark.png`.
 
+## Baseline alerts: ingest gate (Task 9b)
+
+Date: 2026-12-12, same machine (WSL2, 16 vCPU, 15 GiB), ClearNDR stack
+running, nothing building during the runs. Gate (alerts spec §6.2): ingest
+within 5 % of the code before the feature.
+
+**The generator changed (ruling R28).** Since `e388f88`, `evegen`'s normal
+TCP flows carry the handshake (`pkts_toserver += 3`, `pkts_toclient += 2`),
+as real Suricata flows do; before, ~86 % of them looked like failed
+connections. Volumes, line counts and the RNG stream are unchanged, but
+**numbers measured with an older `evegen` are not comparable** with the
+ones below. Both sides here use the same new binary (HEAD's
+`tools/evegen`, release).
+
+**Binaries.** Before = `8b0552e` (the plan commit, the last one without
+baseline code), built in a separate worktree and target with the same
+`oui.csv`. After = `5670bac` (HEAD). Both `cargo build --release`.
+
+**Method** (the Task 3 method, ruling R5): a template store is copied for
+every run; the server starts with `eve.json` absent, then a fresh 1-day set
+is hard-linked in place: a new inode, so it is read from the start as live
+traffic (not a back-fill: the "after" build alerts). Time from the
+collector's "tailing eve.json" log line to `/health` caught up on the new
+set; lines/s = 2 146 640 / time. Runs alternate before/after (round 2 in
+ABBA order). `NETMAP_HOMENET=10.0.0.0/8`, defaults otherwise.
+
+- Template: `evegen --flows-per-day 1000000 --hosts 2000 --hours 73 --seed 18
+  --start <now-97h>` (6 533 276 lines) back-filled by HEAD: 74 learned
+  hours, so learning (72 h) is complete, seeding done, 52 620 keys.
+- Ingested set: `--days 1 --seed 19 --start <now-24h>`, 2 146 640 lines,
+  1 269.6 MB. The after runs raised about 800–1 300 `new_dst_port`, 53–83
+  `new_protocol` and 0–1 `port_scan` (the Zipf tail of a set with another
+  seed): the alerting path is exercised. The set was generated once, just
+  before the runs, which took about 30 min: its first minutes were more
+  than 24 h old in the later runs and only learned there.
+
+(i) **Seeded and learned, alerting active**, template days already archived
+(maintenance idle apart from archiving the new set's finished day):
+
+| Round | Before (lines/s) | After (lines/s) | Δ means | Pairs |
+|---|---|---|---|---|
+| 1 (from the link) | 41 226 / 42 516 / 43 666 | 39 041 / 42 283 / 40 905 | −4.1 % | −5.3 / −0.5 / −6.3 % |
+| 2 (from tail start) | 44 255 / 43 633 / 44 455 / 44 237 | 42 862 / 43 088 / 42 742 / 43 834 | **−2.3 %** | −3.1 / −1.2 / −3.9 / −0.9 % |
+
+Round 1 timed from the hard link, which adds the collector's 0–2 s retry
+wait for the missing file to each run (50 s runs: ±2 % of noise); round 2
+times from the collector's own start of reading. **Pass** (within 5 %).
+Peak RSS (`VmHWM`) 462–472 MiB before, 477–506 MiB after.
+
+(ii) **Archive running concurrently** (ruling R17): the same template, built
+with the archive folders read-only so that its 4 days stayed hot; on each
+run the maintenance loop archives them (and the after build also evaluates
+their 73 volume hours) while the new set is ingested.
+
+| Round | Before (lines/s) | After (lines/s) | Δ means | Pairs |
+|---|---|---|---|---|
+| 1 (from the link) | 35 528 / 34 840 / 35 858 | 33 100 / 33 405 / 33 798 | −5.6 % | −6.8 / −4.1 / −5.7 % |
+| 2 (from tail start) | 35 196 / 36 687 / 37 894 / 35 079 | 35 765 / 34 998 / 32 450 / 33 826 | **−5.4 %** | +1.6 / −4.6 / −14.4 / −3.6 % |
+
+About −5 % (one outlier pair at −14 %). Task 3 measured about −14 % in
+this case, with the old generator (not comparable). Just over the 5 % target; it only
+applies while the maintenance loop has days to archive (day roll, or after
+a back-fill). Peak RSS 575–601 MiB before, 593–614 MiB after.
+
+(iii) **Upgrade seeding of 7 days under live input.** A 7-day store
+(`--days 7 --seed 7`, 15 040 099 lines, 1 M flows/day) back-filled by the
+**before** binary (no baseline tables), then restarted on a copy of it with
+`evegen --rate 1000` appended to `eve.json` from 15 s before the start,
+for 180 s; `/health` every second.
+
+| Binary | Seeding | Lag after catch-up (`ingest_lag_secs`) | Event age p50 / p95 / max | Peak RSS |
+|---|---|---|---|---|
+| Before | – | 0 at all 178 samples | 0.23 / 0.35 / 0.63 s | 302 MiB |
+| After (seeds on start) | 8 days in 9.1 s | 0 at all 175 samples (8 during seeding) | 0.22 / 0.37 / 0.80 s (during seeding 0.33 / 0.41 / 0.80) | 316 MiB |
+
+Seed steps (read without the lock / lock held): 510/522, 653/258, 624/225,
+625/527, 649/249, 628/259, 623/243 ms, and the **last day** (today, 3 h,
+21 650 keys, where every moved `last_seen` is written) 147/104 ms; final
+merge 141 ms. So the store lock is held at most 0.53 s per step here; the
+"~1–2 s once on the last day" estimated in Task 5 did not show, because
+the last planned day is the current, partial one. A last day holding a full
+day of traffic (upgrade just before midnight) was not measured. The first
+volume hour after seeding took 67 ms of lock. 17 alerts appeared after
+seeding (keys of the live generator absent from the history).
+
+**Idle RSS** (host `VmRSS`, 90 s after the live input stopped, 7-day store):
+before 219 MiB; after, once seeded, **272 MiB** (+53 MiB: the collector's
+in-memory baseline of 55 635 keys and the seeding's freed buffers). Below
+the 300 MiB of the Task 19b ruling.
+
 ## Web bundle budget (baseline alerts)
 
 The gzip budget of the `.wasm`, `.js` and `.css` files in
@@ -335,3 +425,15 @@ canvas/SVG has drawn content, the French `<h1>` is present, and
 "Thème sombre" sets `data-theme="dark"`. Also checked: the named drill-down
 (`g=Postes`), the dataset picker (Direct + `capture-t19`), the URL round-trip
 on reload (`a=7d&proto=TCP&n=10`), and the host CSV link (200, `text/csv`).
+
+Task 9b added `/alertes` (list, nav badge, a row opening the panel, Escape
+closing it), the `/alertes/<id>` deep link, and `/parametres` (save a
+value with `PUT`, then "Rétablir les valeurs par défaut", confirmed, with
+`DELETE`), each with no console error, no CSP violation and no API 4xx/5xx.
+The CI job seeds the alerts: 96 h of evegen traffic ending 6 h ago are
+back-filled (learning completes, nothing alerts), then 6 h made with
+`--behaviour-change-after 0` are appended. Run locally on the host binary
+(same data and steps, port 18095): 13 tests passed (31 s). Default
+screenshots now go to `e2e/screenshots/`: under `test-results/`, which
+Playwright empties at start, every screenshot failed with ENOENT unless
+`SHOTS` was set.

@@ -123,12 +123,20 @@ jobs:
       - run: docker load -i "$RUNNER_TEMP/netmap-image.tar"
       - name: Install the pinned toolchain
         run: rustup toolchain install 1.100 --profile minimal
-      - name: Generate two small EVE days (live sensor + one replay)
+      - name: Generate the EVE data (live sensor + one replay)
         working-directory: netmap
+        # Live: 96 h ending 6 h ago (baseline learning, 72 h, completes during the
+        # back-fill, which only learns), then the last 6 h with a behaviour change,
+        # appended once the back-fill is done so that it raises alerts.
         run: |
           mkdir -p "$RUNNER_TEMP/eve" "$RUNNER_TEMP/data"
           cargo build --release --locked -p evegen
-          target/release/evegen --days 2 --flows-per-day 20000 --hosts 300 --seed 7 --out "$RUNNER_TEMP/eve/live.json"
+          now=$(date -u +%s)
+          change=$(date -u -d "@$((now - 6 * 3600))" +%Y-%m-%dT%H:%M:%SZ)
+          start=$(date -u -d "@$((now - 102 * 3600))" +%Y-%m-%dT%H:%M:%SZ)
+          gen() { target/release/evegen --flows-per-day 20000 --hosts 300 --seed 7 "$@"; }
+          gen --start "$start" --hours 96 --behaviour-change-after 96 --out "$RUNNER_TEMP/eve/live.json"
+          gen --start "$change" --hours 6 --behaviour-change-after 0 --out "$RUNNER_TEMP/after.json"
           target/release/evegen --days 1 --flows-per-day 2000 --hosts 50 --seed 8 --sensor capture-ci --out "$RUNNER_TEMP/eve/replay.json"
           cat "$RUNNER_TEMP/eve/live.json" "$RUNNER_TEMP/eve/replay.json" > "$RUNNER_TEMP/eve/eve.json"
           rm "$RUNNER_TEMP/eve/live.json" "$RUNNER_TEMP/eve/replay.json"
@@ -149,6 +157,21 @@ jobs:
           done
           # The logs are printed by the failure step below.
           exit 1
+      - name: Append the behaviour change and wait for the first alerts
+        run: |
+          api=http://127.0.0.1:18080/netmap/api
+          curl -fs "$api/alerts/summary"; echo
+          curl -fs "$api/alerts/summary" | grep -q '"seeding":null' || { echo "baseline still seeding"; exit 1; }
+          cat "$RUNNER_TEMP/after.json" >> "$RUNNER_TEMP/eve/eve.json"
+          # Novelties are folded into alerts within 30 s (ruling R16).
+          for _ in $(seq 1 90); do
+            if curl -fs "$api/alerts?status=nouvelle&limit=1" | grep -q '"id"'; then
+              curl -fs "$api/alerts/summary"; echo
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
       - name: Playwright smoke tests (image pinned by digest in e2e/run.sh)
         run: BASE_URL=http://127.0.0.1:18080 REPLAY=capture-ci netmap/e2e/run.sh
       - name: netmap logs
@@ -158,7 +181,9 @@ jobs:
         if: always()
         with:
           name: e2e-screenshots
-          path: netmap/e2e/test-results
+          path: |
+            netmap/e2e/test-results
+            netmap/e2e/screenshots
           if-no-files-found: ignore
           retention-days: 7
 
