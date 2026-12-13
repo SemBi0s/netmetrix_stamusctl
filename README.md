@@ -1,6 +1,6 @@
 # Stamusctl
 
-> **Important**: This repository contains the CLI tool only. Configuration templates are maintained in the separate [stamusctl-templates repository](https://github.com/StamusNetworks/stamusctl-templates). Template-related issues should be reported there.
+> **Important**: This repository contains the CLI tool only. Configuration templates are maintained in the separate [netmetrix_stamusctl-templates repository](https://github.com/SemBi0s/netmetrix_stamusctl-templates). Template-related issues should be reported there.
 
 ## Table of Contents
 
@@ -183,14 +183,14 @@ stamusctl template keys --template /path/to/template
 
 stamusctl leverages a template-based architecture to manage complex security stack configurations:
 
-- **Template Consumer**: stamusctl consumes templates from the [stamusctl-templates repository](https://github.com/StamusNetworks/stamusctl-templates)
+- **Template Consumer**: stamusctl consumes templates from the [netmetrix_stamusctl-templates repository](https://github.com/SemBi0s/netmetrix_stamusctl-templates)
 - **Separation of Concerns**: Templates are maintained separately from the CLI tool for independent development
 - **Registry Support**: Templates can be pulled from public/private container registries
 - **Go Templates**: Uses Go's powerful template engine with Sprig functions for dynamic configuration
 
 ### Template Repository Structure
 
-Templates are organized in the [stamusctl-templates repository](https://github.com/StamusNetworks/stamusctl-templates):
+Templates are organized in the [netmetrix_stamusctl-templates repository](https://github.com/SemBi0s/netmetrix_stamusctl-templates):
 
 - Template definitions and configurations
 - Version-specific templates
@@ -199,18 +199,18 @@ Templates are organized in the [stamusctl-templates repository](https://github.c
 
 ## Template System
 
-stamusctl is a **template consumer** that uses configuration templates from the separate [stamusctl-templates repository](https://github.com/StamusNetworks/stamusctl-templates). This separation allows for:
+stamusctl is a **template consumer** that uses configuration templates from the separate [netmetrix_stamusctl-templates repository](https://github.com/SemBi0s/netmetrix_stamusctl-templates). This separation allows for:
 
 - **Independent Template Development**: Templates are maintained separately from the CLI tool
 - **Template Versioning**: Templates can be updated independently of stamusctl releases
-- **Template Issues**: **All template-related issues, bugs, and feature requests should be reported to the [stamusctl-templates repository](https://github.com/StamusNetworks/stamusctl-templates/issues), not this repository**
+- **Template Issues**: **All template-related issues, bugs, and feature requests should be reported to the [netmetrix_stamusctl-templates repository](https://github.com/SemBi0s/netmetrix_stamusctl-templates/issues), not this repository**
 
 ### How Templates Work
 
 stamusctl consumes templates to generate configuration files:
 
-- **External Templates**: Primary templates are fetched from the [stamusctl-templates repository](https://github.com/StamusNetworks/stamusctl-templates)
-- **Default Template**: The default template used is "clearndr", hosted at [https://github.com/StamusNetworks/stamusctl-templates/tree/main/data/clearndr](https://github.com/StamusNetworks/stamusctl-templates/tree/main/data/clearndr)
+- **External Templates**: Primary templates are fetched from the [netmetrix_stamusctl-templates repository](https://github.com/SemBi0s/netmetrix_stamusctl-templates)
+- **Default Template**: The default template used is "clearndr", hosted at [https://github.com/SemBi0s/netmetrix_stamusctl-templates/tree/main/data/clearndr](https://github.com/SemBi0s/netmetrix_stamusctl-templates/tree/main/data/clearndr)
 - **Registry Integration**: Templates can be pulled from container registries
 - **Version Management**: Support for different template versions via `--version` flag
 
@@ -579,11 +579,11 @@ We welcome contributions to stamusctl! Here's how you can help:
 
 #### Template Development
 
-- **Templates are maintained in a separate repository**: [stamusctl-templates](https://github.com/StamusNetworks/stamusctl-templates)
+- **Templates are maintained in a separate repository**: [netmetrix_stamusctl-templates](https://github.com/SemBi0s/netmetrix_stamusctl-templates)
 - **Template contributions should be made to that repository, not this one**
 - Follow the template structure and naming conventions defined in the template repository
 - Test templates with different configuration scenarios
-- **Report template issues to the [stamusctl-templates repository](https://github.com/StamusNetworks/stamusctl-templates/issues)**
+- **Report template issues to the [netmetrix_stamusctl-templates repository](https://github.com/SemBi0s/netmetrix_stamusctl-templates/issues)**
 
 #### Commit Messages
 
@@ -642,13 +642,13 @@ Examples:
 - **Bug Fixes**: Issues with configuration parsing, Docker integration, CLI functionality
 - **Documentation**: Examples, use cases, API documentation, CLI help text
 - **Testing**: Unit tests, integration tests, functional tests
-- **Templates**: **Template-related contributions should be made to the [stamusctl-templates repository](https://github.com/StamusNetworks/stamusctl-templates)**
+- **Templates**: **Template-related contributions should be made to the [netmetrix_stamusctl-templates repository](https://github.com/SemBi0s/netmetrix_stamusctl-templates)**
 
 ### Reporting Issues
 
 When reporting bugs or requesting features:
 
-1. **Template Issues**: Report template-related problems to the [stamusctl-templates repository](https://github.com/StamusNetworks/stamusctl-templates/issues)
+1. **Template Issues**: Report template-related problems to the [netmetrix_stamusctl-templates repository](https://github.com/SemBi0s/netmetrix_stamusctl-templates/issues)
 2. **CLI Issues**: Report CLI tool issues to this repository
 3. Check existing issues first
 4. Use the appropriate issue template
@@ -659,7 +659,7 @@ When reporting bugs or requesting features:
 ### Issue Categories
 
 - **stamusctl Repository**: CLI bugs, new CLI commands, authentication, registry integration, Docker Compose wrapper issues
-- **stamusctl-templates Repository**: Template configuration issues, template bugs, new template requests, template documentation
+- **netmetrix_stamusctl-templates Repository**: Template configuration issues, template bugs, new template requests, template documentation
 
 ### Development Environment
 
@@ -714,7 +714,7 @@ For commercial licensing or questions about the license, please contact [Stamus 
     - This README for quick reference
 - **Issues**:
     - **CLI Tool Issues**: Report bugs and request features on [GitHub Issues](https://github.com/StamusNetworks/stamusctl/issues)
-    - **Template Issues**: Report template problems to [stamusctl-templates Issues](https://github.com/StamusNetworks/stamusctl-templates/issues)
+    - **Template Issues**: Report template problems to [netmetrix_stamusctl-templates Issues](https://github.com/SemBi0s/netmetrix_stamusctl-templates/issues)
 - **Community**: Join discussions in our community channels
 - **Professional Support**: Contact [Stamus Networks](https://www.stamus-networks.com/) for enterprise support
 
