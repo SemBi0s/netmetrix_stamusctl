@@ -11,14 +11,14 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use chrono::Duration;
 use common::*;
 use netmap_server::api::{
-    AppState, Limits, MemoryAssets, POOL_SIZE, content_security_policy, lock_store, router,
-    router_with_assets, with_store,
+    AppState, Limits, MAX_WAITING, MemoryAssets, POOL_SIZE, content_security_policy, lock_store,
+    router, router_with_assets, with_store,
 };
 use netmap_server::config::Config;
 use netmap_server::health::HealthCounters;
 use netmap_server::net::{Networks, parse_ip};
 use netmap_server::query::QueryError;
-use netmap_server::server::{healthcheck, retention_due, run_retention};
+use netmap_server::server::{RetentionSchedule, healthcheck, retention_due, run_retention};
 use netmap_server::store::{Retention, Store, StoreConfig};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -770,6 +770,38 @@ async fn json_routes_time_out_in_french() {
     assert_eq!(s, StatusCode::OK);
 }
 
+/// Only so many requests wait for a connection; the next ones get a 503.
+#[tokio::test]
+async fn waiting_requests_are_bounded() {
+    let app = fixture_app();
+    let pool = app.state.reader_pool.clone();
+    let mut held = Vec::new();
+    for _ in 0..POOL_SIZE {
+        held.push(pool.permit().await);
+    }
+    let waiting: Vec<_> = (0..MAX_WAITING)
+        .map(|_| {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.run(|_, _| Ok(())).await.is_ok() })
+        })
+        .collect();
+    // Single-threaded runtime: the scheduler runs a limited batch of tasks
+    // between two yields, so yield until all of them have queued.
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let (s, v) = app.json(&format!("/netmap/api/top-talkers?{WIN}")).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert!(error_text(&v).contains("Trop de requêtes"), "{v}");
+    // Those already waiting are served, and the queue frees up.
+    drop(held);
+    for w in waiting {
+        assert!(w.await.unwrap());
+    }
+    let (s, _) = app.json(&format!("/netmap/api/top-talkers?{WIN}")).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn abandoned_queries_are_interrupted() {
     let app = fixture_app();
@@ -1273,6 +1305,20 @@ fn retention_runs_daily_from_three_utc() {
     ));
     assert!(!retention_due(t("2026-12-09T23:00:00Z"), Some(day)));
     assert!(retention_due(t("2026-12-10T03:01:00Z"), Some(day)));
+}
+
+#[test]
+fn failed_retention_is_retried_the_same_day() {
+    let mut s = RetentionSchedule::default();
+    assert!(s.due(t("2026-12-09T03:00:00Z")));
+    s.record(t("2026-12-09T03:00:00Z"), false);
+    // Not at every maintenance tick, but an hour later.
+    assert!(!s.due(t("2026-12-09T03:00:30Z")));
+    assert!(!s.due(t("2026-12-09T03:59:59Z")));
+    assert!(s.due(t("2026-12-09T04:00:00Z")));
+    s.record(t("2026-12-09T04:00:00Z"), true);
+    assert!(!s.due(t("2026-12-09T23:00:00Z")));
+    assert!(s.due(t("2026-12-10T03:00:00Z")));
 }
 
 fn cfg(vars: &[(&str, &str)]) -> anyhow::Result<Config> {

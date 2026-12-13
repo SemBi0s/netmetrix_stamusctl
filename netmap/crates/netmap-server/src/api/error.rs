@@ -24,7 +24,7 @@ pub enum ApiError {
     Conflict(String),
     /// 415: a write whose body is not declared `application/json`.
     UnsupportedMediaType,
-    /// 503 with a French message (too many CSV exports at once).
+    /// 503 with a French message (too many CSV exports or requests at once).
     Unavailable(String),
     /// 504: the request took longer than the API timeout.
     Timeout,
@@ -39,6 +39,9 @@ pub const TIMEOUT_MESSAGE: &str =
     "Délai de réponse dépassé : réduisez la période ou réessayez dans un instant";
 /// Body of the 503 when every export slot is taken.
 pub const EXPORTS_BUSY_MESSAGE: &str = "Trop d'exports en cours, réessayez dans un instant";
+
+/// Body of the 503 when too many requests already wait for a connection.
+pub const BUSY_MESSAGE: &str = "Trop de requêtes en cours, réessayez dans un instant";
 
 impl ApiError {
     pub fn bad(msg: impl Into<String>) -> ApiError {

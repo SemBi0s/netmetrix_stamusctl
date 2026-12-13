@@ -263,7 +263,7 @@ impl Baseline {
 /// does what `roll_over` and `seal_idle_replays` do, but releases the lock
 /// between parts so ingestion never waits for more than one COPY), then the
 /// ready volume hours one hour per store lock ([`evaluate_volume_hours`]),
-/// then the daily retention when [`retention_due`] ([`run_retention`]).
+/// then the daily retention when [`RetentionSchedule::due`] ([`run_retention`]).
 pub async fn maintenance_loop(
     store: Arc<Mutex<Store>>,
     retention: Retention,
@@ -271,7 +271,7 @@ pub async fn maintenance_loop(
     baseline: Baseline,
     mut stop: watch::Receiver<bool>,
 ) {
-    let mut last_retention: Option<NaiveDate> = None;
+    let mut schedule = RetentionSchedule::default();
     let mut retries = volume::Retries::default();
     let mut tick = tokio::time::interval(MAINTENANCE_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -305,10 +305,10 @@ pub async fn maintenance_loop(
         // Off the runtime threads: trimming walks every arena (a few ms).
         let _ = tokio::task::spawn_blocking(release_free_memory).await;
         let now = Utc::now();
-        if retention_due(now, last_retention) {
-            last_retention = Some(now.date_naive());
+        if schedule.due(now) {
             let settings = baseline.settings();
-            run_retention(&store, retention, &settings, now, &graph_cache).await;
+            let ok = run_retention(&store, retention, &settings, now, &graph_cache).await;
+            schedule.record(now, ok);
         }
     }
 }
@@ -461,6 +461,35 @@ pub async fn run_retention(
 /// apply it).
 pub fn retention_due(now: DateTime<Utc>, last: Option<NaiveDate>) -> bool {
     now.hour() >= RETENTION_HOUR && last != Some(now.date_naive())
+}
+
+/// Delay before a failed retention is tried again.
+const RETENTION_RETRY: chrono::TimeDelta = chrono::TimeDelta::hours(1);
+
+/// When the retention runs: daily ([`retention_due`]), and again
+/// `RETENTION_RETRY` after a failure rather than the next day.
+#[derive(Debug, Default)]
+pub struct RetentionSchedule {
+    /// Day of the last success.
+    done: Option<NaiveDate>,
+    /// After a failure: not before this.
+    retry_at: Option<DateTime<Utc>>,
+}
+
+impl RetentionSchedule {
+    pub fn due(&self, now: DateTime<Utc>) -> bool {
+        retention_due(now, self.done) && self.retry_at.is_none_or(|t| now >= t)
+    }
+
+    /// The outcome of the run started at `now`.
+    pub fn record(&mut self, now: DateTime<Utc>, ok: bool) {
+        if ok {
+            self.done = Some(now.date_naive());
+            self.retry_at = None;
+        } else {
+            self.retry_at = Some(now + RETENTION_RETRY);
+        }
+    }
 }
 
 /// `netmap --healthcheck`: GET `/netmap/api/health` on the local listener

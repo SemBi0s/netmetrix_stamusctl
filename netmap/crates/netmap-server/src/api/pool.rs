@@ -26,12 +26,16 @@ use duckdb::{Connection, InterruptHandle};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::error;
 
-use super::error::ApiError;
+use super::error::{ApiError, BUSY_MESSAGE};
 use crate::query::QResult;
 use crate::store::Store;
 
 /// Connections in the pool (Task 9: 4).
 pub const POOL_SIZE: usize = 4;
+
+/// Requests that may wait for a connection at once; the next ones get a 503
+/// right away instead of piling up.
+pub const MAX_WAITING: usize = 64;
 
 /// Period at which a cancelled run is interrupted again until it ends.
 pub const REINTERRUPT_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
@@ -41,6 +45,8 @@ pub struct ReaderPool {
     seed: Mutex<Connection>,
     idle: Mutex<Vec<Connection>>,
     permits: Arc<Semaphore>,
+    /// Places in the queue for a permit ([`MAX_WAITING`]).
+    queue: Semaphore,
     data_dir: PathBuf,
 }
 
@@ -146,6 +152,7 @@ impl ReaderPool {
             seed: Mutex::new(seed),
             idle: Mutex::new(idle),
             permits: Arc::new(Semaphore::new(size)),
+            queue: Semaphore::new(MAX_WAITING),
             data_dir: store.data_dir().to_path_buf(),
         })
     }
@@ -155,7 +162,20 @@ impl ReaderPool {
         self.permits.available_permits()
     }
 
-    /// Waits for a free connection.
+    /// A free connection, waiting for one if the queue has room (503 if not).
+    async fn queued_permit(&self) -> Result<OwnedSemaphorePermit, ApiError> {
+        if let Ok(p) = self.permits.clone().try_acquire_owned() {
+            return Ok(p);
+        }
+        // Given back when served, or when the caller goes away.
+        let Ok(_place) = self.queue.try_acquire() else {
+            return Err(ApiError::Unavailable(BUSY_MESSAGE.into()));
+        };
+        Ok(self.permit().await)
+    }
+
+    /// Waits for a free connection, outside the bounded queue (the CSV
+    /// exports, bounded by their own slots).
     pub async fn permit(&self) -> OwnedSemaphorePermit {
         self.permits
             .clone()
@@ -171,7 +191,7 @@ impl ReaderPool {
         T: Send + 'static,
         F: FnOnce(&Connection, &Path) -> QResult<T> + Send + 'static,
     {
-        let permit = self.permit().await;
+        let permit = self.queued_permit().await?;
         let pool = self.clone();
         let cancel = Cancel::new();
         // Dropped with this future (API timeout, client gone): interrupts.

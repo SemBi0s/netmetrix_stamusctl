@@ -570,6 +570,39 @@ fn host_learning_survives_restart() {
     assert_eq!(r.kinds_of("10.0.0.9"), ["new_host"]);
 }
 
+/// A scan that crossed the threshold while nothing could alert (learning,
+/// or the kind switched off) still alerts, once, when alerting starts.
+#[test]
+fn scan_under_way_when_alerting_starts_alerts_once() {
+    let mut r = rig(PAST_LEARNING);
+    let now = r.now;
+    let set = |r: &Rig, on: bool| {
+        r.settings
+            .write()
+            .unwrap()
+            .enabled
+            .insert(netmap_types::AlertKind::PortScan, on);
+    };
+    let syns: Vec<FlowEv> = (1..=60u16)
+        .map(|p| {
+            let ts = now + Duration::milliseconds(i64::from(p));
+            flow("10.0.0.1", "10.0.0.2", p, false, ts)
+        })
+        .collect();
+    set(&r, false);
+    r.feed(&syns[..40]);
+    assert!(r.alerts().is_empty());
+    set(&r, true);
+    r.feed(&syns[40..50]);
+    let a = r.alerts();
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert_eq!((a[0].kind.as_str(), a[0].count), ("port_scan", 1));
+    // Still the same scan: not counted again.
+    r.feed(&syns[50..]);
+    let a = r.alerts();
+    assert_eq!((a.len(), a[0].count), (1, 1), "{a:?}");
+}
+
 #[test]
 fn scan_25_ports_one_alert_on_scanner_none_on_targets() {
     let mut r = rig(PAST_LEARNING);

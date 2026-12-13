@@ -53,7 +53,7 @@ use tracing::error;
 
 pub use assets::{AssetSource, Embedded, MemoryAssets};
 pub use error::ApiError;
-pub use pool::{POOL_SIZE, ReaderPool};
+pub use pool::{MAX_WAITING, POOL_SIZE, ReaderPool};
 
 use crate::health::HealthCounters;
 use crate::net::Networks;
@@ -314,11 +314,11 @@ fn is_csv_export(req: &Request) -> bool {
             .is_some_and(|q| q.split('&').any(|kv| kv == "format=csv"))
 }
 
-/// API answers are per-user data behind authentication: never cached.
+/// API answers are per-user data behind authentication: never cached,
+/// whatever a handler set.
 async fn no_store(mut res: Response) -> Response {
     res.headers_mut()
-        .entry(CACHE_CONTROL)
-        .or_insert(HeaderValue::from_static("no-store"));
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
 }
 

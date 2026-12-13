@@ -1298,12 +1298,12 @@ pub fn host_flows_csv_capped(
     Ok(None)
 }
 
-/// One CSV cell: a leading `= + - @ TAB CR` gets a `'` (no formula in a
-/// spreadsheet); a cell holding `;`, `"` or a line break is quoted, inner
-/// quotes doubled.
+/// One CSV cell: a leading `= + - @ TAB CR`, or `= + - @` after blanks, gets
+/// a `'` (no formula in a spreadsheet); a cell holding `;`, `"` or a line
+/// break is quoted, inner quotes doubled.
 pub fn csv_cell(s: &str) -> Cow<'_, str> {
     let mut v: Cow<'_, str> = s.into();
-    if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    if s.starts_with(['\t', '\r']) || s.trim_start().starts_with(['=', '+', '-', '@']) {
         v = format!("'{s}").into();
     }
     if v.contains([';', '"', '\n', '\r']) {
@@ -1447,6 +1447,9 @@ mod tests {
         assert_eq!(csv_cell("-2"), "'-2");
         assert_eq!(csv_cell("@SUM(A1)"), "'@SUM(A1)");
         assert_eq!(csv_cell("\tx"), "'\tx");
+        assert_eq!(csv_cell("  =1+1"), "'  =1+1");
+        assert_eq!(csv_cell("\u{a0}@x"), "'\u{a0}@x");
+        assert_eq!(csv_cell(" plain"), " plain");
         assert_eq!(csv_cell("a;b"), "\"a;b\"");
         assert_eq!(csv_cell("say \"hi\""), "\"say \"\"hi\"\"\"");
         assert_eq!(csv_cell("a\nb"), "\"a\nb\"");

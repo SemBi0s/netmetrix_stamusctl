@@ -246,8 +246,9 @@ struct Entry {
 #[derive(Debug, Default)]
 struct Scan {
     window: ScanWindow,
-    /// At or above `scan_min_ports` at the last attempt: alert once per crossing.
-    above: bool,
+    /// Alerted since the window last reached `scan_min_ports`: one alert per
+    /// scan, however long it lasts.
+    alerted: bool,
     last: Option<DateTime<Utc>>,
 }
 
@@ -580,16 +581,15 @@ impl BaselineState {
         let n = s.window.push(ts, peer, key);
         let min = g.settings.scan_min_ports as usize;
         if n < min {
-            s.above = false;
+            s.alerted = false;
             return;
         }
-        if s.above {
+        // Marked only once it alerts: a scan under way when the learning ends
+        // (or when the kind is switched on) is not missed.
+        if s.alerted || !(g.alerting && Self::enabled(g.settings, AlertKind::PortScan)) {
             return;
         }
-        s.above = true;
-        if !(g.alerting && Self::enabled(g.settings, AlertKind::PortScan)) {
-            return;
-        }
+        s.alerted = true;
         let mut targets: Vec<u128> = s.window.pairs().map(|p| p.0).collect();
         targets.sort_unstable();
         targets.dedup();
