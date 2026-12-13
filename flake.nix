@@ -2,7 +2,7 @@
   description = "Flake for stamusctl";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     flake-utils.url = "github:numtide/flake-utils";
   };
 
@@ -23,10 +23,10 @@
 
             src = ./.;
 
-            vendorHash = "sha256-7J9ZkZpuu26z0N1/sDdQ6zn8EUMdBrmLadZX9EdnHi8=";
+            vendorHash = "sha256-OQeUaQ5e8Mf7soWOb0KN5RnNU7cBavsLnm3t3ig43zg=";
 
             subPackages = "cmd";
-            CGO_ENABLED = 0;
+            env.CGO_ENABLED = 0;
 
             nativeBuildInputs = [ pkgs.installShellFiles ];
 

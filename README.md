@@ -472,7 +472,7 @@ stamusctl provides first-class NixOS support through both the `nix` CLI command 
 
 ### Flake Outputs
 
-The root `flake.nix` (inputs: `nixpkgs` nixos-25.05, `flake-utils`) provides:
+The root `flake.nix` (inputs: `nixpkgs` nixos-26.11, `flake-utils`) provides:
 
 | Output | System | Description |
 |--------|--------|-------------|
@@ -665,7 +665,7 @@ When reporting bugs or requesting features:
 
 #### Prerequisites
 
-- Go 1.22 or later
+- Go 1.26.12 or later
 - Docker and Docker Compose
 - Git
 

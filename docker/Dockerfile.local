@@ -3,7 +3,7 @@ FROM docker:27.3.1-alpine3.20 AS docker
 RUN /usr/local/bin/dockerd-entrypoint.sh || exit 0
 
 
-FROM golang:1.22-alpine3.20 AS Coder
+FROM golang:1.26-alpine AS Coder
 
 COPY --from=docker /certs /certs
 
