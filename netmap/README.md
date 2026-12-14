@@ -37,7 +37,7 @@ Netmap reads environment variables only. An empty variable counts as unset.
 | `NETMAP_RETENTION_MINUTE_DAYS` | `7` | Minute rollups. |
 | `NETMAP_RETENTION_HOUR_DAYS` | `365` | Hour rollups. |
 | `NETMAP_RETENTION_REPLAY_DAYS` | `30` | Replays, counted from their last import. |
-| `NETMAP_MEMORY_LIMIT` | `512MB` | DuckDB `memory_limit` (set by the stamusctl template from `netmap.memoryLimit`). |
+| `NETMAP_MEMORY_LIMIT` | `512MB` | DuckDB `memory_limit` (set by the nmxstamusctl template from `netmap.memoryLimit`). |
 | `NETMAP_DUCKDB_MEMORY_LIMIT` | unset | Same, outside the template; wins over `NETMAP_MEMORY_LIMIT`. |
 | `NETMAP_GRAPH_MAX_EDGES` | `2500` | Edge cap of the Graphe page. |
 | `NETMAP_BACKFILL` | `false` | On the very first start, read the rotated files and `eve.json` from the beginning instead of from the end. |
@@ -63,7 +63,7 @@ start with a French message naming the variable. The kinds are listed under
 
 The authoritative list, with the memory caveats, is the module doc of
 `crates/netmap-server/src/config.rs`. In ClearNDR, netmap is enabled
-through stamusctl (`netmap.*` keys); see the README of the templates
+through nmxstamusctl (`netmap.*` keys); see the README of the templates
 repository.
 
 ## Baseline alerts
@@ -167,7 +167,7 @@ about 30 s of their flow being read.
 `Content-Type: application/json`, even without a body. In ClearNDR, the
 nginx login check covers all of them.
 
-No stamusctl template key is needed: the defaults above suit a sensor, and
+No nmxstamusctl template key is needed: the defaults above suit a sensor, and
 the Paramètres page changes them per installation. To set other defaults
 outside the UI, add `NETMAP_BASELINE_*` variables to the container.
 
