@@ -18,7 +18,7 @@ The ISO is based on `installation-cd-graphical-base.nix` from nixpkgs and includ
 -   **stamusctl** available system-wide
 -   Firewall disabled for easy network setup
 -   Hostname: `stamusctl-live`
--   NixOS 25.05
+-   NixOS 26.11
 
 The resulting ISO is written to `result/iso/stamusctl-live.iso`.
 
@@ -41,4 +41,4 @@ The root `flake.nix` uses this file and defines:
 | `checks.x86_64-linux.nixos-test` | x86_64-linux | VM integration test (imports `tests/nixos/vm-test.nix`) |
 | `checks.x86_64-linux.iso-test`   | x86_64-linux | ISO graphical test (imports `tests/nixos/iso-test.nix`) |
 
-Inputs: `nixpkgs` (nixos-25.05), `flake-utils`.
+Inputs: `nixpkgs` (nixos-26.11), `flake-utils`.

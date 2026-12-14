@@ -49,14 +49,14 @@ jobs:
         strategy:
             matrix:
                 include:
-                    - { runner: ubuntu-latest, os: linux, arch: amd64, go-version: 1.22 }
-                    # - { runner: macos-latest, os: darwin, arch: amd64, go-version: 1.22 }
+                    - { runner: ubuntu-latest, os: linux, arch: amd64 }
+                    # - { runner: macos-latest, os: darwin, arch: amd64 }
         steps:
             - uses: actions/checkout@v4
-            - name: Setup Go ${{ matrix.go-version }}
+            - name: Setup Go
               uses: actions/setup-go@v5
               with:
-                  go-version: ${{ matrix.go-version }}
+                  go-version-file: go.mod
             - name: Build
               run: VERSION=${{ needs.get-version.outputs.version }} make cli && mv dist/stamusctl dist/stamusctl-${{matrix.os}}-${{matrix.arch}}
             - name: Upload
@@ -72,14 +72,14 @@ jobs:
         strategy:
             matrix:
                 include:
-                    - { runner: ubuntu-latest, os: linux, arch: amd64, go-version: 1.22 }
-                    # - { runner: macos-latest, os: darwin, arch: amd64, go-version: 1.22 }
+                    - { runner: ubuntu-latest, os: linux, arch: amd64 }
+                    # - { runner: macos-latest, os: darwin, arch: amd64 }
         steps:
             - uses: actions/checkout@v4
-            - name: Setup Go ${{ matrix.go-version }}
+            - name: Setup Go
               uses: actions/setup-go@v5
               with:
-                  go-version: ${{ matrix.go-version }}
+                  go-version-file: go.mod
             - name: Build
               run: VERSION=${{ needs.get-version.outputs.version }} make daemon && mv dist/stamusd dist/stamusd-${{matrix.os}}-${{matrix.arch}}
             - name: Upload
@@ -95,7 +95,7 @@ jobs:
         strategy:
             matrix:
                 include:
-                    - { runner: ubuntu-latest, os: linux, arch: amd64, go-version: 1.22 }
+                    - { runner: ubuntu-latest, os: linux, arch: amd64 }
 
         steps:
             - name: Checkout
