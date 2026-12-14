@@ -2444,6 +2444,33 @@ mod baseline_api {
     }
 
     #[tokio::test]
+    async fn a_saved_change_that_cannot_be_read_back_says_so() {
+        let app = empty_app();
+        // Saving works, reading the learning facts does not.
+        exec(&app, "DROP TABLE baseline_seen");
+        for (method, body, expect) in [
+            (Method::PUT, json!({"scan_min_ports": 77}).to_string(), 77),
+            (Method::DELETE, String::new(), 25),
+        ] {
+            let (s, v) = call(
+                &app,
+                method.clone(),
+                "/netmap/api/settings",
+                Some(("application/json", &body)),
+            )
+            .await;
+            assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{method}: {v}");
+            assert!(
+                error_text(&v).contains("Paramètres enregistrés"),
+                "{method}: {v}"
+            );
+            assert_eq!(shared(&app).scan_min_ports, expect, "{method}: applied");
+            let saved = count(&app, "SELECT count(*) FROM settings");
+            assert_eq!(saved, i64::from(method == Method::PUT), "{method}");
+        }
+    }
+
+    #[tokio::test]
     async fn put_settings_out_of_range_400_french() {
         let app = empty_app();
         for (body, needle) in [

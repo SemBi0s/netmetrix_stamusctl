@@ -16,6 +16,7 @@ ARG WASM_BINDGEN_VERSION=0.2.130
 # Cargo.lock, so there is no hash to maintain per architecture. The layer is cached until a version changes.
 # One cargo registry cache per branch of the build: the stages run in parallel,
 # and two cargo processes unpacking into the same cache fail ("File exists").
+# sharing=locked makes separate builds on one machine take turns as well.
 FROM rust:1.100-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578 AS tools
 # Cap build parallelism: DuckDB C++ units need 1-2 GB each (a 16-way
 # build exhausted a 16 GB WSL VM). Override with --build-arg CARGO_BUILD_JOBS=n.
@@ -26,7 +27,7 @@ ARG WASM_BINDGEN_VERSION
 RUN apt-get update \
  && apt-get install -y --no-install-recommends g++ make pkg-config \
  && rm -rf /var/lib/apt/lists/*
-RUN --mount=type=cache,id=cargo-registry-tools,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,id=cargo-registry-tools,sharing=locked,target=/usr/local/cargo/registry \
     cargo install --locked --version "${TRUNK_VERSION}" trunk \
  && cargo install --locked --version "${WASM_BINDGEN_VERSION}" wasm-bindgen-cli
 
@@ -63,7 +64,7 @@ RUN rustup target add wasm32-unknown-unknown
 # Leptos type erasure (smaller wasm). Set per target, not as a global RUSTFLAGS, so host build scripts and
 # proc macros are unaffected (this is the same value as .cargo/config.toml). No `dev-gallery` feature.
 ENV CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="--cfg erase_components"
-RUN --mount=type=cache,id=cargo-registry-web,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,id=cargo-registry-web,sharing=locked,target=/usr/local/cargo/registry \
     cargo build --locked --profile wasm-release --target wasm32-unknown-unknown -p netmap-web --bins
 
 # ---- web: Leptos WASM app (trunk) -----------------------------------------------------------------
@@ -102,7 +103,7 @@ COPY --from=web /src/crates/netmap-web/dist /
 
 # ---- server-deps: third-party crates for the server (cached layer; duckdb bundled is slow) -------
 FROM deps-base AS server-deps
-RUN --mount=type=cache,id=cargo-registry-server,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,id=cargo-registry-server,sharing=locked,target=/usr/local/cargo/registry \
     cargo build --release --locked -p netmap-server
 
 # ---- server: netmap binary with the web assets embedded -----------------------------------------

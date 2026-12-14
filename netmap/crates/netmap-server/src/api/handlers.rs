@@ -489,9 +489,11 @@ fn settings_view(
 /// end** even when the request is dropped (API timeout, client gone): the
 /// DB and the shared settings never disagree. The answer is read in that
 /// step too, not through the reader pool: once saved, a change is never
-/// answered with the pool's 503. Lock order: `settings_write`, then the
-/// store lock, released before the settings write lock (see
-/// `AppState::baseline_settings`).
+/// answered with the pool's 503. It is read after the new values are
+/// published, so a failure or a panic there cannot hold them back; the
+/// error then says that the change was saved. Lock order:
+/// `settings_write`, then the store lock, released before the settings
+/// write lock (see `AppState::baseline_settings`).
 async fn write_settings(st: &AppState, patch: Option<serde_json::Value>) -> ApiResult {
     let store = st.store.clone();
     let shared = st.baseline_settings.clone();
@@ -500,26 +502,21 @@ async fn write_settings(st: &AppState, patch: Option<serde_json::Value>) -> ApiR
     let retention = st.retention;
     let task = tokio::task::spawn_blocking(move || {
         let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
-        let (values, view) = super::with_store_blocking(&store, |s| {
-            let values = match &patch {
-                Some(p) => match settings::save(s.writer(), p, &defaults) {
-                    Ok(v) => v.values,
-                    Err(SettingsError::Db(e)) => return Err(e),
-                    Err(e) => return Ok(Err(ApiError::bad(e.to_string()))),
-                },
-                None => {
-                    settings::reset(s.writer())?;
-                    (*defaults).clone()
-                }
-            };
-            // Saved: a failure to read the answer must not keep the values
-            // from being published below.
-            let view = settings_view(s.writer(), &defaults, &retention);
-            Ok(Ok((values, view)))
+        let values = super::with_store_blocking(&store, |s| match &patch {
+            Some(p) => match settings::save(s.writer(), p, &defaults) {
+                Ok(v) => Ok(Ok(v.values)),
+                Err(SettingsError::Db(e)) => Err(e),
+                Err(e) => Ok(Err(ApiError::bad(e.to_string()))),
+            },
+            None => {
+                settings::reset(s.writer())?;
+                Ok(Ok((*defaults).clone()))
+            }
         })??;
         // The store lock is released: only now the settings write lock.
         *shared.write().unwrap_or_else(|e| e.into_inner()) = values;
-        view.map_err(|e| ApiError::internal(&e))
+        super::with_store_blocking(&store, |s| settings_view(s.writer(), &defaults, &retention))
+            .map_err(|_| ApiError::SavedUnread)
     });
     match task.await {
         Ok(r) => json(r?),
