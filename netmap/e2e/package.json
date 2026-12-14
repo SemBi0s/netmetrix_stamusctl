@@ -1,0 +1,11 @@
+{
+  "name": "netmap-e2e",
+  "private": true,
+  "description": "Browser smoke tests of the Netmap viewer (run with ./run.sh)",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
+  }
+}

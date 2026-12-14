@@ -1,0 +1,853 @@
+//! Hot/cold archive, replay datasets and retention (spec §5.2, §5.3).
+//!
+//! Layout: `data_dir/<table>/dataset=<dir>/day=YYYY-MM-DD/part-<unix_ms>.parquet`
+//! where `<dir>` is [`dataset_dir_name`] of the dataset id. Several parts per
+//! day are allowed (late live events, re-imported replays).
+//!
+//! **Crash safety.** A part is written to `*.tmp`, fsynced and renamed inside
+//! the transaction that then deletes the exported hot rows, records the part
+//! in `archive_parts` and re-creates the view; the commit is the only point
+//! where the part starts to count. A crash before the commit leaves an
+//! unlisted `part-*.parquet` (its rows are still hot): views never read it,
+//! because they list `archive_parts` explicitly instead of globbing, and
+//! [`cleanup_orphans`] deletes it at the next open, with any `*.tmp`.
+//!
+//! **Consistent snapshot.** COPY and DELETE use the same `(dataset, day)`
+//! predicate in one transaction while `&mut self` is held, so no batch can
+//! slip in between. Rows arriving later for an archived day go to the hot
+//! table and become an extra part at the next run.
+//!
+//! **IP encoding in Parquet.** DuckDB's Parquet writer stores `UHUGEINT` as
+//! DOUBLE (lossy), so each IP column `x` is written as two `UBIGINT` columns
+//! `x_hi` (high 64 bits) and `x_lo` (low 64 bits); the `v_<table>` views
+//! rebuild `x` as `(x_hi::UHUGEINT << 64) | x_lo`. `TIMESTAMPTZ`, `DATE`,
+//! `VARCHAR[]` and the unsigned types round-trip natively.
+//!
+//! **Partitioning.** `dataset` and `day` are kept as ordinary columns in each
+//! file (the directory names are encoded and only for humans/retention), so
+//! views read with `hive_partitioning = false`; row-group min/max stats on
+//! `day` and `dataset` still let DuckDB skip non-matching files.
+//!
+//! **Lock time.** Every method takes `&mut self` (the collector's store
+//! mutex). [`Store::archive_next`] archives one (table, dataset, day) part
+//! per call, so a caller looping on it holds the lock for at most one
+//! table-day COPY (≈ 1–2 s per million raw rows on 2 threads, well under a
+//! second for a typical day). `roll_over`/`seal_idle_replays` loop the same
+//! steps while holding the lock for the whole call. Retention and
+//! `delete_dataset` only touch metadata (milliseconds); their file unlinks
+//! are deferred to the next maintenance call so in-flight readers never
+//! lose a file they listed.
+//!
+//! **Queries** (Tasks 7–8) use [`scan_sql`], which reads only the parts of
+//! one dataset and day range; the `v_<table>` views list every part and are
+//! for ad-hoc/health use.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
+use duckdb::types::Value;
+use duckdb::{Connection, params};
+use tracing::{error, info};
+
+use super::{Store, ts};
+
+/// Live data stays hot until this long after the end of its UTC day.
+const GRACE: TimeDelta = TimeDelta::minutes(10);
+/// A replay with no new event for this long is sealed to Parquet.
+const REPLAY_IDLE: TimeDelta = TimeDelta::minutes(10);
+/// A part whose export failed is skipped for this long, then tried again.
+pub const PART_RETRY: TimeDelta = TimeDelta::minutes(10);
+/// `hosts` / `host_names` rows unseen for this many days are dropped.
+pub const HOST_RETENTION_DAYS: i64 = 365;
+
+/// Longest encoded directory name before it is shortened with a hash.
+const MAX_DIR_NAME: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retention {
+    pub raw_days: u32,
+    pub minute_days: u32,
+    pub hour_days: u32,
+    pub replay_days: u32,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Retention {
+            raw_days: 30,
+            minute_days: 7,
+            hour_days: 365,
+            replay_days: 30,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Raw,
+    Minute,
+    Hour,
+}
+
+struct Table {
+    name: &'static str,
+    kind: Kind,
+    /// UHUGEINT columns, split into `_hi`/`_lo` in Parquet.
+    ips: &'static [&'static str],
+    /// Sort order of the exported rows (time, then source).
+    order: &'static str,
+    /// Rollups: `GROUP BY` key columns and summed columns, for compaction.
+    compact: Option<(&'static str, &'static [&'static str])>,
+}
+
+const CONV_KEYS: &str =
+    "dataset, bucket, day, src_ip, dst_ip, proto, src_port, dst_port, app_proto";
+const CONV_SUMS: &[&str] = &["bytes_ts", "bytes_tc", "pkts", "flows"];
+const HOST_KEYS: &str = "dataset, bucket, day, ip";
+const HOST_SUMS: &[&str] = &["bytes_out", "bytes_in", "flows_out", "flows_in"];
+const SRC_DST: &[&str] = &["src_ip", "dst_ip"];
+const TS_SRC: &str = "ts, src_ip_hi, src_ip_lo";
+const BUCKET_SRC: &str = "bucket, src_ip_hi, src_ip_lo";
+
+const TABLES: &[Table] = &[
+    Table {
+        name: "flows",
+        kind: Kind::Raw,
+        ips: SRC_DST,
+        order: "ts_end, src_ip_hi, src_ip_lo",
+        compact: None,
+    },
+    Table {
+        name: "dns",
+        kind: Kind::Raw,
+        ips: SRC_DST,
+        order: TS_SRC,
+        compact: None,
+    },
+    Table {
+        name: "tls",
+        kind: Kind::Raw,
+        ips: SRC_DST,
+        order: TS_SRC,
+        compact: None,
+    },
+    Table {
+        name: "http",
+        kind: Kind::Raw,
+        ips: SRC_DST,
+        order: TS_SRC,
+        compact: None,
+    },
+    Table {
+        name: "files",
+        kind: Kind::Raw,
+        ips: SRC_DST,
+        order: TS_SRC,
+        compact: None,
+    },
+    Table {
+        name: "alerts",
+        kind: Kind::Raw,
+        ips: SRC_DST,
+        order: TS_SRC,
+        compact: None,
+    },
+    Table {
+        name: "conv_1m",
+        kind: Kind::Minute,
+        ips: SRC_DST,
+        order: BUCKET_SRC,
+        compact: Some((CONV_KEYS, CONV_SUMS)),
+    },
+    Table {
+        name: "conv_1h",
+        kind: Kind::Hour,
+        ips: SRC_DST,
+        order: BUCKET_SRC,
+        compact: Some((CONV_KEYS, CONV_SUMS)),
+    },
+    Table {
+        name: "host_1m",
+        kind: Kind::Minute,
+        ips: &["ip"],
+        order: "bucket, ip_hi, ip_lo",
+        compact: Some((HOST_KEYS, HOST_SUMS)),
+    },
+    Table {
+        name: "host_1h",
+        kind: Kind::Hour,
+        ips: &["ip"],
+        order: "bucket, ip_hi, ip_lo",
+        compact: Some((HOST_KEYS, HOST_SUMS)),
+    },
+];
+
+/// Other tables carrying `dataset` (not archived, cleared by `delete_dataset`).
+const DATASET_TABLES: &[&str] = &["hosts", "host_names"];
+
+/// Directory name for a dataset id: bytes outside `[A-Za-z0-9._-]` are
+/// percent-encoded (so `/`, `'`, `%` and non-ASCII never reach a path or SQL
+/// literal unescaped; the mapping is injective). The whole ids `.` and `..`
+/// become `%2E` and `%2E%2E` (a plain encoding never contains `%2E`); `""`
+/// is refused (the collector never produces it). Encodings longer than 200 bytes are cut and suffixed with
+/// `~<fnv64 hex>` (`~` never appears in a plain encoding). The original id is
+/// kept in the files, `archive_parts` and `datasets`.
+pub fn dataset_dir_name(id: &str) -> Result<String> {
+    match id {
+        "" => bail!("identifiant de jeu de données vide"),
+        "." => return Ok("%2E".to_owned()),
+        ".." => return Ok("%2E%2E".to_owned()),
+        _ => {}
+    }
+    let mut out = String::with_capacity(id.len());
+    for b in id.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    if out.len() > MAX_DIR_NAME {
+        let mut cut = 150;
+        // Never split a %XX escape.
+        while out.as_bytes()[cut - 1] == b'%' || out.as_bytes()[cut - 2] == b'%' {
+            cut -= 1;
+        }
+        out.truncate(cut);
+        out.push_str(&format!("~{:016x}", fnv1a(id.as_bytes())));
+    }
+    Ok(out)
+}
+
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// SQL string literal (for paths only; ids are always bound as parameters).
+fn lit(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn path_str(p: &Path) -> Result<&str> {
+    p.to_str()
+        .with_context(|| format!("non UTF-8 path {}", p.display()))
+}
+
+/// `SELECT` for one table's parquet side: IPs split into `_hi`/`_lo`.
+fn split_ips(t: &Table, from: &str) -> String {
+    let mut cols = Vec::new();
+    for c in t.ips {
+        cols.push(format!("({c} >> 64)::UBIGINT AS {c}_hi"));
+        cols.push(format!(
+            "({c} & 18446744073709551615::UHUGEINT)::UBIGINT AS {c}_lo"
+        ));
+    }
+    format!(
+        "SELECT * EXCLUDE ({}), {} FROM ({from}) ORDER BY {}",
+        t.ips.join(", "),
+        cols.join(", "),
+        t.order
+    )
+}
+
+fn export_query(t: &Table) -> String {
+    let src = match t.compact {
+        None => format!("SELECT * FROM {} WHERE dataset = ? AND day = ?", t.name),
+        Some((keys, sums)) => {
+            let sums = sums
+                .iter()
+                .map(|c| format!("sum({c})::UBIGINT AS {c}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "SELECT {keys}, {sums} FROM {} WHERE dataset = ? AND day = ? GROUP BY {keys}",
+                t.name
+            )
+        }
+    };
+    split_ips(t, &src)
+}
+
+/// `SELECT` over the given parts (paths relative to `data_dir`), IPs rebuilt
+/// as `UHUGEINT`. `union_by_name` tolerates parts written by an older schema
+/// (views); the query helper omits it because the schema is fixed.
+fn parquet_select(
+    t: &Table,
+    data_dir: &Path,
+    files: &[String],
+    union_by_name: bool,
+) -> Result<String> {
+    let list = files
+        .iter()
+        .map(|f| Ok(lit(path_str(&data_dir.join(f))?)))
+        .collect::<Result<Vec<_>>>()?
+        .join(", ");
+    let excl = t
+        .ips
+        .iter()
+        .flat_map(|c| [format!("{c}_hi"), format!("{c}_lo")])
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rebuilt = t
+        .ips
+        .iter()
+        .map(|c| format!("(({c}_hi::UHUGEINT << 64) | {c}_lo::UHUGEINT) AS {c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let ubn = if union_by_name {
+        ", union_by_name = true"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "SELECT * EXCLUDE ({excl}), {rebuilt} FROM read_parquet([{list}], \
+         hive_partitioning = false{ubn})"
+    ))
+}
+
+fn table(name: &str) -> Result<&'static Table> {
+    TABLES
+        .iter()
+        .find(|t| t.name == name)
+        .with_context(|| format!("unknown archived table {name:?}"))
+}
+
+/// (Re)creates `v_<table>`: hot table `UNION ALL BY NAME` the listed parts.
+/// For ad-hoc and health use: it lists every part, so API queries use
+/// [`scan_sql`] instead.
+fn refresh_view(conn: &Connection, data_dir: &Path, t: &Table) -> Result<()> {
+    let mut st =
+        conn.prepare("SELECT file FROM archive_parts WHERE table_name = ? ORDER BY file")?;
+    let files: Vec<String> = st
+        .query_map([t.name], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let sql = if files.is_empty() {
+        format!("CREATE OR REPLACE VIEW v_{0} AS SELECT * FROM {0}", t.name)
+    } else {
+        format!(
+            "CREATE OR REPLACE VIEW v_{0} AS SELECT * FROM {0} UNION ALL BY NAME {1}",
+            t.name,
+            parquet_select(t, data_dir, &files, true)?
+        )
+    };
+    conn.execute_batch(&sql)
+        .with_context(|| format!("refreshing view v_{}", t.name))
+}
+
+/// Query source for one archived table, restricted to `dataset` and the
+/// inclusive UTC day range `[from, to]`: the hot table filtered on both,
+/// `UNION ALL BY NAME` a `read_parquet` of **only** the parts of that dataset
+/// and range (from `archive_parts`). Returns a `SELECT` to use as
+/// `FROM (<sql>) AS s` and its parameters (bind them first, in order).
+///
+/// - Run the `archive_parts` read and the query in **one read transaction**
+///   on the same connection: a part committed in between would otherwise
+///   leave its rows neither hot (deleted) nor listed (not yet read).
+/// - Always also bound `ts`/`bucket` in the outer query; IP filters cannot
+///   use Parquet statistics (IPs are stored as `_hi`/`_lo` and rebuilt), so
+///   a query on a host must carry a day/time bound to stay cheap.
+pub fn scan_sql(
+    conn: &Connection,
+    data_dir: &Path,
+    table_name: &str,
+    dataset: &str,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<(String, Vec<Value>)> {
+    let t = table(table_name)?;
+    let (from, to) = (from.to_string(), to.to_string());
+    let files: Vec<String> = conn
+        .prepare(
+            "SELECT file FROM archive_parts WHERE table_name = ? AND dataset = ? \
+             AND day BETWEEN ?::DATE AND ?::DATE ORDER BY file",
+        )?
+        .query_map(params![t.name, dataset, from, to], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let hot = format!(
+        "SELECT * FROM {} WHERE dataset = ? AND day BETWEEN ?::DATE AND ?::DATE",
+        t.name
+    );
+    let sql = if files.is_empty() {
+        hot
+    } else {
+        format!(
+            "{hot} UNION ALL BY NAME {}",
+            parquet_select(t, data_dir, &files, false)?
+        )
+    };
+    let params = vec![
+        Value::Text(dataset.to_owned()),
+        Value::Text(from),
+        Value::Text(to),
+    ];
+    Ok((sql, params))
+}
+
+pub(super) fn refresh_all(conn: &Connection, data_dir: &Path) -> Result<()> {
+    for t in TABLES {
+        refresh_view(conn, data_dir, t)?;
+    }
+    Ok(())
+}
+
+/// At open: deletes unlisted `part-*.parquet` (unfinished exports whose rows
+/// are still hot, or parts unlisted by retention/`delete_dataset` whose
+/// deferred unlink did not happen) and every `*.tmp`, forgets listed parts
+/// whose file has vanished, then refreshes the views.
+///
+/// Limitation: a listed part removed from disk **while the server runs** is
+/// only noticed here; until the next restart, queries reading it fail with an
+/// I/O error (views and [`scan_sql`] still list it).
+pub(super) fn startup(conn: &Connection, data_dir: &Path) -> Result<()> {
+    let listed: HashSet<String> = conn
+        .prepare("SELECT file FROM archive_parts")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for t in TABLES {
+        let root = data_dir.join(t.name);
+        for f in files_under(&root) {
+            let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let rel = f
+                .strip_prefix(data_dir)
+                .ok()
+                .and_then(|r| r.to_str())
+                .map(str::to_owned);
+            let orphan = name.ends_with(".tmp")
+                || (name.starts_with("part-")
+                    && name.ends_with(".parquet")
+                    && !rel.is_some_and(|r| listed.contains(&r)));
+            if orphan {
+                tracing::warn!(file = %f.display(), "removing unfinished archive part");
+                fs::remove_file(&f).with_context(|| format!("removing {}", f.display()))?;
+                prune_dirs(&f, data_dir);
+            }
+        }
+    }
+    for rel in &listed {
+        if !data_dir.join(rel).is_file() {
+            tracing::warn!(file = %rel, "archived part missing on disk; forgetting it");
+            conn.execute("DELETE FROM archive_parts WHERE file = ?", [rel])?;
+        }
+    }
+    refresh_all(conn, data_dir)
+}
+
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            match e.file_type() {
+                Ok(ft) if ft.is_dir() => out.extend(files_under(&p)),
+                Ok(ft) if ft.is_file() => out.push(p),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Removes the now-empty `day=` and `dataset=` directories above `file`.
+fn prune_dirs(file: &Path, data_dir: &Path) {
+    let mut dir = file.parent();
+    for _ in 0..2 {
+        match dir {
+            Some(d) if d != data_dir && fs::remove_dir(d).is_ok() => dir = d.parent(),
+            _ => break,
+        }
+    }
+}
+
+fn remove_parts(data_dir: &Path, files: &[String]) {
+    for rel in files {
+        let p = data_dir.join(rel);
+        if let Err(e) = fs::remove_file(&p)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            // Unlisted: removed by the next open's cleanup.
+            tracing::warn!(file = %p.display(), error = %e, "could not remove archive part");
+        }
+        prune_dirs(&p, data_dir);
+    }
+}
+
+fn fsync_dir(dir: &Path) {
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+/// Hot days of `dataset` in `table`, oldest first, optionally only days
+/// `< before`.
+fn hot_days(
+    conn: &Connection,
+    table: &str,
+    dataset: &str,
+    before: Option<&str>,
+) -> Result<Vec<String>> {
+    let days = conn
+        .prepare(&format!(
+            "SELECT DISTINCT day::VARCHAR AS d FROM {table} WHERE dataset = ? \
+             AND (?::DATE IS NULL OR day < ?::DATE) ORDER BY d"
+        ))?
+        .query_map(params![dataset, before, before], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(days)
+}
+
+/// What [`Store::next_part`] did.
+enum Step {
+    /// A part was archived, or its failure recorded.
+    Did,
+    /// Nothing to archive, but parts that failed are waiting for a retry.
+    Waiting,
+    Nothing,
+}
+
+impl Store {
+    /// One maintenance step for Task 9: archives at most **one**
+    /// (table, dataset, day) part — a live day past the grace first, else a
+    /// day of an idle unsealed replay — or marks a fully archived idle replay
+    /// sealed. Returns `false` when there is nothing left to do. The store
+    /// lock is thus held for at most one table-day COPY per call; call it in
+    /// a loop (releasing the lock in between) until it returns `false`.
+    /// Also performs the unlinks deferred by earlier calls.
+    pub fn archive_next(&mut self, now: DateTime<Utc>) -> Result<bool> {
+        self.flush_unlinks();
+        if self.next_live(now)? {
+            return Ok(true);
+        }
+        self.next_replay(now)
+    }
+
+    /// Archives every live day older than `today(now - 10 min)`.
+    /// Equivalent to looping [`Store::archive_next`] over live days.
+    pub fn roll_over(&mut self, now: DateTime<Utc>) -> Result<()> {
+        self.flush_unlinks();
+        while self.next_live(now)? {}
+        Ok(())
+    }
+
+    /// Archives all hot days of unsealed replay datasets idle for more than
+    /// 10 min (no batch since `imported_at`, which every batch refreshes) and
+    /// marks them sealed. A batch for a sealed replay reopens it
+    /// (`sealed_at = NULL`), so its new rows become extra parts here.
+    pub fn seal_idle_replays(&mut self, now: DateTime<Utc>) -> Result<()> {
+        self.flush_unlinks();
+        while self.next_replay(now)? {}
+        Ok(())
+    }
+
+    fn next_live(&mut self, now: DateTime<Utc>) -> Result<bool> {
+        let cutoff = (now - GRACE).date_naive().to_string();
+        Ok(matches!(
+            self.next_part("live", Some(&cutoff), now)?,
+            Step::Did
+        ))
+    }
+
+    fn next_replay(&mut self, now: DateTime<Utc>) -> Result<bool> {
+        let ids: Vec<String> = self
+            .conn
+            .prepare(
+                "SELECT id FROM datasets WHERE kind = 'replay' AND sealed_at IS NULL \
+                 AND imported_at <= ? AND id <> '' ORDER BY id",
+            )?
+            .query_map([ts(now - REPLAY_IDLE)], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for id in ids {
+            match self.next_part(&id, None, now)? {
+                Step::Did => return Ok(true),
+                // Not sealed while a part is still hot: the next replay.
+                Step::Waiting => continue,
+                Step::Nothing => {
+                    self.conn.execute(
+                        "UPDATE datasets SET sealed_at = ? WHERE id = ? AND sealed_at IS NULL",
+                        params![ts(now), id],
+                    )?;
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Archives the oldest hot part of `dataset` (days `< before`), skipping
+    /// parts that failed less than [`PART_RETRY`] ago. A failing part is
+    /// logged and skipped, so it never blocks the parts after it (nor the
+    /// hot file's size); it is tried again once its delay has passed.
+    fn next_part(
+        &mut self,
+        dataset: &str,
+        before: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Step> {
+        let mut waiting = false;
+        for t in TABLES {
+            for day in hot_days(&self.conn, t.name, dataset, before)? {
+                let k = (t.name.to_owned(), dataset.to_owned(), day.clone());
+                if self.failed_parts.get(&k).is_some_and(|at| now < *at) {
+                    waiting = true;
+                    continue;
+                }
+                match self.archive_part(t, dataset, &day) {
+                    Ok(()) => {
+                        if self.failed_parts.remove(&k).is_some() {
+                            info!(
+                                table = t.name,
+                                dataset, day, "archive part retried successfully"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        error!(
+                            table = t.name,
+                            dataset,
+                            day,
+                            "archiving a part failed: {e:#}; skipped, retried in {} min",
+                            PART_RETRY.num_minutes()
+                        );
+                        self.failed_parts.insert(k, now + PART_RETRY);
+                    }
+                }
+                return Ok(Step::Did);
+            }
+        }
+        Ok(if waiting {
+            Step::Waiting
+        } else {
+            Step::Nothing
+        })
+    }
+
+    /// Deletes live days older than each table's window, replays imported
+    /// more than `replay_days` ago and **live** hosts/names unseen for 365
+    /// days (replay hosts go with their dataset). Rollups still inside their
+    /// own window are kept. Unlisted files are unlinked by the next
+    /// maintenance call (or the next open), so in-flight readers that listed
+    /// them never hit a missing file.
+    pub fn apply_retention(&mut self, now: DateTime<Utc>, r: &Retention) -> Result<()> {
+        self.flush_unlinks();
+        let today = now.date_naive();
+        for t in TABLES {
+            let days = match t.kind {
+                Kind::Raw => r.raw_days,
+                Kind::Minute => r.minute_days,
+                Kind::Hour => r.hour_days,
+            };
+            let cutoff = (today - TimeDelta::days(i64::from(days))).to_string();
+            let tx = self.conn.transaction()?;
+            let files: Vec<String> = tx
+                .prepare(
+                    "SELECT file FROM archive_parts WHERE table_name = ? AND dataset = 'live' \
+                     AND day < ?::DATE",
+                )?
+                .query_map(params![t.name, cutoff], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            tx.execute(
+                "DELETE FROM archive_parts WHERE table_name = ? AND dataset = 'live' AND day < ?::DATE",
+                params![t.name, cutoff],
+            )?;
+            tx.execute(
+                &format!(
+                    "DELETE FROM {} WHERE dataset = 'live' AND day < ?::DATE",
+                    t.name
+                ),
+                [&cutoff],
+            )?;
+            refresh_view(&tx, &self.data_dir, t)?;
+            tx.commit().context("committing retention")?;
+            self.pending_unlink.extend(files);
+        }
+
+        let old: Vec<String> = self
+            .conn
+            .prepare(
+                "SELECT id FROM datasets WHERE kind = 'replay' AND imported_at < ? ORDER BY id",
+            )?
+            .query_map([ts(now - TimeDelta::days(i64::from(r.replay_days)))], |r| {
+                r.get(0)
+            })?
+            .collect::<Result<_, _>>()?;
+        for id in old {
+            self.unlist_dataset(&id)?;
+        }
+
+        let unseen = ts(now - TimeDelta::days(HOST_RETENTION_DAYS));
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM hosts WHERE dataset = 'live' AND last_seen < ?",
+            [&unseen],
+        )?;
+        tx.execute(
+            "DELETE FROM host_names WHERE dataset = 'live' AND last_seen < ?",
+            [&unseen],
+        )?;
+        tx.commit().context("committing host retention")?;
+        Ok(())
+    }
+
+    /// Removes a replay dataset: hot rows, `archive_parts` and its `datasets`
+    /// row now; its files at the next maintenance call (or open). Refuses
+    /// `live`; deleting an unknown id is a no-op.
+    pub fn delete_dataset(&mut self, id: &str) -> Result<()> {
+        if id == "live" {
+            bail!("le jeu de données « live » (Direct) ne peut pas être supprimé");
+        }
+        self.flush_unlinks();
+        self.unlist_dataset(id)
+    }
+
+    fn unlist_dataset(&mut self, id: &str) -> Result<()> {
+        self.failed_parts.retain(|(_, ds, _), _| ds != id);
+        let tx = self.conn.transaction()?;
+        let files: Vec<String> = tx
+            .prepare("SELECT file FROM archive_parts WHERE dataset = ?")?
+            .query_map([id], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        for t in TABLES
+            .iter()
+            .map(|t| t.name)
+            .chain(DATASET_TABLES.iter().copied())
+        {
+            tx.execute(&format!("DELETE FROM {t} WHERE dataset = ?"), [id])?;
+        }
+        tx.execute("DELETE FROM archive_parts WHERE dataset = ?", [id])?;
+        tx.execute("DELETE FROM datasets WHERE id = ?", [id])?;
+        refresh_all(&tx, &self.data_dir)?;
+        tx.commit().context("committing dataset deletion")?;
+        self.pending_unlink.extend(files);
+        Ok(())
+    }
+
+    /// Unlinks the parts unlisted by an earlier call.
+    fn flush_unlinks(&mut self) {
+        let files = std::mem::take(&mut self.pending_unlink);
+        remove_parts(&self.data_dir, &files);
+    }
+
+    /// (Re)creates every `v_<table>` view from the hot table and the parts
+    /// listed in `archive_parts` (never a glob: unlisted files are ignored).
+    pub fn refresh_views(&self) -> Result<()> {
+        refresh_all(&self.conn, &self.data_dir)
+    }
+
+    /// [`scan_sql`] on the store's own connection.
+    pub fn scan_sql(
+        &self,
+        table: &str,
+        dataset: &str,
+        from: NaiveDate,
+        to: NaiveDate,
+    ) -> Result<(String, Vec<Value>)> {
+        scan_sql(&self.conn, &self.data_dir, table, dataset, from, to)
+    }
+
+    /// Directory holding `netmap.duckdb` and the archive.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Exports the hot rows of one (table, dataset, day) to a new part and
+    /// deletes them, atomically (see the module docs).
+    fn archive_part(&mut self, t: &Table, dataset: &str, day: &str) -> Result<()> {
+        let rel_dir = format!(
+            "{}/dataset={}/day={day}",
+            t.name,
+            dataset_dir_name(dataset)?
+        );
+        let dir = self.data_dir.join(&rel_dir);
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let mut ms = Utc::now().timestamp_millis();
+        let (rel, path, tmp) = loop {
+            let rel = format!("{rel_dir}/part-{ms}.parquet");
+            let path = self.data_dir.join(&rel);
+            let tmp = path.with_extension("parquet.tmp");
+            if !path.exists() && !tmp.exists() {
+                break (rel, path, tmp);
+            }
+            ms += 1;
+        };
+
+        let tx = self.conn.transaction()?;
+        let copy = format!(
+            "COPY ({}) TO {} (FORMAT parquet, COMPRESSION zstd)",
+            export_query(t),
+            lit(path_str(&tmp)?)
+        );
+        let exported = tx
+            .execute(&copy, params![dataset, day])
+            .with_context(|| format!("exporting {rel}"))?;
+        if exported == 0 {
+            // Callers only ask for days that have hot rows: never loop on this.
+            drop(tx);
+            let _ = fs::remove_file(&tmp);
+            prune_dirs(&tmp, &self.data_dir);
+            bail!("no row exported for {rel}");
+        }
+        let result = (|| -> Result<()> {
+            fs::File::open(&tmp)?.sync_all()?;
+            fs::rename(&tmp, &path).with_context(|| format!("renaming {}", tmp.display()))?;
+            fsync_dir(&dir);
+            tx.execute(
+                &format!("DELETE FROM {} WHERE dataset = ? AND day = ?::DATE", t.name),
+                params![dataset, day],
+            )?;
+            tx.execute(
+                "INSERT INTO archive_parts (table_name, dataset, day, file, rows, created_at) \
+                 VALUES (?, ?, ?::DATE, ?, ?, ?)",
+                params![t.name, dataset, day, rel, exported as u64, ts(Utc::now())],
+            )?;
+            refresh_view(&tx, &self.data_dir, t)?;
+            tx.commit().context("committing archive part")?;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            // Not committed: the rows are still hot, the file must not stay.
+            let _ = fs::remove_file(&tmp);
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dir_names_are_safe_and_distinct() {
+        assert_eq!(dataset_dir_name("live").unwrap(), "live");
+        assert_eq!(
+            dataset_dir_name("eternalblue.pcap").unwrap(),
+            "eternalblue.pcap"
+        );
+        assert_eq!(dataset_dir_name("../etc").unwrap(), "..%2Fetc");
+        assert_eq!(dataset_dir_name("a/b.pcap").unwrap(), "a%2Fb.pcap");
+        assert_eq!(dataset_dir_name("a%2Fb.pcap").unwrap(), "a%252Fb.pcap");
+        assert_eq!(
+            dataset_dir_name("x'; DROP TABLE flows;--.pcap").unwrap(),
+            "x%27%3B%20DROP%20TABLE%20flows%3B--.pcap"
+        );
+        assert_eq!(dataset_dir_name("é").unwrap(), "%C3%A9");
+        assert!(dataset_dir_name("").is_err());
+        assert_eq!(dataset_dir_name(".").unwrap(), "%2E");
+        assert_eq!(dataset_dir_name("..").unwrap(), "%2E%2E");
+        assert_eq!(dataset_dir_name("...").unwrap(), "...");
+        assert_eq!(dataset_dir_name("%2E").unwrap(), "%252E");
+        let long = "日".repeat(200);
+        let a = dataset_dir_name(&long).unwrap();
+        let b = dataset_dir_name(&format!("{long}x")).unwrap();
+        assert!(a.len() <= MAX_DIR_NAME && a != b, "{a}");
+        assert!(!a.contains('/'));
+    }
+}

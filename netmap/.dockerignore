@@ -1,0 +1,17 @@
+# Build context is netmap/. Keep it small and reproducible.
+target/
+**/target/
+**/dist/
+**/node_modules/
+e2e/
+.git
+.gitignore
+*.md
+# The image pins its own toolchain (rust:1.100-slim); a rust-toolchain.toml
+# would make rustup try to fetch a different "1.100" toolchain in the build.
+rust-toolchain.toml
+# Never ship data or secrets in the build context.
+*.duckdb
+*.parquet
+.env*
+**/data/*.duckdb

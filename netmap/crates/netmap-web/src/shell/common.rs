@@ -1,0 +1,130 @@
+use leptos::prelude::*;
+
+#[component]
+pub fn EmptyState(
+    #[prop(optional, into)] title: Option<String>,
+    #[prop(optional, into)] text: Option<String>,
+) -> impl IntoView {
+    let title = title.unwrap_or_else(|| "Aucune donnée sur cette période".into());
+    let text =
+        text.unwrap_or_else(|| "Vérifiez la période ou le jeu de données sélectionné.".into());
+    view! {
+        <div class="empty-state" role="status">
+            <p class="empty-state__title">{title}</p>
+            <p class="empty-state__text">{text}</p>
+        </div>
+    }
+}
+
+#[component]
+pub fn LoadingBar() -> impl IntoView {
+    view! {
+        <div class="loading-bar" role="progressbar" aria-label="Chargement en cours">
+            <span class="loading-bar__fill"></span>
+        </div>
+    }
+}
+
+#[component]
+pub fn ErrorBanner(#[prop(into)] message: String) -> impl IntoView {
+    view! {
+        <div class="error-banner" role="alert">
+            <strong>"Erreur : "</strong>
+            {message}
+        </div>
+    }
+}
+
+#[component]
+pub fn NotFound() -> impl IntoView {
+    view! {
+        <EmptyState
+            title="Page introuvable"
+            text="Utilisez les onglets pour revenir à la carte."
+        />
+    }
+}
+
+/// Inline confirmation (`alertdialog`): focus goes to "Confirmer" when it
+/// opens, Escape or "Annuler" cancels, and focus returns to the control that
+/// opened it. When that control is gone after the action (a bar that
+/// closes, a button the new state hides), the page calls [`refocus_if_lost`].
+#[component]
+pub fn ConfirmBar(
+    /// Accessible name of the dialog.
+    #[prop(into)]
+    label: String,
+    #[prop(into)] text: Signal<String>,
+    #[prop(into)] busy: Signal<bool>,
+    on_confirm: Callback<()>,
+    on_cancel: Callback<()>,
+) -> impl IntoView {
+    let trigger = send_wrapper::SendWrapper::new(document().active_element());
+    let back = move || {
+        if let Some(t) = trigger
+            .as_ref()
+            .and_then(|e| wasm_bindgen::JsCast::dyn_ref::<web_sys::HtmlElement>(e))
+        {
+            let _ = t.focus();
+        }
+    };
+    let back2 = back.clone();
+    let cancel = move || {
+        on_cancel.run(());
+        back();
+    };
+    let cancel2 = cancel.clone();
+    let ok = NodeRef::<leptos::html::Button>::new();
+    Effect::new(move |_| {
+        if let Some(b) = ok.get() {
+            let _ = b.focus();
+        }
+    });
+    view! {
+        <span
+            class="dataset-row__confirm"
+            role="alertdialog"
+            aria-label=label
+            on:keydown=move |ev| {
+                if ev.key() == "Escape" {
+                    ev.stop_propagation();
+                    cancel();
+                }
+            }
+        >
+            {move || text.get()}
+            <button type="button" class="nmx-btn nmx-btn--danger nmx-btn--sm" node_ref=ok
+                disabled=move || busy.get()
+                on:click=move |_| {
+                    on_confirm.run(());
+                    back2();
+                }>
+                "Confirmer"
+            </button>
+            <button type="button" class="nmx-btn nmx-btn--ghost nmx-btn--sm"
+                on:click=move |_| cancel2()>
+                "Annuler"
+            </button>
+        </span>
+    }
+}
+
+/// On the next frame (after the DOM update), when focus was lost (on
+/// `<body>`, or on an element that left the page), moves it to the element
+/// `fallback` finds.
+pub fn refocus_if_lost(fallback: impl FnOnce() -> Option<web_sys::HtmlElement> + 'static) {
+    request_animation_frame(move || {
+        let lost = document()
+            .active_element()
+            .is_none_or(|e| !e.is_connected() || e.tag_name() == "BODY");
+        if lost && let Some(el) = fallback() {
+            let _ = el.focus();
+        }
+    });
+}
+
+/// The first element matching `sel`, as a focusable element.
+pub fn find_html(sel: &str) -> Option<web_sys::HtmlElement> {
+    let el = document().query_selector(sel).ok().flatten()?;
+    wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(el).ok()
+}
