@@ -14,31 +14,31 @@ NixOS configuration from templates and applies it via nixos-rebuild.
 
 Examples:
   # Initialize a new NixOS deployment
-  stamusctl nix init
+  nmxstamusctl nix init
 
   # Apply NixOS configuration
-  stamusctl nix switch
+  nmxstamusctl nix switch
 
   # Preview what would change before switching
-  stamusctl nix diff
+  nmxstamusctl nix diff
 
   # Update templates to a newer version
-  stamusctl nix update --version 1.2.3
+  nmxstamusctl nix update --version 1.2.3
 
   # Build a throwaway VM to test configuration
-  stamusctl nix build-vm --run
+  nmxstamusctl nix build-vm --run
 
   # Show configuration and system status
-  stamusctl nix status
+  nmxstamusctl nix status
 
   # Generate an installable ISO
-  stamusctl nix iso
+  nmxstamusctl nix iso
 
   # Run the ISO in QEMU
-  stamusctl nix iso-run
+  nmxstamusctl nix iso-run
 
   # Convert an existing system to NixOS (advanced)
-  stamusctl nix infect
+  nmxstamusctl nix infect
 `,
 	}
 

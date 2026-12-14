@@ -1,10 +1,10 @@
-{ pkgs, stamusctl }:
+{ pkgs, nmxstamusctl }:
 
 {
-  name = "stamusctl-iso-graphical";
+  name = "nmxstamusctl-iso-graphical";
 
   nodes.machine = { config, pkgs, lib, ... }: {
-    # Mirror the ISO configuration: LXQt + LightDM + stamusctl
+    # Mirror the ISO configuration: LXQt + LightDM + nmxstamusctl
     services.xserver.enable = true;
     services.xserver.desktopManager.lxqt.enable = true;
 
@@ -28,9 +28,9 @@
       password = "";
     };
 
-    environment.systemPackages = [ stamusctl ];
+    environment.systemPackages = [ nmxstamusctl ];
 
-    networking.hostName = "stamusctl-live";
+    networking.hostName = "nmxstamusctl-live";
     networking.firewall.enable = false;
 
     virtualisation = {
@@ -52,15 +52,15 @@
     # 2. Wait for LXQt desktop session (auto-login)
     machine.wait_until_succeeds("pgrep -u nixos lxqt-session", timeout=60)
 
-    # 3. Verify stamusctl is in PATH
-    machine.succeed("which stamusctl")
+    # 3. Verify nmxstamusctl is in PATH
+    machine.succeed("which nmxstamusctl")
 
-    # 4. Verify stamusctl runs and outputs version
-    output = machine.succeed("stamusctl version")
-    print(f"stamusctl version: {output}")
-    assert output.strip() != "", "stamusctl version returned empty output"
+    # 4. Verify nmxstamusctl runs and outputs version
+    output = machine.succeed("nmxstamusctl version")
+    print(f"nmxstamusctl version: {output}")
+    assert output.strip() != "", "nmxstamusctl version returned empty output"
 
-    # 5. Verify stamusctl help works (basic CLI sanity)
-    machine.succeed("stamusctl --help")
+    # 5. Verify nmxstamusctl help works (basic CLI sanity)
+    machine.succeed("nmxstamusctl --help")
   '';
 }

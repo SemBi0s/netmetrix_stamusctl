@@ -23,13 +23,13 @@ Exit code is non-zero if any test fails.
 
 Examples:
   # Run all tests for the current configuration
-  stamusctl nix test
+  nmxstamusctl nix test
 
   # Run tests for a specific configuration
-  stamusctl nix test --config /path/to/my-config
+  nmxstamusctl nix test --config /path/to/my-config
 
   # Run only tests matching a pattern
-  stamusctl nix test --filter "check-*.sh"
+  nmxstamusctl nix test --filter "check-*.sh"
 `,
 		RunE:         testHandler,
 		SilenceUsage: true,

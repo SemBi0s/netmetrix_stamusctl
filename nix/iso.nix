@@ -1,4 +1,4 @@
-{ nixpkgs, stamusctl }:
+{ nixpkgs, nmxstamusctl }:
 
 let
   system = "x86_64-linux";
@@ -10,8 +10,8 @@ let
       "${nixpkgs}/nixos/modules/installer/cd-dvd/installation-cd-graphical-base.nix"
 
       ({ pkgs, lib, ... }: {
-        isoImage.edition = "stamusctl";
-        isoImage.isoName = lib.mkForce "stamusctl-live.iso";
+        isoImage.edition = "nmxstamusctl";
+        isoImage.isoName = lib.mkForce "nmxstamusctl-live.iso";
 
         # LXQt desktop environment
         services.xserver.desktopManager.lxqt.enable = true;
@@ -31,10 +31,10 @@ let
           };
         };
 
-        # stamusctl available system-wide
-        environment.systemPackages = [ stamusctl ];
+        # nmxstamusctl available system-wide
+        environment.systemPackages = [ nmxstamusctl ];
 
-        networking.hostName = "stamusctl-live";
+        networking.hostName = "nmxstamusctl-live";
         networking.firewall.enable = false;
 
         i18n.defaultLocale = "en_US.UTF-8";

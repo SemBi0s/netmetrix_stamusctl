@@ -18,11 +18,11 @@ jobs:
             - name: Download CLI artifact
               uses: actions/download-artifact@v4
               with:
-                  name: stamusctl
+                  name: nmxstamusctl
                   path: .
 
             - name: Make CLI executable
-              run: chmod +x stamusctl
+              run: chmod +x nmxstamusctl
 
             - name: Install dependencies
               run: |
@@ -31,12 +31,12 @@ jobs:
 
             - name: Login to registry and test
               run: |
-                  ./stamusctl compose init tests --default
-                  ./stamusctl compose up -d
+                  ./nmxstamusctl compose init tests --default
+                  ./nmxstamusctl compose up -d
                   docker inspect nginx | jq -e '.[0].HostConfig.RestartPolicy.Name == "unless-stopped"'
-                  ./stamusctl compose down
-                  ./stamusctl config set globals.restartmode=always
-                  ./stamusctl compose up -d
+                  ./nmxstamusctl compose down
+                  ./nmxstamusctl config set globals.restartmode=always
+                  ./nmxstamusctl compose up -d
                   docker inspect nginx | jq -e '.[0].HostConfig.RestartPolicy.Name == "always"'
 
     test-config-get-keys:
@@ -53,11 +53,11 @@ jobs:
             - name: Download CLI artifact
               uses: actions/download-artifact@v4
               with:
-                  name: stamusctl
+                  name: nmxstamusctl
                   path: .
 
             - name: Make CLI executable
-              run: chmod +x stamusctl
+              run: chmod +x nmxstamusctl
 
             - name: Install dependencies
               run: |
@@ -66,9 +66,9 @@ jobs:
 
             - name: Test config get keys
               run: |
-                  ./stamusctl compose init tests --default
-                  ./stamusctl config get keys
-                  ./stamusctl config get keys | grep 'websocket.response' || exit 1
+                  ./nmxstamusctl compose init tests --default
+                  ./nmxstamusctl config get keys
+                  ./nmxstamusctl config get keys | grep 'websocket.response' || exit 1
 
     test-clear-instance:
         name: Test Clear Instance
@@ -84,11 +84,11 @@ jobs:
             - name: Download CLI artifact
               uses: actions/download-artifact@v4
               with:
-                  name: stamusctl
+                  name: nmxstamusctl
                   path: .
 
             - name: Make CLI executable
-              run: chmod +x stamusctl
+              run: chmod +x nmxstamusctl
 
             - name: Install dependencies
               run: |
@@ -97,9 +97,9 @@ jobs:
 
             - name: Test clear instance
               run: |
-                  ./stamusctl compose init tests --default
-                  ./stamusctl compose up -d
-                  ./stamusctl config clear
+                  ./nmxstamusctl compose init tests --default
+                  ./nmxstamusctl compose up -d
+                  ./nmxstamusctl config clear
 
     test-config-get-list:
         name: Test Config Get List
@@ -115,11 +115,11 @@ jobs:
             - name: Download CLI artifact
               uses: actions/download-artifact@v4
               with:
-                  name: stamusctl
+                  name: nmxstamusctl
                   path: .
 
             - name: Make CLI executable
-              run: chmod +x stamusctl
+              run: chmod +x nmxstamusctl
 
             - name: Install dependencies
               run: |
@@ -128,7 +128,7 @@ jobs:
 
             - name: Test config get list
               run: |
-                  ./stamusctl compose init tests --default
-                  ./stamusctl config list | grep 'down' || exit 1
-                  ./stamusctl compose up -d
-                  ./stamusctl config list | grep 'up' || exit 1
+                  ./nmxstamusctl compose init tests --default
+                  ./nmxstamusctl config list | grep 'down' || exit 1
+                  ./nmxstamusctl compose up -d
+                  ./nmxstamusctl config list | grep 'up' || exit 1

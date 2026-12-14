@@ -18,16 +18,16 @@ the system before destructive operations).
 
 Examples:
   # Create a manual backup
-  stamusctl backup create
+  nmxstamusctl backup create
 
   # List all backups
-  stamusctl backup list
+  nmxstamusctl backup list
 
   # Restore from a backup
-  stamusctl backup restore 20240115_143022
+  nmxstamusctl backup restore 20240115_143022
 
   # Delete an old backup
-  stamusctl backup delete 20240115_143022
+  nmxstamusctl backup delete 20240115_143022
 `,
 	}
 

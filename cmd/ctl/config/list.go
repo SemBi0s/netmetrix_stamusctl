@@ -18,7 +18,7 @@ Each configuration represents a separate deployment environment.
 
 Examples:
   # List all configurations
-  stamusctl config list
+  nmxstamusctl config list
 `,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return handlers.ListHandler()

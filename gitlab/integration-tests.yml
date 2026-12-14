@@ -18,13 +18,13 @@ full test w test config:
         - until docker info; do sleep 1; done
     script:
         - apk update && apk add jq
-        - ./stamusctl login --registry $GITLAB_REGISTRY_PATH --user $GITLAB_REGISTRY_USER --pass $GITLAB_REGISTRY_TOKEN
-        - ./stamusctl compose init tests --default
-        - ./stamusctl compose up -d
+        - ./nmxstamusctl login --registry $GITLAB_REGISTRY_PATH --user $GITLAB_REGISTRY_USER --pass $GITLAB_REGISTRY_TOKEN
+        - ./nmxstamusctl compose init tests --default
+        - ./nmxstamusctl compose up -d
         - docker inspect nginx | jq -e '.[0].HostConfig.RestartPolicy.Name == "unless-stopped"'
-        - ./stamusctl compose down
-        - ./stamusctl config set globals.restartmode=always
-        - ./stamusctl compose up -d
+        - ./nmxstamusctl compose down
+        - ./nmxstamusctl config set globals.restartmode=always
+        - ./nmxstamusctl compose up -d
         - docker inspect nginx | jq -e '.[0].HostConfig.RestartPolicy.Name == "always"'
     rules:
         - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
@@ -46,13 +46,13 @@ full test w debug image:
         - docker cli
     script:
         - apk update && apk add jq docker
-        - stamusctl login --registry $GITLAB_REGISTRY_PATH --user $GITLAB_REGISTRY_USER --pass $GITLAB_REGISTRY_TOKEN
-        - stamusctl compose init tests --default
-        - stamusctl compose up -d
+        - nmxstamusctl login --registry $GITLAB_REGISTRY_PATH --user $GITLAB_REGISTRY_USER --pass $GITLAB_REGISTRY_TOKEN
+        - nmxstamusctl compose init tests --default
+        - nmxstamusctl compose up -d
         - docker inspect nginx | jq -e '.[0].HostConfig.RestartPolicy.Name == "unless-stopped"'
-        - stamusctl compose down
-        - stamusctl config set globals.restartmode=always
-        - stamusctl compose up -d
+        - nmxstamusctl compose down
+        - nmxstamusctl config set globals.restartmode=always
+        - nmxstamusctl compose up -d
         - docker inspect nginx | jq -e '.[0].HostConfig.RestartPolicy.Name == "always"'
     rules:
         - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
@@ -74,11 +74,11 @@ full test w debug image:
 #         - docker cli
 #     script:
 #         - apk update && apk add jq docker yq
-#         - stamusctl login --registry $GITLAB_REGISTRY_PATH --user $GITLAB_REGISTRY_USER --pass $GITLAB_REGISTRY_TOKEN
-#         - stamusctl compose init tests --version 0.9.7-gitlab
+#         - nmxstamusctl login --registry $GITLAB_REGISTRY_PATH --user $GITLAB_REGISTRY_USER --pass $GITLAB_REGISTRY_TOKEN
+#         - nmxstamusctl compose init tests --version 0.9.7-gitlab
 #         - cat config/values.yaml | yq -e '.stamus.project == "tests"'
 #         - cat config/version | yq -e '. == "0.9.7"'
-#         - stamusctl compose init tests --version opensearch2
+#         - nmxstamusctl compose init tests --version opensearch2
 #         - cat config/values.yaml | yq -e '.stamus.project == "tests"'
 #         - cat config/version | yq -e '. == "1.0.0"'
 #     rules:
@@ -105,10 +105,10 @@ test config get keys:
         - until docker info; do sleep 1; done
     script:
         - apk update && apk add jq
-        - ./stamusctl login --registry $GITLAB_REGISTRY_PATH --user $GITLAB_REGISTRY_USER --pass $GITLAB_REGISTRY_TOKEN
-        - ./stamusctl compose init tests --default
-        - ./stamusctl config get keys
-        - ./stamusctl config get keys | grep 'websocket.response' || exit 1
+        - ./nmxstamusctl login --registry $GITLAB_REGISTRY_PATH --user $GITLAB_REGISTRY_USER --pass $GITLAB_REGISTRY_TOKEN
+        - ./nmxstamusctl compose init tests --default
+        - ./nmxstamusctl config get keys
+        - ./nmxstamusctl config get keys | grep 'websocket.response' || exit 1
     rules:
         - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
         - if: $CI_COMMIT_BRANCH == "main"
@@ -133,10 +133,10 @@ test clear instance:
         - until docker info; do sleep 1; done
     script:
         - apk update && apk add jq
-        - ./stamusctl login --registry $GITLAB_REGISTRY_PATH --user $GITLAB_REGISTRY_USER --pass $GITLAB_REGISTRY_TOKEN
-        - ./stamusctl compose init tests --default
-        - ./stamusctl compose up -d
-        - ./stamusctl config clear
+        - ./nmxstamusctl login --registry $GITLAB_REGISTRY_PATH --user $GITLAB_REGISTRY_USER --pass $GITLAB_REGISTRY_TOKEN
+        - ./nmxstamusctl compose init tests --default
+        - ./nmxstamusctl compose up -d
+        - ./nmxstamusctl config clear
     rules:
         - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
         - if: $CI_COMMIT_BRANCH == "main"
@@ -161,11 +161,11 @@ test config get list:
         - until docker info; do sleep 1; done
     script:
         - apk update && apk add jq
-        - ./stamusctl login --registry $GITLAB_REGISTRY_PATH --user $GITLAB_REGISTRY_USER --pass $GITLAB_REGISTRY_TOKEN
-        - ./stamusctl compose init tests --default
-        - ./stamusctl config  list | grep 'down' || exit 1
-        - ./stamusctl compose up -d
-        - ./stamusctl config  list | grep 'up' || exit 1
+        - ./nmxstamusctl login --registry $GITLAB_REGISTRY_PATH --user $GITLAB_REGISTRY_USER --pass $GITLAB_REGISTRY_TOKEN
+        - ./nmxstamusctl compose init tests --default
+        - ./nmxstamusctl config  list | grep 'down' || exit 1
+        - ./nmxstamusctl compose up -d
+        - ./nmxstamusctl config  list | grep 'up' || exit 1
     rules:
         - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
         - if: $CI_COMMIT_BRANCH == "main"

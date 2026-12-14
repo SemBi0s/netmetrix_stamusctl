@@ -16,7 +16,7 @@ func TestRootCmd_NotNil(t *testing.T) {
 
 func TestRootCmd_Use(t *testing.T) {
 	cmd := rootCmd()
-	assert.Equal(t, "stamusctl", cmd.Use)
+	assert.Equal(t, "nmxstamusctl", cmd.Use)
 }
 
 func TestRootCmd_HasSubcommands(t *testing.T) {
@@ -73,7 +73,7 @@ func TestRootCmdForDoc_NotNil(t *testing.T) {
 
 func TestRootCmdForDoc_SameUse(t *testing.T) {
 	cmd := RootCmdForDoc()
-	assert.Equal(t, "stamusctl", cmd.Use)
+	assert.Equal(t, "nmxstamusctl", cmd.Use)
 }
 
 func TestRootCmd_HelpDoesNotPanic(t *testing.T) {

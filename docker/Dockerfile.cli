@@ -29,4 +29,4 @@ RUN apk add --no-cache bash bash-completion
 
 COPY --from=Builder /src/stamus-ctl/dist /bin/
 
-RUN stamusctl completion bash > /etc/profile.d/stamusctl_completion.sh &&  echo "source /etc/profile.d/stamusctl_completion.sh" >> ~/.bashrc
+RUN nmxstamusctl completion bash > /etc/profile.d/nmxstamusctl_completion.sh &&  echo "source /etc/profile.d/nmxstamusctl_completion.sh" >> ~/.bashrc

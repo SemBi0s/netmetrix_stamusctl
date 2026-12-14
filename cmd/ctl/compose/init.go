@@ -26,22 +26,22 @@ pass them as arguments.
 
 Examples:
   # Initialize with interactive prompts
-  stamusctl compose init
+  nmxstamusctl compose init
 
   # Initialize with default values (non-interactive)
-  stamusctl compose init -d
+  nmxstamusctl compose init -d
 
   # Initialize with specific parameters
-  stamusctl compose init scirius.token=MyToken nginx.image=nginx:1.25
+  nmxstamusctl compose init scirius.token=MyToken nginx.image=nginx:1.25
 
   # Initialize a specific version
-  stamusctl compose init --version 1.2.3
+  nmxstamusctl compose init --version 1.2.3
 
   # Initialize with a values file
-  stamusctl compose init -v my-values.yaml
+  nmxstamusctl compose init -v my-values.yaml
 
   # Initialize ClearNDR deployment
-  stamusctl compose init clearndr
+  nmxstamusctl compose init clearndr
 `
 )
 

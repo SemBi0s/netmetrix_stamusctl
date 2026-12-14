@@ -42,7 +42,7 @@ jobs:
             - name: Display
               run: echo "The next version is ${{ steps.get_version.outputs.version }}"
 
-    build-stamusctl:
+    build-nmxstamusctl:
         needs: [get-version]
 
         runs-on: ${{ matrix.runner }}
@@ -58,11 +58,11 @@ jobs:
               with:
                   go-version-file: go.mod
             - name: Build
-              run: VERSION=${{ needs.get-version.outputs.version }} make cli && mv dist/stamusctl dist/stamusctl-${{matrix.os}}-${{matrix.arch}}
+              run: VERSION=${{ needs.get-version.outputs.version }} make cli && mv dist/nmxstamusctl dist/nmxstamusctl-${{matrix.os}}-${{matrix.arch}}
             - name: Upload
               uses: actions/upload-artifact@v4
               with:
-                  name: stamusctl-${{matrix.os}}-${{matrix.arch}}
+                  name: nmxstamusctl-${{matrix.os}}-${{matrix.arch}}
                   path: dist/*
 
     build-stamusdaemon:
@@ -89,7 +89,7 @@ jobs:
                   path: dist/*
     release:
         name: Release
-        needs: [build-stamusctl, build-stamusdaemon]
+        needs: [build-nmxstamusctl, build-stamusdaemon]
 
         runs-on: ${{ matrix.runner }}
         strategy:
@@ -104,10 +104,10 @@ jobs:
                   fetch-depth: 0
                   persist-credentials: false
 
-            - name: Download stamusctl
+            - name: Download nmxstamusctl
               uses: actions/download-artifact@v4
               with:
-                  name: stamusctl-${{matrix.os}}-${{matrix.arch}}
+                  name: nmxstamusctl-${{matrix.os}}-${{matrix.arch}}
             - name: Download stamusd
               uses: actions/download-artifact@v4
               with:
@@ -116,7 +116,7 @@ jobs:
             - name: Download NixOS ISO
               uses: actions/download-artifact@v4
               with:
-                  name: stamusctl-live-iso
+                  name: nmxstamusctl-live-iso
 
             - name: Setup Node.js
               uses: actions/setup-node@v4

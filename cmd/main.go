@@ -2,7 +2,7 @@ package main
 
 import (
 
-	// cli "stamus-ctl/cmd/stamusctl/commands"
+	// cli "stamus-ctl/cmd/nmxstamusctl/commands"
 	"os"
 
 	ctl "stamus-ctl/cmd/ctl"
@@ -18,7 +18,7 @@ func main() {
 	}
 
 	switch app.Name {
-	case "stamusctl":
+	case "nmxstamusctl":
 		ctl.Execute()
 	case "stamusd":
 		daemon.Execute()

@@ -1,5 +1,5 @@
 {
-  description = "Flake for stamusctl";
+  description = "Flake for nmxstamusctl";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
@@ -17,8 +17,8 @@
           version = builtins.replaceStrings [ "\n" ] [ "" ] (builtins.readFile ./VERSION);
           gitCommit = self.shortRev or "dirty";
 
-          stamusctl = pkgs.buildGoModule {
-            pname = "stamusctl";
+          nmxstamusctl = pkgs.buildGoModule {
+            pname = "nmxstamusctl";
             inherit version;
 
             src = ./.;
@@ -39,26 +39,26 @@
             ];
 
             postInstall = ''
-              mv $out/bin/cmd $out/bin/stamusctl
+              mv $out/bin/cmd $out/bin/nmxstamusctl
 
               # Install shell completions
-              installShellCompletion --cmd stamusctl \
-                --bash <($out/bin/stamusctl completion bash) \
-                --fish <($out/bin/stamusctl completion fish) \
-                --zsh <($out/bin/stamusctl completion zsh)
+              installShellCompletion --cmd nmxstamusctl \
+                --bash <($out/bin/nmxstamusctl completion bash) \
+                --fish <($out/bin/nmxstamusctl completion fish) \
+                --zsh <($out/bin/nmxstamusctl completion zsh)
             '';
 
             meta = with pkgs.lib; {
               description = "CLI for managing Stamus Security Platform";
-              homepage = "https://github.com/StamusNetworks/stamusctl";
+              homepage = "https://github.com/SemBi0s/netmetrix_stamusctl";
               license = licenses.mit;
             };
           };
         in
         {
-          packages.default = stamusctl;
+          packages.default = nmxstamusctl;
           apps.default = flake-utils.lib.mkApp {
-            drv = stamusctl;
+            drv = nmxstamusctl;
           };
           devShells.default = pkgs.mkShell {
             packages = with pkgs; [ go golangci-lint gotools gofumpt air go-swag hadolint trivy ];
@@ -75,21 +75,21 @@
           nixos-test = pkgs.testers.runNixOSTest (
             import ./tests/nixos/vm-test.nix {
               inherit pkgs;
-              stamusctl = perSystem.packages.${system}.default;
+              nmxstamusctl = perSystem.packages.${system}.default;
             }
           );
 
           iso-test = pkgs.testers.runNixOSTest (
             import ./tests/nixos/iso-test.nix {
               inherit pkgs;
-              stamusctl = perSystem.packages.${system}.default;
+              nmxstamusctl = perSystem.packages.${system}.default;
             }
           );
         };
 
         packages.${system}.iso = import ./nix/iso.nix {
           inherit nixpkgs;
-          stamusctl = perSystem.packages.${system}.default;
+          nmxstamusctl = perSystem.packages.${system}.default;
         };
       };
     in

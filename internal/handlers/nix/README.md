@@ -1,6 +1,6 @@
 # internal/handlers/nix — NixOS Handler Layer
 
-Business logic for all `stamusctl nix` subcommands. Each handler validates inputs, checks system state, and delegates to `internal/nix/` for command execution.
+Business logic for all `nmxstamusctl nix` subcommands. Each handler validates inputs, checks system state, and delegates to `internal/nix/` for command execution.
 
 ## Handlers
 

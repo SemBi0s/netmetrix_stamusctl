@@ -26,7 +26,7 @@ func NixISOHandler(params NixISOHandlerInputs) error {
 
 	exists, err := afero.DirExists(app.FS, configPath)
 	if err != nil || !exists {
-		return fmt.Errorf("configuration %q not found — run 'stamusctl nix init' first", params.Config)
+		return fmt.Errorf("configuration %q not found — run 'nmxstamusctl nix init' first", params.Config)
 	}
 
 	sanitizedOutput, err := validation.SanitizePath(params.Output, "")

@@ -29,7 +29,7 @@
 //! is ~220–270 MiB at 512MB (LOADTEST.md), while 256MB or 384MB made the
 //! 7-day `/networks` spill and double to ~1.9 s (Task 19b), so 512MB stays.
 //!
-//! Deployed through the stamusctl template, set `netmap.memoryLimit`: it
+//! Deployed through the nmxstamusctl template, set `netmap.memoryLimit`: it
 //! sets `NETMAP_MEMORY_LIMIT` and sizes the container's memory cap
 //! (`memoryLimit` + 256m). `NETMAP_DUCKDB_MEMORY_LIMIT` is for running the
 //! binary or image outside the template: added to a templated container it

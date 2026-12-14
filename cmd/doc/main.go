@@ -28,7 +28,7 @@ func main() {
 
 	// Generate man pages
 	header := &doc.GenManHeader{
-		Title:   "STAMUSCTL",
+		Title:   "NMXSTAMUSCTL",
 		Section: "1",
 		Source:  "Stamus Networks",
 		Manual:  "Stamus Networks Control Tool",

@@ -284,7 +284,7 @@ func TestGetParamsList_Success(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Daemon-mode paths (app.Name != "stamusctl", so IsCtl() returns false).
+// Daemon-mode paths (app.Name != "nmxstamusctl", so IsCtl() returns false).
 // These tests cover the `if !app.IsCtl() { conf = app.GetConfigsFolder(conf) }`
 // branch in each exported function.
 // ---------------------------------------------------------------------------

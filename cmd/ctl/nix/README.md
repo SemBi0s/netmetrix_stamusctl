@@ -1,6 +1,6 @@
-# stamusctl nix — CLI Commands
+# nmxstamusctl nix — CLI Commands
 
-The `stamusctl nix` command family manages NixOS-based Stamus appliance deployments. It generates NixOS configuration from templates and applies it via `nixos-rebuild`.
+The `nmxstamusctl nix` command family manages NixOS-based Stamus appliance deployments. It generates NixOS configuration from templates and applies it via `nixos-rebuild`.
 
 ## Subcommands
 
@@ -9,11 +9,11 @@ The `stamusctl nix` command family manages NixOS-based Stamus appliance deployme
 Initialize a NixOS configuration by downloading templates and rendering configuration files.
 
 ```bash
-stamusctl nix init                              # Default ClearNDR template
-stamusctl nix init clearndr                     # Explicit ClearNDR template
-stamusctl nix init suricata.interfaces=eth0     # With parameters
-stamusctl nix init --version 1.2.3              # Specific template version
-stamusctl nix init -v my-values.yaml            # From values file
+nmxstamusctl nix init                              # Default ClearNDR template
+nmxstamusctl nix init clearndr                     # Explicit ClearNDR template
+nmxstamusctl nix init suricata.interfaces=eth0     # With parameters
+nmxstamusctl nix init --version 1.2.3              # Specific template version
+nmxstamusctl nix init -v my-values.yaml            # From values file
 ```
 
 | Flag         | Short | Default  | Description                                   |
@@ -35,8 +35,8 @@ Positional arguments: the first non-`key=value` argument selects the template to
 Apply the NixOS configuration via `nixos-rebuild switch`. Creates an automatic backup before switching.
 
 ```bash
-stamusctl nix switch
-stamusctl nix switch --config /path/to/config
+nmxstamusctl nix switch
+nmxstamusctl nix switch --config /path/to/config
 ```
 
 Requires running on NixOS (checks `/etc/NIXOS`).
@@ -49,9 +49,9 @@ Discover and run test scripts from the configuration's `tests/` directory.
 -   `.nix` files are evaluated with `nix-instantiate --eval` (receives `configPath` arg)
 
 ```bash
-stamusctl nix test
-stamusctl nix test --config /path/to/config
-stamusctl nix test --filter "check-*.sh"
+nmxstamusctl nix test
+nmxstamusctl nix test --config /path/to/config
+nmxstamusctl nix test --filter "check-*.sh"
 ```
 
 | Flag       | Short | Default  | Description                       |
@@ -66,8 +66,8 @@ Exit code is non-zero if any test fails. Prints a pass/fail summary.
 Preview package-level changes before switching. Builds the pending configuration and runs `nix store diff-closures` against `/run/current-system`.
 
 ```bash
-stamusctl nix diff
-stamusctl nix diff --config /path/to/config
+nmxstamusctl nix diff
+nmxstamusctl nix diff --config /path/to/config
 ```
 
 Requires running on NixOS.
@@ -77,8 +77,8 @@ Requires running on NixOS.
 Update NixOS configuration templates to a newer version. Creates an automatic backup before updating.
 
 ```bash
-stamusctl nix update --version 1.3.0
-stamusctl nix update --config /path/to/config
+nmxstamusctl nix update --version 1.3.0
+nmxstamusctl nix update --config /path/to/config
 ```
 
 | Flag            | Short | Default  | Description                   |
@@ -93,8 +93,8 @@ stamusctl nix update --config /path/to/config
 Build a throwaway QEMU VM from the NixOS configuration using `nixos-rebuild build-vm`.
 
 ```bash
-stamusctl nix build-vm
-stamusctl nix build-vm --run     # Build and launch immediately
+nmxstamusctl nix build-vm
+nmxstamusctl nix build-vm --run     # Build and launch immediately
 ```
 
 | Flag       | Short | Default  | Description                  |
@@ -109,8 +109,8 @@ Requires running on NixOS.
 Display NixOS system and configuration status: config path, version, project name, and system generations.
 
 ```bash
-stamusctl nix status
-stamusctl nix status --config /path/to/config
+nmxstamusctl nix status
+nmxstamusctl nix status --config /path/to/config
 ```
 
 ### `nix iso`
@@ -118,8 +118,8 @@ stamusctl nix status --config /path/to/config
 Generate a NixOS ISO image from the configuration's `iso.nix` file using `nix-build`.
 
 ```bash
-stamusctl nix iso
-stamusctl nix iso --output /tmp/build
+nmxstamusctl nix iso
+nmxstamusctl nix iso --output /tmp/build
 ```
 
 | Flag       | Short | Default  | Description                                 |
@@ -132,9 +132,9 @@ stamusctl nix iso --output /tmp/build
 Launch a previously built ISO in QEMU.
 
 ```bash
-stamusctl nix iso-run
-stamusctl nix iso-run --memory 8192 --cores 4
-stamusctl nix iso-run --kvm=false
+nmxstamusctl nix iso-run
+nmxstamusctl nix iso-run --memory 8192 --cores 4
+nmxstamusctl nix iso-run --kvm=false
 ```
 
 | Flag       | Short | Default  | Description                               |

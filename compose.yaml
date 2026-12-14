@@ -32,7 +32,7 @@ services:
             - 443:443
         restart: always
 
-    stamusctl:
+    nmxstamusctl:
         build:
             context: .
             dockerfile: docker/Dockerfile.local

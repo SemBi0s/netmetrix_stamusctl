@@ -167,7 +167,7 @@ session (a slower phase than run D). Changes, in order:
    maintenance tick. `memory_limit` stays 512MB: 256MB or 384MB did not lower
    the idle RSS further but made the 7-day `/networks` spill (container: 1.0 s
    to 1.9 s). It is now `NETMAP_DUCKDB_MEMORY_LIMIT` (`NETMAP_MEMORY_LIMIT`
-   still works; the new name wins). Deployments through the stamusctl
+   still works; the new name wins). Deployments through the nmxstamusctl
    template should keep using `netmap.memoryLimit`, which sets
    `NETMAP_MEMORY_LIMIT` and sizes the container cap (`memoryLimit` + 256m);
    the new name is for running the image outside the template, since adding

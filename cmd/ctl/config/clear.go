@@ -26,10 +26,10 @@ destructive operation.
 
 Examples:
   # Clear the default configuration
-  stamusctl config clear
+  nmxstamusctl config clear
 
   # Clear a specific configuration
-  stamusctl config clear -c myconfig
+  nmxstamusctl config clear -c myconfig
 `,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {

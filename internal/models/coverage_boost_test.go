@@ -794,12 +794,12 @@ func TestNestMap_KeyCollision(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// getRelease — app.Name == "stamusctl" branch (IsCtl true)
+// getRelease — app.Name == "nmxstamusctl" branch (IsCtl true)
 // ---------------------------------------------------------------------------
 
 func TestGetRelease_IsCtlTrue(t *testing.T) {
 	original := app.Name
-	app.Name = app.CtlName // "stamusctl"
+	app.Name = app.CtlName // "nmxstamusctl"
 	defer func() { app.Name = original }()
 
 	require.NoError(t, app.FS.MkdirAll("/TestGetRelease_IsCtl", 0o755))
@@ -989,7 +989,7 @@ func TestGetRelease_EmptyPath(t *testing.T) {
 	require.NoError(t, afero.WriteFile(app.FS, "/p/config.yaml", []byte(""), 0o644))
 
 	// Use a File with an empty path so getRelease gets an empty configDir.
-	// We need IsCtl() == false (default Name != "stamusctl") and an empty dest.Path.
+	// We need IsCtl() == false (default Name != "nmxstamusctl") and an empty dest.Path.
 	original := app.Name
 	app.Name = "notctl"
 	defer func() { app.Name = original }()

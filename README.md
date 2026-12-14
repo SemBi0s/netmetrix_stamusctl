@@ -1,4 +1,4 @@
-# Stamusctl
+# nmxstamusctl
 
 > **Important**: This repository contains the CLI tool only. Configuration templates are maintained in the separate [netmetrix_stamusctl-templates repository](https://github.com/SemBi0s/netmetrix_stamusctl-templates). Template-related issues should be reported there.
 
@@ -20,7 +20,7 @@
 
 ## Description
 
-**stamusctl** is a comprehensive Command-Line Interface application written in Go by Stamus Networks that provides powerful functionalities to manage and deploy the Stamus security stack. It serves as the primary management tool for Stamus Network Detection and Response (NDR) deployments.
+**nmxstamusctl** is the Netmetrix fork of [stamusctl](https://github.com/StamusNetworks/stamusctl) by Stamus Networks. It is a comprehensive Command-Line Interface application written in Go that provides powerful functionalities to manage and deploy the Stamus security stack. It serves as the primary management tool for Stamus Network Detection and Response (NDR) deployments.
 
 Key features include:
 
@@ -31,14 +31,14 @@ Key features include:
 - **PCAP Analysis**: Built-in PCAP file reading capabilities for network traffic analysis
 - **Daemon Mode**: REST API server (`stamusd`) for remote management
 
-**stamusd** is the companion daemon that provides a REST API with functionalities similar to stamusctl, enabling remote management and automation.
+**stamusd** is the companion daemon that provides a REST API with functionalities similar to nmxstamusctl, enabling remote management and automation.
 You can find its API documentation [here](./cmd/daemon/docs/swagger.json).
 
 For comprehensive documentation, visit [https://docs.clearndr.io/](https://docs.clearndr.io/).
 
 ## Installation
 
-stamusctl can be installed through multiple methods:
+nmxstamusctl can be installed through multiple methods:
 
 ### Quick Installation
 
@@ -46,29 +46,20 @@ stamusctl can be installed through multiple methods:
 
 ```bash
 # Download the latest release
-wget https://github.com/StamusNetworks/stamusctl/releases/latest/download/stamusctl-linux-amd64
-chmod +x stamusctl-linux-amd64
-sudo mv stamusctl-linux-amd64 /usr/local/bin/stamusctl
-```
-
-**From Stamus Networks:**
-
-```bash
-# Download from Stamus Networks
-wget https://dl.clearndr.io/stamusctl-linux-amd64
-chmod +x stamusctl-linux-amd64
-sudo mv stamusctl-linux-amd64 /usr/local/bin/stamusctl
+wget https://github.com/SemBi0s/netmetrix_stamusctl/releases/latest/download/nmxstamusctl-linux-amd64
+chmod +x nmxstamusctl-linux-amd64
+sudo mv nmxstamusctl-linux-amd64 /usr/local/bin/nmxstamusctl
 ```
 
 ### Build from Source
 
 ```bash
 # Clone the repository
-git clone https://github.com/StamusNetworks/stamusctl.git
-cd stamusctl
+git clone https://github.com/SemBi0s/netmetrix_stamusctl.git
+cd netmetrix_stamusctl
 
-# Build stamusctl CLI
-STAMUS_APP_NAME=stamusctl go build -o ./stamusctl ./cmd
+# Build nmxstamusctl CLI
+STAMUS_APP_NAME=nmxstamusctl go build -o ./nmxstamusctl ./cmd
 
 # Build stamusd daemon
 go build -o ./stamusd ./cmd
@@ -90,7 +81,7 @@ make daemon
 **Windows Build:**
 
 ```powershell
-make all CLI_NAME=stamusctl.exe DAEMON_NAME=./stamusd.exe CURRENT_DIR=. HOST_OS=windows HOST_ARCH=amd64 VERSION=$(cat VERSION) GIT_COMMIT=$(git rev-parse HEAD)
+make all CLI_NAME=nmxstamusctl.exe DAEMON_NAME=./stamusd.exe CURRENT_DIR=. HOST_OS=windows HOST_ARCH=amd64 VERSION=$(cat VERSION) GIT_COMMIT=$(git rev-parse HEAD)
 ```
 
 ### Nix/NixOS
@@ -102,18 +93,18 @@ For NixOS users, a Nix flake is available for integration into your system confi
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    stamusctl.url = "github:StamusNetworks/stamusctl";
+    nmxstamusctl.url = "github:SemBi0s/netmetrix_stamusctl";
     # ... other inputs
   };
 
-  outputs = { self, nixpkgs, stamusctl, ... }: {
+  outputs = { self, nixpkgs, nmxstamusctl, ... }: {
     nixosConfigurations.your-hostname = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
       modules = [
         # ... your other modules
         {
           environment.systemPackages = with pkgs; [
-            stamusctl.packages.x86_64-linux.default
+            nmxstamusctl.packages.x86_64-linux.default
             # ... other packages
           ];
         }
@@ -127,11 +118,20 @@ Or install directly for testing:
 
 ```bash
 # Install using nix profile
-nix profile install github:StamusNetworks/stamusctl
+nix profile install github:SemBi0s/netmetrix_stamusctl
 
 # Or run directly
-nix run github:StamusNetworks/stamusctl
+nix run github:SemBi0s/netmetrix_stamusctl
 ```
+
+### Coming from stamusctl
+
+Only the command name changes: existing configurations (`config` folders, `~/.config/stamus`) and templates are used as they are.
+
+- The `stamusctl` command is not installed any more; use `nmxstamusctl` in scripts. Do not rename the binary back: it recognises command-line mode by its own name.
+- Parameters read from the environment use the command name as prefix: `STAMUSCTL_…` becomes `NMXSTAMUSCTL_…`.
+- `STAMUSCTL_SURICATA_IMAGE`, `STAMUSCTL_CONFIG_PATH`, `STAMUSCTL_NAME` and the daemon `stamusd` keep their names.
+
 
 ## Quick Start
 
@@ -139,51 +139,51 @@ nix run github:StamusNetworks/stamusctl
 
 ```bash
 # Initialize a new configuration with default settings
-stamusctl compose init
+nmxstamusctl compose init
 
 # Initialize with custom network interface
-stamusctl compose init suricata.interfaces=eth0
+nmxstamusctl compose init suricata.interfaces=eth0
 
 # Get current configuration
-stamusctl config get
+nmxstamusctl config get
 
 # Update configuration parameters
-stamusctl config set suricata.interfaces=eth1
+nmxstamusctl config set suricata.interfaces=eth1
 
 # Start the stack in detached mode
-stamusctl compose up -d
+nmxstamusctl compose up -d
 
 # Process a PCAP file
-stamusctl compose readpcap /path/to/capture.pcap
+nmxstamusctl compose readpcap /path/to/capture.pcap
 
 # Stop the stack
-stamusctl compose down
+nmxstamusctl compose down
 ```
 
 ### Advanced Configuration
 
 ```bash
 # Initialize with custom values file
-stamusctl compose init --values values.yaml
+nmxstamusctl compose init --values values.yaml
 
 # Use custom configuration directory
-stamusctl compose init --config /path/to/config
+nmxstamusctl compose init --config /path/to/config
 
 # Login to private registry
-stamusctl login --registry registry.example.com --user username --pass password
+nmxstamusctl login --registry registry.example.com --user username --pass password
 
 # Update stack to specific version
-stamusctl compose update --version v2.1.0
+nmxstamusctl compose update --version v2.1.0
 
 # Get template configuration keys
-stamusctl template keys --template /path/to/template
+nmxstamusctl template keys --template /path/to/template
 ```
 
 ## Architecture
 
-stamusctl leverages a template-based architecture to manage complex security stack configurations:
+nmxstamusctl leverages a template-based architecture to manage complex security stack configurations:
 
-- **Template Consumer**: stamusctl consumes templates from the [netmetrix_stamusctl-templates repository](https://github.com/SemBi0s/netmetrix_stamusctl-templates)
+- **Template Consumer**: nmxstamusctl consumes templates from the [netmetrix_stamusctl-templates repository](https://github.com/SemBi0s/netmetrix_stamusctl-templates)
 - **Separation of Concerns**: Templates are maintained separately from the CLI tool for independent development
 - **Registry Support**: Templates can be pulled from public/private container registries
 - **Go Templates**: Uses Go's powerful template engine with Sprig functions for dynamic configuration
@@ -199,15 +199,15 @@ Templates are organized in the [netmetrix_stamusctl-templates repository](https:
 
 ## Template System
 
-stamusctl is a **template consumer** that uses configuration templates from the separate [netmetrix_stamusctl-templates repository](https://github.com/SemBi0s/netmetrix_stamusctl-templates). This separation allows for:
+nmxstamusctl is a **template consumer** that uses configuration templates from the separate [netmetrix_stamusctl-templates repository](https://github.com/SemBi0s/netmetrix_stamusctl-templates). This separation allows for:
 
 - **Independent Template Development**: Templates are maintained separately from the CLI tool
-- **Template Versioning**: Templates can be updated independently of stamusctl releases
+- **Template Versioning**: Templates can be updated independently of nmxstamusctl releases
 - **Template Issues**: **All template-related issues, bugs, and feature requests should be reported to the [netmetrix_stamusctl-templates repository](https://github.com/SemBi0s/netmetrix_stamusctl-templates/issues), not this repository**
 
 ### How Templates Work
 
-stamusctl consumes templates to generate configuration files:
+nmxstamusctl consumes templates to generate configuration files:
 
 - **External Templates**: Primary templates are fetched from the [netmetrix_stamusctl-templates repository](https://github.com/SemBi0s/netmetrix_stamusctl-templates)
 - **Default Template**: The default template used is "clearndr", hosted at [https://github.com/SemBi0s/netmetrix_stamusctl-templates/tree/main/data/clearndr](https://github.com/SemBi0s/netmetrix_stamusctl-templates/tree/main/data/clearndr)
@@ -219,20 +219,20 @@ stamusctl consumes templates to generate configuration files:
 If you have the binary in your path, you can:
 
 ```
-stamusctl [commands] [flags] [args]
+nmxstamusctl [commands] [flags] [args]
 ```
 
 If not, you can:
 
 ```
-./stamusctl [commands] [flags] [args]
+./nmxstamusctl [commands] [flags] [args]
 ```
 
 ## Commands Reference
 
 ### Core Commands
 
-#### `stamusctl compose`
+#### `nmxstamusctl compose`
 
 Manages containerized Stamus stack deployments using Docker Compose.
 
@@ -322,7 +322,7 @@ Manages containerized Stamus stack deployments using Docker Compose.
     - `--format` - Format output
     - `--quiet` - Only display image IDs
 
-#### `stamusctl config`
+#### `nmxstamusctl config`
 
 Manages configuration files and parameters.
 
@@ -356,7 +356,7 @@ Manages configuration files and parameters.
 - `version` - Get configuration version
     - `--config` / `-c` - Configuration directory path
 
-#### `stamusctl template`
+#### `nmxstamusctl template`
 
 Manages configuration templates.
 
@@ -366,7 +366,7 @@ Manages configuration templates.
     - `--template` / `-t` - Template folder path (required)
     - `--markdown` - Output in Markdown format
 
-#### `stamusctl login`
+#### `nmxstamusctl login`
 
 Manages authentication with container registries.
 
@@ -377,11 +377,11 @@ Manages authentication with container registries.
 - `--pass` - Password (required)
 - `--verif` - Verify registry connectivity (default: true)
 
-#### `stamusctl version`
+#### `nmxstamusctl version`
 
 Display version information including build commit and architecture.
 
-#### `stamusctl nix`
+#### `nmxstamusctl nix`
 
 Manages NixOS-based Stamus appliance deployments. Generates NixOS configuration from templates and applies it via `nixos-rebuild`.
 
@@ -468,7 +468,7 @@ Display daemon version information.
 
 ## NixOS Support
 
-stamusctl provides first-class NixOS support through both the `nix` CLI command family and a Nix flake for building, testing, and deploying.
+nmxstamusctl provides first-class NixOS support through both the `nix` CLI command family and a Nix flake for building, testing, and deploying.
 
 ### Flake Outputs
 
@@ -476,15 +476,15 @@ The root `flake.nix` (inputs: `nixpkgs` nixos-26.11, `flake-utils`) provides:
 
 | Output | System | Description |
 |--------|--------|-------------|
-| `packages.default` | all | stamusctl binary (static, CGO_ENABLED=0) |
+| `packages.default` | all | nmxstamusctl binary (static, CGO_ENABLED=0) |
 | `devShells.default` | all | Dev shell (go, golangci-lint, gofumpt, air, etc.) |
-| `packages.x86_64-linux.iso` | x86_64-linux | Bootable live ISO with LXQt desktop and stamusctl |
+| `packages.x86_64-linux.iso` | x86_64-linux | Bootable live ISO with LXQt desktop and nmxstamusctl |
 | `checks.x86_64-linux.nixos-test` | x86_64-linux | VM integration test (template rendering + nixos-rebuild) |
 | `checks.x86_64-linux.iso-test` | x86_64-linux | ISO graphical environment test |
 
 ### Live ISO
 
-A bootable NixOS ISO with stamusctl pre-installed and a LXQt graphical desktop:
+A bootable NixOS ISO with nmxstamusctl pre-installed and a LXQt graphical desktop:
 
 ```bash
 make nix-iso                   # Build the ISO
@@ -530,15 +530,15 @@ The daemon provides a Swagger-documented REST API. Access the documentation at:
 
 ## Contributing
 
-We welcome contributions to stamusctl! Here's how you can help:
+We welcome contributions to nmxstamusctl! Here's how you can help:
 
 ### Getting Started
 
 1. **Fork the Repository**
 
     ```bash
-    git clone https://github.com/StamusNetworks/stamusctl.git
-    cd stamusctl
+    git clone https://github.com/SemBi0s/netmetrix_stamusctl.git
+    cd netmetrix_stamusctl
     ```
 
 2. **Set Up Development Environment**
@@ -653,12 +653,12 @@ When reporting bugs or requesting features:
 3. Check existing issues first
 4. Use the appropriate issue template
 5. Provide detailed reproduction steps
-6. Include version information (`stamusctl version`)
+6. Include version information (`nmxstamusctl version`)
 7. Share relevant configuration files (sanitized)
 
 ### Issue Categories
 
-- **stamusctl Repository**: CLI bugs, new CLI commands, authentication, registry integration, Docker Compose wrapper issues
+- **nmxstamusctl Repository**: CLI bugs, new CLI commands, authentication, registry integration, Docker Compose wrapper issues
 - **netmetrix_stamusctl-templates Repository**: Template configuration issues, template bugs, new template requests, template documentation
 
 ### Development Environment
@@ -678,7 +678,7 @@ When reporting bugs or requesting features:
 #### Project Structure
 
 ```
-stamusctl/
+nmxstamusctl/
 ├── cmd/                 # Command-line interfaces
 │   ├── ctl/            # CLI commands
 │   └── daemon/         # Daemon API
@@ -710,10 +710,10 @@ For commercial licensing or questions about the license, please contact [Stamus 
 
 - **Documentation**:
     - Complete documentation at [https://docs.clearndr.io/](https://docs.clearndr.io/)
-    - Inline help (`stamusctl --help`)
+    - Inline help (`nmxstamusctl --help`)
     - This README for quick reference
 - **Issues**:
-    - **CLI Tool Issues**: Report bugs and request features on [GitHub Issues](https://github.com/StamusNetworks/stamusctl/issues)
+    - **CLI Tool Issues**: Report bugs and request features on [GitHub Issues](https://github.com/SemBi0s/netmetrix_stamusctl/issues)
     - **Template Issues**: Report template problems to [netmetrix_stamusctl-templates Issues](https://github.com/SemBi0s/netmetrix_stamusctl-templates/issues)
 - **Community**: Join discussions in our community channels
 - **Professional Support**: Contact [Stamus Networks](https://www.stamus-networks.com/) for enterprise support

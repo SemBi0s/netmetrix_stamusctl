@@ -69,7 +69,7 @@ func TestCompletionCmd_ValidArgs(t *testing.T) {
 }
 
 func TestCompletionCmd_HelpDoesNotPanic(t *testing.T) {
-	root := &cobra.Command{Use: "stamusctl"}
+	root := &cobra.Command{Use: "nmxstamusctl"}
 	root.AddCommand(CompletionCmd())
 	root.SetArgs([]string{"completion", "--help"})
 	assert.NotPanics(t, func() { _ = root.Execute() })
@@ -78,7 +78,7 @@ func TestCompletionCmd_HelpDoesNotPanic(t *testing.T) {
 // makeRoot creates a root command with the completion subcommand attached
 // so that cmd.Root() is set and GenXxxCompletion works correctly.
 func makeRoot() *cobra.Command {
-	root := &cobra.Command{Use: "stamusctl"}
+	root := &cobra.Command{Use: "nmxstamusctl"}
 	root.AddCommand(CompletionCmd())
 	return root
 }

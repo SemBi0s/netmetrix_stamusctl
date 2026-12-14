@@ -20,19 +20,19 @@ Compose commands and adds Stamus-specific functionality.
 
 Examples:
   # Initialize a new deployment
-  stamusctl compose init
+  nmxstamusctl compose init
 
   # Update an existing deployment
-  stamusctl compose update
+  nmxstamusctl compose update
 
   # Start services
-  stamusctl compose up -d
+  nmxstamusctl compose up -d
 
   # Stop services
-  stamusctl compose down
+  nmxstamusctl compose down
 
   # View service logs
-  stamusctl compose logs -f
+  nmxstamusctl compose logs -f
 `,
 	}
 

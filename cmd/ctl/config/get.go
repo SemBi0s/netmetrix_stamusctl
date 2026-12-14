@@ -28,16 +28,16 @@ one or more keys to filter the output, or omit keys to see all values.
 
 Examples:
   # Get all configuration values
-  stamusctl config get
+  nmxstamusctl config get
 
   # Get values for a specific service
-  stamusctl config get scirius
+  nmxstamusctl config get scirius
 
   # Get a specific parameter value
-  stamusctl config get scirius.token
+  nmxstamusctl config get scirius.token
 
   # Get values from a specific config
-  stamusctl config get -c myconfig nginx.image
+  nmxstamusctl config get -c myconfig nginx.image
 `,
 		Args:              cobra.ArbitraryArgs,
 		ValidArgsFunction: completion.CompleteConfigKeysFunc(),

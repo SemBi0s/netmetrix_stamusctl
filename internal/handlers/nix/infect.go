@@ -16,7 +16,7 @@ func NixInfectHandler(params NixInfectHandlerInputs) error {
 	logger.Debug("infect handler called")
 
 	if nix.IsNixOS() {
-		return errors.New("this system is already running NixOS — use 'stamusctl nix switch' instead")
+		return errors.New("this system is already running NixOS — use 'nmxstamusctl nix switch' instead")
 	}
 
 	return nix.Infect(params.Config)

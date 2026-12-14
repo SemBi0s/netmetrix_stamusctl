@@ -95,12 +95,12 @@ var verbose = models.Parameter{
 func rootCmd() *cobra.Command {
 	// Create command
 	cmd := &cobra.Command{
-		Use:   "stamusctl",
+		Use:   "nmxstamusctl",
 		Short: "Stamus Networks control tool for managing configurations and services",
-		Long: `stamusctl is a command-line tool for managing Stamus Networks configurations,
+		Long: `nmxstamusctl is a command-line tool for managing Stamus Networks configurations,
 Docker Compose deployments, backups, and templates.
 
-Use "stamusctl [command] --help" for more information about a command.`,
+Use "nmxstamusctl [command] --help" for more information about a command.`,
 		SuggestionsMinimumDistance: 2,
 	}
 	// Common flags

@@ -23,10 +23,10 @@ by date (newest first). Shows timestamp, type (manual or auto), and size.
 
 Examples:
   # List backups for the default config
-  stamusctl backup list
+  nmxstamusctl backup list
 
   # List backups for a specific config
-  stamusctl backup list -c myconfig
+  nmxstamusctl backup list -c myconfig
 `,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
