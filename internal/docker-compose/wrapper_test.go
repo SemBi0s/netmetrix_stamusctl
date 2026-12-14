@@ -6,6 +6,7 @@ import (
 
 	"github.com/docker/cli/cli/command"
 	commands "github.com/docker/compose/v5/cmd/compose"
+	"github.com/docker/compose/v5/cmd/display"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -18,6 +19,16 @@ func TestExecKeepsNoTTYAlias(t *testing.T) {
 		require.NoError(t, cmd.ParseFlags([]string{flag}))
 		assert.Equal(t, "false", cmd.Flags().Lookup("no-tty").Value.String())
 	}
+}
+
+// Compose v5 accepts --volume for --volumes, which deletes data: down must keep
+// refusing it.
+func TestDownRefusesVolumeAlias(t *testing.T) {
+	cmd := GetComposeCmd("down")
+	assert.ErrorContains(t, cmd.ParseFlags([]string{"--volume"}), "unknown flag: --volume")
+	assert.Equal(t, "false", cmd.Flags().Lookup("volumes").Value.String())
+	require.NoError(t, cmd.ParseFlags([]string{"--volumes"}))
+	assert.Equal(t, "true", cmd.Flags().Lookup("volumes").Value.String())
 }
 
 // Every flag listed in ComposeFlags must still exist in Compose, except
@@ -39,7 +50,11 @@ func TestSetDisplay(t *testing.T) {
 	dockerCli, err := command.NewDockerCli()
 	require.NoError(t, err)
 
+	mode := display.Mode
+	defer func() { display.Mode = mode }()
+
 	run := func() *commands.BackendOptions {
+		display.Mode = display.ModeAuto
 		options := &commands.BackendOptions{}
 		ran := false
 		cmd := &cobra.Command{RunE: func(*cobra.Command, []string) error {
@@ -49,6 +64,11 @@ func TestSetDisplay(t *testing.T) {
 		setDisplay(cmd, dockerCli, options)
 		require.NoError(t, cmd.RunE(cmd, nil))
 		assert.True(t, ran)
+		if dockerCli.Err().IsTerminal() {
+			assert.Equal(t, display.ModeTTY, display.Mode)
+		} else {
+			assert.Equal(t, display.ModePlain, display.Mode)
+		}
 		return options
 	}
 

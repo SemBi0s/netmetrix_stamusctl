@@ -60,19 +60,31 @@ func HandleDown(conf string, removeOrphans bool, volumes bool) error {
 
 // HandleDown handles the down command, similar to the down command in docker-compose
 func handleDown(configName string, removeOrphans bool, volumes bool) error {
-	// Get command
-	command := compose.GetComposeCmd("down")
-	// Set flags
-	command.Flags().Lookup("config").DefValue = configName
-	command.Flags().Lookup("config").Value.Set(configName)
-	command.Flags().Lookup("remove-orphans").DefValue = strconv.FormatBool(removeOrphans)
-	command.Flags().Lookup("remove-orphans").Value.Set(strconv.FormatBool(removeOrphans))
-	command.Flags().Lookup("volumes").DefValue = strconv.FormatBool(volumes)
-	command.Flags().Lookup("volumes").Value.Set(strconv.FormatBool(volumes))
+	command, err := downCommand(configName, removeOrphans, volumes)
+	if err != nil {
+		return err
+	}
 	// Create root command
 	var cmd *cobra.Command = &cobra.Command{Use: "compose"}
 	cmd.SetArgs([]string{"down"})
 	cmd.AddCommand(command)
 	// Run command
 	return cmd.Execute()
+}
+
+// downCommand returns the down command with its flags set
+func downCommand(configName string, removeOrphans bool, volumes bool) (*cobra.Command, error) {
+	// Get command
+	command := compose.GetComposeCmd("down")
+	// Set flags
+	command.Flags().Lookup("config").DefValue = configName
+	command.Flags().Lookup("config").Value.Set(configName)
+	// Use Flags().Set so the value is marked as explicitly set: otherwise the
+	// PreRunE of compose replaces it by COMPOSE_REMOVE_ORPHANS.
+	if err := command.Flags().Set("remove-orphans", strconv.FormatBool(removeOrphans)); err != nil {
+		return nil, err
+	}
+	command.Flags().Lookup("volumes").DefValue = strconv.FormatBool(volumes)
+	command.Flags().Lookup("volumes").Value.Set(strconv.FormatBool(volumes))
+	return command, nil
 }

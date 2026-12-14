@@ -126,10 +126,13 @@ func WrappedCmd(composeFlags models.ComposeFlags) ([]*cobra.Command, map[string]
 		if composeFlags.Contains(command) {
 			// Filter flags
 			flags := composeFlags[command].ExtractFlags(cmdDocker.Flags(), c.Flags())
-			// Keep the aliases of renamed flags (exec --no-TTY is now --no-tty)
 			normalize := c.Flags().GetNormalizeFunc()
 			c.ResetFlags()
-			c.Flags().SetNormalizeFunc(normalize)
+			if command == "exec" {
+				// Keep --no-TTY, which compose renamed to --no-tty. Not for the
+				// other commands: down would accept --volume for --volumes.
+				c.Flags().SetNormalizeFunc(normalize)
+			}
 			c.Flags().AddFlagSet(flags)
 			setDisplay(c, dockerCli, backendOptions)
 			// Modify file flag
@@ -154,8 +157,10 @@ func setDisplay(c *cobra.Command, dockerCli command.Cli, backendOptions *command
 			os.Setenv(commands.ComposeMenu, "false")
 		}
 		// Without an event processor, compose shows no progress at all
+		display.Mode = display.ModePlain
 		events := display.Plain(dockerCli.Err())
 		if dockerCli.Err().IsTerminal() {
+			display.Mode = display.ModeTTY
 			detached, _ := cmd.Flags().GetBool("detach")
 			events = display.Full(dockerCli.Err(), dockerCli.Err(), detached)
 		}
