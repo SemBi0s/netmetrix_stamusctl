@@ -129,7 +129,7 @@ func TestHandleContainersRestart_TestMode_EmptyList(t *testing.T) {
 func TestRestartContainer_NonExistentID(t *testing.T) {
 	// RestartContainer calls the Docker API directly. Docker returns
 	// "No such container" immediately without a timeout.
-	err := RestartContainer("nonexistent-container-stamusctl-test-xyz")
+	err := RestartContainer("nonexistent-container-nmxstamusctl-test-xyz")
 	if err == nil {
 		// Unlikely but possible if a container with that name exists.
 		t.Skip("unexpected success – container may exist on the host")
@@ -150,7 +150,7 @@ func TestHandleConfigRestart_RealPath_NonExistentConfig(t *testing.T) {
 
 	// handleConfigRestart calls wrapper.HandleDown then HandleUp.
 	// Both will fail because the config path doesn't exist on the real FS.
-	err := handleConfigRestart("/nonexistent-config-path-stamusctl-test")
+	err := handleConfigRestart("/nonexistent-config-path-nmxstamusctl-test")
 	// We expect an error here since the config path doesn't exist.
 	// The important thing is the real function body executes.
 	_ = err

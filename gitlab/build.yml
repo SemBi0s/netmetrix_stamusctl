@@ -58,12 +58,12 @@ build cli:
     artifacts:
         expire_in: 1 day
         paths:
-            - stamusctl
+            - nmxstamusctl
     needs:
         - unit tests
     script:
         - make cli
-        - mv dist/stamusctl .
+        - mv dist/nmxstamusctl .
 
 build daemon:
     image: git.stamus-networks.com:4567/devel/devops/images-utils/stamusctl-build-image:latest
@@ -99,7 +99,7 @@ build test:
         - $(pwd)/scripts/move.sh
         - make test-cli
         - mv .test/outputs outputs
-        - mv dist/stamusctl cli
+        - mv dist/nmxstamusctl cli
     rules:
         - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
         - if: $CI_COMMIT_BRANCH == "main"

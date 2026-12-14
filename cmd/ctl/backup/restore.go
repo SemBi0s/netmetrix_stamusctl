@@ -27,16 +27,16 @@ backup of the current state is created before restoring.
 
 Examples:
   # Restore from a specific backup (interactive confirmation)
-  stamusctl backup restore 20240115_143022
+  nmxstamusctl backup restore 20240115_143022
 
   # Restore without confirmation
-  stamusctl backup restore -f 20240115_143022
+  nmxstamusctl backup restore -f 20240115_143022
 
   # Restore a specific config from backup
-  stamusctl backup restore -c myconfig 20240115_143022
+  nmxstamusctl backup restore -c myconfig 20240115_143022
 
   # List available backups first
-  stamusctl backup list
+  nmxstamusctl backup list
 `,
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completion.CompleteBackupsFunc(),

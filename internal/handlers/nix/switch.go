@@ -21,7 +21,7 @@ func NixSwitchHandler(params NixSwitchHandlerInputs) error {
 	logger := logging.Sugar.With("Config", params.Config)
 
 	if !nix.IsNixOS() {
-		return fmt.Errorf("this system is not running NixOS — use 'stamusctl nix infect' to convert it first")
+		return fmt.Errorf("this system is not running NixOS — use 'nmxstamusctl nix infect' to convert it first")
 	}
 
 	configPath := params.Config
@@ -31,7 +31,7 @@ func NixSwitchHandler(params NixSwitchHandlerInputs) error {
 
 	exists, err := afero.DirExists(app.FS, configPath)
 	if err != nil || !exists {
-		return fmt.Errorf("configuration %q not found — run 'stamusctl nix init' first", params.Config)
+		return fmt.Errorf("configuration %q not found — run 'nmxstamusctl nix init' first", params.Config)
 	}
 
 	configName := filepath.Base(configPath)

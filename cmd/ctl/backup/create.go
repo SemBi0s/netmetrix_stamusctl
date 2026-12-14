@@ -22,10 +22,10 @@ or deleted at any time.
 
 Examples:
   # Create a backup of the default config
-  stamusctl backup create
+  nmxstamusctl backup create
 
   # Create a backup of a specific config
-  stamusctl backup create -c myconfig
+  nmxstamusctl backup create -c myconfig
 `,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {

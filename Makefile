@@ -3,7 +3,7 @@ LOGGER=stamus-ctl/internal/logging
 
 CURRENT_DIR=$(shell pwd)
 DIST_DIR=${CURRENT_DIR}/dist
-CLI_NAME=stamusctl
+CLI_NAME=nmxstamusctl
 DAEMON_NAME=stamusd
 
 
@@ -36,7 +36,7 @@ cli:
 	CGO_ENABLED=0 go build -v -ldflags '${LDFLAGS}' -o ${DIST_DIR}/${CLI_NAME} ./cmd
 
 test-cli:
-	CGO_ENABLED=0 BUILD_MODE=test STAMUS_APP_NAME=stamusctl go build -v -ldflags '${LDFLAGS}' -o ${DIST_DIR}/${CLI_NAME} ./cmd
+	CGO_ENABLED=0 BUILD_MODE=test STAMUS_APP_NAME=nmxstamusctl go build -v -ldflags '${LDFLAGS}' -o ${DIST_DIR}/${CLI_NAME} ./cmd
 
 test:
 	CGO_ENABLED=0 go test ./... -cover
@@ -79,32 +79,32 @@ nix-test-vm-docker:
 			&& nix build .#checks.x86_64-linux.nixos-test -L"
 
 nix-test-cmd-docker:
-	@echo "Running stamusctl nix init + test in NixOS Docker container..."
+	@echo "Running nmxstamusctl nix init + test in NixOS Docker container..."
 	docker run --rm \
 		-v $(CURRENT_DIR):/src:ro \
 		nixos/nix:latest \
 		sh -c '\
 			echo "extra-experimental-features = nix-command flakes" >> /etc/nix/nix.conf \
-			&& echo "Building stamusctl..." \
-			&& cd /tmp && cp -r /src stamusctl && cd stamusctl \
-			&& git config --global --add safe.directory /tmp/stamusctl \
+			&& echo "Building nmxstamusctl..." \
+			&& cd /tmp && cp -r /src nmxstamusctl && cd nmxstamusctl \
+			&& git config --global --add safe.directory /tmp/nmxstamusctl \
 			&& nix build -L \
 			&& echo "Running nix init with test fixture template..." \
 			&& mkdir -p /tmp/stamus-templates/clearndr/embedded/ \
 			&& cp -r tests/nixos/fixtures/template/* /tmp/stamus-templates/clearndr/embedded/ \
 			&& EMBED_MODE=true STAMUS_TEMPLATES_FOLDER=/tmp/stamus-templates/ \
-			   STAMUS_APP_NAME=stamusctl \
-			   ./result/bin/stamusctl nix init --config /tmp/test-config --default \
+			   STAMUS_APP_NAME=nmxstamusctl \
+			   ./result/bin/nmxstamusctl nix init --config /tmp/test-config --default \
 			&& echo "Running nix test on rendered config..." \
 			&& touch /etc/NIXOS \
-			&& STAMUS_APP_NAME=stamusctl \
-			   ./result/bin/stamusctl nix test --config /tmp/test-config \
+			&& STAMUS_APP_NAME=nmxstamusctl \
+			   ./result/bin/nmxstamusctl nix test --config /tmp/test-config \
 		'
 
 nix-iso:
-	@echo "Building NixOS live ISO with stamusctl..."
+	@echo "Building NixOS live ISO with nmxstamusctl..."
 	nix build .#packages.x86_64-linux.iso -L
-	@echo "ISO built: $$(readlink -f result)/iso/stamusctl-live.iso"
+	@echo "ISO built: $$(readlink -f result)/iso/nmxstamusctl-live.iso"
 
 nix-iso-run: nix-iso
 	@echo "Launching ISO in QEMU..."
@@ -138,41 +138,41 @@ fmt-check:
 
 # This step is needed in tests to have embeds loaded in some xdg paths
 init-embeds:
-	STAMUS_APP_NAME=stamusctl EMBED_MODE=true go run ./cmd compose init -h
+	STAMUS_APP_NAME=nmxstamusctl EMBED_MODE=true go run ./cmd compose init -h
 
 # Shell completion scripts
 completions:
 	@mkdir -p completions
 	@echo "Generating bash completion..."
-	@STAMUS_APP_NAME=stamusctl go run ./cmd completion bash > completions/stamusctl.bash
+	@STAMUS_APP_NAME=nmxstamusctl go run ./cmd completion bash > completions/nmxstamusctl.bash
 	@echo "Generating zsh completion..."
-	@STAMUS_APP_NAME=stamusctl go run ./cmd completion zsh > completions/stamusctl.zsh
+	@STAMUS_APP_NAME=nmxstamusctl go run ./cmd completion zsh > completions/nmxstamusctl.zsh
 	@echo "Generating fish completion..."
-	@STAMUS_APP_NAME=stamusctl go run ./cmd completion fish > completions/stamusctl.fish
+	@STAMUS_APP_NAME=nmxstamusctl go run ./cmd completion fish > completions/nmxstamusctl.fish
 	@echo "Generating powershell completion..."
-	@STAMUS_APP_NAME=stamusctl go run ./cmd completion powershell > completions/stamusctl.ps1
+	@STAMUS_APP_NAME=nmxstamusctl go run ./cmd completion powershell > completions/nmxstamusctl.ps1
 	@echo "Completions generated in completions/"
 
 # Man pages
 man-pages:
 	@mkdir -p docs/man
 	@echo "Generating man pages..."
-	@STAMUS_APP_NAME=stamusctl go run ./cmd/doc
+	@STAMUS_APP_NAME=nmxstamusctl go run ./cmd/doc
 	@echo "Man pages generated in docs/man/"
 
 # Install completion scripts to system directories
 install-completions: completions
 	@echo "Installing bash completion..."
 	@if [ -d /etc/bash_completion.d ]; then \
-		sudo cp completions/stamusctl.bash /etc/bash_completion.d/stamusctl; \
-		echo "Installed to /etc/bash_completion.d/stamusctl"; \
+		sudo cp completions/nmxstamusctl.bash /etc/bash_completion.d/nmxstamusctl; \
+		echo "Installed to /etc/bash_completion.d/nmxstamusctl"; \
 	elif [ -d /usr/local/etc/bash_completion.d ]; then \
-		sudo cp completions/stamusctl.bash /usr/local/etc/bash_completion.d/stamusctl; \
-		echo "Installed to /usr/local/etc/bash_completion.d/stamusctl"; \
+		sudo cp completions/nmxstamusctl.bash /usr/local/etc/bash_completion.d/nmxstamusctl; \
+		echo "Installed to /usr/local/etc/bash_completion.d/nmxstamusctl"; \
 	else \
-		echo "No bash completion directory found. Copy completions/stamusctl.bash manually."; \
+		echo "No bash completion directory found. Copy completions/nmxstamusctl.bash manually."; \
 	fi
-	@echo "For zsh, copy completions/stamusctl.zsh to a directory in your fpath"
-	@echo "For fish, copy completions/stamusctl.fish to ~/.config/fish/completions/"
+	@echo "For zsh, copy completions/nmxstamusctl.zsh to a directory in your fpath"
+	@echo "For fish, copy completions/nmxstamusctl.fish to ~/.config/fish/completions/"
 
 .PHONY: all cli test-cli test daemon daemon-dev daemon-test nix-test-syntax nix-test-vm nix-test-iso nix-test-vm-docker nix-test-cmd-docker nix-iso nix-iso-run build-swaggo-image update-swagger init-embeds completions man-pages install-completions

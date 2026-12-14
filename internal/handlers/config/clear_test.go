@@ -127,7 +127,7 @@ func TestDeleteFolder_NestedSubdirectories(t *testing.T) {
 }
 
 // TestDeleteFolder_DaemonMode tests deleteFolder when app is in daemon mode
-// (app.Name != "stamusctl"). Daemon mode validates against app.ConfigsFolder.
+// (app.Name != "nmxstamusctl"). Daemon mode validates against app.ConfigsFolder.
 func TestDeleteFolder_DaemonMode(t *testing.T) {
 	tmpDir, err := os.MkdirTemp("", "stamus-daemon-clear-test-*")
 	require.NoError(t, err)

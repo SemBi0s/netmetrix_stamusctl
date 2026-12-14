@@ -17,20 +17,20 @@ const InitHelp = `Initialize a NixOS configuration.
 
 Creates a new NixOS configuration by downloading templates and setting up
 the required files. The generated configuration can then be applied with
-'stamusctl nix switch'.
+'nmxstamusctl nix switch'.
 
 Examples:
   # Initialize with default values
-  stamusctl nix init
+  nmxstamusctl nix init
 
   # Initialize with specific parameters
-  stamusctl nix init suricata.interfaces=eth0
+  nmxstamusctl nix init suricata.interfaces=eth0
 
   # Initialize a specific version
-  stamusctl nix init --version 1.2.3
+  nmxstamusctl nix init --version 1.2.3
 
   # Initialize with a values file
-  stamusctl nix init -v my-values.yaml
+  nmxstamusctl nix init -v my-values.yaml
 `
 
 func initCmd() *cobra.Command {

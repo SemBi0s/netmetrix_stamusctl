@@ -30,19 +30,19 @@ parameters for your deployments.
 
 Examples:
   # List all configurations
-  stamusctl config list
+  nmxstamusctl config list
 
   # Get all configuration values
-  stamusctl config get
+  nmxstamusctl config get
 
   # Get a specific value
-  stamusctl config get scirius.token
+  nmxstamusctl config get scirius.token
 
   # Set a configuration value
-  stamusctl config set scirius.token=MyToken
+  nmxstamusctl config set scirius.token=MyToken
 
   # View configuration version
-  stamusctl config version
+  nmxstamusctl config version
 `,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return getHandler(cmd, args)

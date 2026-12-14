@@ -27,12 +27,12 @@ func NixISORunHandler(params NixISORUnHandlerInputs) error {
 
 	exists, err := afero.DirExists(app.FS, resultDir)
 	if err != nil || !exists {
-		return fmt.Errorf("ISO result directory %q not found — run 'stamusctl nix iso' first", resultDir)
+		return fmt.Errorf("ISO result directory %q not found — run 'nmxstamusctl nix iso' first", resultDir)
 	}
 
 	matches, err := afero.Glob(app.FS, filepath.Join(resultDir, "*.iso"))
 	if err != nil || len(matches) == 0 {
-		return fmt.Errorf("no .iso file found in %q — run 'stamusctl nix iso' first", resultDir)
+		return fmt.Errorf("no .iso file found in %q — run 'nmxstamusctl nix iso' first", resultDir)
 	}
 
 	isoPath := matches[0]

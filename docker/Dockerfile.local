@@ -20,7 +20,7 @@ COPY . /src/stamus-ctl
 WORKDIR /src/stamus-ctl
 
 RUN make && cp dist/* /bin && \
-    stamusctl completion bash > /etc/profile.d/stamusctl_completion.sh && \
-    echo "source /etc/profile.d/stamusctl_completion.sh" >> ~/.bashrc
+    nmxstamusctl completion bash > /etc/profile.d/nmxstamusctl_completion.sh && \
+    echo "source /etc/profile.d/nmxstamusctl_completion.sh" >> ~/.bashrc
 
 ENTRYPOINT [ "bash" ]

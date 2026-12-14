@@ -325,7 +325,7 @@ param1: hello
 }
 
 // ---------------------------------------------------------------------------
-// SetContentHandler — daemon-mode path (app.Name != "stamusctl").
+// SetContentHandler — daemon-mode path (app.Name != "nmxstamusctl").
 // In daemon mode, the output path is validated relative to the ConfigsFolder.
 // ---------------------------------------------------------------------------
 

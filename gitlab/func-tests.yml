@@ -12,7 +12,7 @@ test cli:
     dependencies:
         - build cli
     script:
-        - STAMUS_APP_NAME=stamusctl ./stamusctl
+        - STAMUS_APP_NAME=nmxstamusctl ./nmxstamusctl
     rules:
         - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
         - if: $CI_COMMIT_BRANCH == "main"
@@ -45,7 +45,7 @@ compose init:
     dependencies:
         - build test
     script:
-        - STAMUS_APP_NAME=stamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx
+        - STAMUS_APP_NAME=nmxstamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx
         - chmod +x $(pwd)/scripts/compare.sh
         - $(pwd)/scripts/compare.sh config ./outputs/compose-init
     rules:
@@ -65,7 +65,7 @@ compose init conf flag:
     dependencies:
         - build test
     script:
-        - STAMUS_APP_NAME=stamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx --config zgueg
+        - STAMUS_APP_NAME=nmxstamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx --config zgueg
         - chmod +x $(pwd)/scripts/compare.sh
         - $(pwd)/scripts/compare.sh zgueg ./outputs/compose-init
     rules:
@@ -85,7 +85,7 @@ compose init set:
     dependencies:
         - build test
     script:
-        - STAMUS_APP_NAME=stamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx websocket.response=lel
+        - STAMUS_APP_NAME=nmxstamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx websocket.response=lel
         - chmod +x $(pwd)/scripts/compare.sh
         - $(pwd)/scripts/compare.sh config ./outputs/compose-init-set
     rules:
@@ -105,7 +105,7 @@ compose init optional:
     dependencies:
         - build test
     script:
-        - STAMUS_APP_NAME=stamusctl EMBED_MODE=true ./cli compose init --default nginx=false
+        - STAMUS_APP_NAME=nmxstamusctl EMBED_MODE=true ./cli compose init --default nginx=false
         - chmod +x $(pwd)/scripts/compare.sh
         - $(pwd)/scripts/compare.sh config ./outputs/compose-init-optional
     rules:
@@ -125,7 +125,7 @@ compose init arbitrary:
     dependencies:
         - build test
     script:
-        - STAMUS_APP_NAME=stamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx websocket.port=6969
+        - STAMUS_APP_NAME=nmxstamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx websocket.port=6969
         - chmod +x $(pwd)/scripts/compare.sh
         - $(pwd)/scripts/compare.sh config ./outputs/compose-init-arbitrary
     rules:
@@ -145,8 +145,8 @@ compose config set:
     dependencies:
         - build test
     script:
-        - STAMUS_APP_NAME=stamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx
-        - STAMUS_APP_NAME=stamusctl EMBED_MODE=true ./cli config set websocket.response=lel
+        - STAMUS_APP_NAME=nmxstamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx
+        - STAMUS_APP_NAME=nmxstamusctl EMBED_MODE=true ./cli config set websocket.response=lel
         - chmod +x $(pwd)/scripts/compare.sh
         - $(pwd)/scripts/compare.sh config ./outputs/compose-init-set
     rules:
@@ -166,9 +166,9 @@ compose config reload:
     dependencies:
         - build test
     script:
-        - STAMUS_APP_NAME=stamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx
-        - STAMUS_APP_NAME=stamusctl EMBED_MODE=true ./cli config set websocket.port=6969
-        - STAMUS_APP_NAME=stamusctl EMBED_MODE=true ./cli config set --reload
+        - STAMUS_APP_NAME=nmxstamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx
+        - STAMUS_APP_NAME=nmxstamusctl EMBED_MODE=true ./cli config set websocket.port=6969
+        - STAMUS_APP_NAME=nmxstamusctl EMBED_MODE=true ./cli config set --reload
         - chmod +x $(pwd)/scripts/compare.sh
         - $(pwd)/scripts/compare.sh config ./outputs/compose-init
     rules:
@@ -188,8 +188,8 @@ config flag set:
     dependencies:
         - build test
     script:
-        - STAMUS_APP_NAME=stamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx --config zgueg
-        - STAMUS_APP_NAME=stamusctl EMBED_MODE=true ./cli config set websocket.response=lel --config zgueg
+        - STAMUS_APP_NAME=nmxstamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx --config zgueg
+        - STAMUS_APP_NAME=nmxstamusctl EMBED_MODE=true ./cli config set websocket.response=lel --config zgueg
         - chmod +x $(pwd)/scripts/compare.sh
         - $(pwd)/scripts/compare.sh zgueg ./outputs/compose-init-set
     rules:

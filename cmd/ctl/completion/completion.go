@@ -11,38 +11,38 @@ func CompletionCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "completion [bash|zsh|fish|powershell]",
 		Short: "Generate shell completion scripts",
-		Long: `Generate shell completion scripts for stamusctl.
+		Long: `Generate shell completion scripts for nmxstamusctl.
 
 To load completions:
 
 Bash:
   # Add this to your ~/.bashrc or run it directly:
-  $ source <(stamusctl completion bash)
+  $ source <(nmxstamusctl completion bash)
 
   # Or generate a file and load it:
-  $ stamusctl completion bash > /etc/bash_completion.d/stamusctl
+  $ nmxstamusctl completion bash > /etc/bash_completion.d/nmxstamusctl
 
 Zsh:
   # If shell completion is not already enabled, enable it:
   $ echo "autoload -U compinit; compinit" >> ~/.zshrc
 
   # Add this to your ~/.zshrc or run it directly:
-  $ source <(stamusctl completion zsh)
+  $ source <(nmxstamusctl completion zsh)
 
   # Or install to fpath for persistent completion:
-  $ stamusctl completion zsh > "${fpath[1]}/_stamusctl"
+  $ nmxstamusctl completion zsh > "${fpath[1]}/_nmxstamusctl"
 
 Fish:
-  $ stamusctl completion fish | source
+  $ nmxstamusctl completion fish | source
 
   # Or install for persistent completion:
-  $ stamusctl completion fish > ~/.config/fish/completions/stamusctl.fish
+  $ nmxstamusctl completion fish > ~/.config/fish/completions/nmxstamusctl.fish
 
 PowerShell:
-  PS> stamusctl completion powershell | Out-String | Invoke-Expression
+  PS> nmxstamusctl completion powershell | Out-String | Invoke-Expression
 
   # Or add to your PowerShell profile for persistent completion:
-  PS> stamusctl completion powershell >> $PROFILE
+  PS> nmxstamusctl completion powershell >> $PROFILE
 `,
 		DisableFlagsInUseLine: true,
 		ValidArgs:             []string{"bash", "zsh", "fish", "powershell"},

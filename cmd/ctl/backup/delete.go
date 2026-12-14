@@ -27,16 +27,16 @@ cannot be undone.
 
 Examples:
   # Delete a backup (interactive confirmation)
-  stamusctl backup delete 20240115_143022
+  nmxstamusctl backup delete 20240115_143022
 
   # Delete without confirmation
-  stamusctl backup delete -f 20240115_143022
+  nmxstamusctl backup delete -f 20240115_143022
 
   # Delete a backup for a specific config
-  stamusctl backup delete -c myconfig 20240115_143022
+  nmxstamusctl backup delete -c myconfig 20240115_143022
 
   # List available backups first
-  stamusctl backup list
+  nmxstamusctl backup list
 `,
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: completion.CompleteBackupsFunc(),

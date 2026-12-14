@@ -7,5 +7,5 @@
   system.stateVersion = "25.05";
 
   # Marker to verify the switch succeeded and templating worked
-  environment.etc."stamusctl-test-marker".text = "switch-succeeded-{{ .Values.hostname }}";
+  environment.etc."nmxstamusctl-test-marker".text = "switch-succeeded-{{ .Values.hostname }}";
 }

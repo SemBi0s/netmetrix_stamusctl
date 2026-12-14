@@ -14,14 +14,14 @@ jobs:
             - name: Download CLI artifact
               uses: actions/download-artifact@v4
               with:
-                  name: stamusctl
+                  name: nmxstamusctl
                   path: .
 
             - name: Make CLI executable
-              run: chmod +x stamusctl
+              run: chmod +x nmxstamusctl
 
             - name: Test CLI
-              run: STAMUS_APP_NAME=stamusctl ./stamusctl
+              run: STAMUS_APP_NAME=nmxstamusctl ./nmxstamusctl
 
     test-daemon:
         name: Test Daemon
@@ -61,7 +61,7 @@ jobs:
 
             - name: Test compose init
               run: |
-                  STAMUS_APP_NAME=stamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx suricata.interfaces=eth0
+                  STAMUS_APP_NAME=nmxstamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx suricata.interfaces=eth0
                   chmod +x $(pwd)/scripts/compare.sh
                   ls -la
                   pwd
@@ -86,7 +86,7 @@ jobs:
 
             - name: Test compose init with config flag
               run: |
-                  STAMUS_APP_NAME=stamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx --config testConfigOut suricata.interfaces=eth0
+                  STAMUS_APP_NAME=nmxstamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx --config testConfigOut suricata.interfaces=eth0
                   chmod +x $(pwd)/scripts/compare.sh
                   $(pwd)/scripts/compare.sh testConfigOut ./outputs/compose-init
 
@@ -109,6 +109,6 @@ jobs:
 
             - name: Test compose init with set
               run: |
-                  STAMUS_APP_NAME=stamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx websocket.response=lel suricata.interfaces=eth0
+                  STAMUS_APP_NAME=nmxstamusctl EMBED_MODE=true ./cli compose init --default nginx.exec=nginx websocket.response=lel suricata.interfaces=eth0
                   chmod +x $(pwd)/scripts/compare.sh
                   $(pwd)/scripts/compare.sh config ./outputs/compose-init-set

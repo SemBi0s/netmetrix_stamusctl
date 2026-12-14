@@ -1,6 +1,6 @@
 # tests/nixos/ — NixOS Integration Tests
 
-NixOS VM-based integration tests that validate stamusctl's nix commands and ISO builds. These run in ephemeral QEMU VMs via the NixOS test framework (`pkgs.testers.runNixOSTest`).
+NixOS VM-based integration tests that validate nmxstamusctl's nix commands and ISO builds. These run in ephemeral QEMU VMs via the NixOS test framework (`pkgs.testers.runNixOSTest`).
 
 ## Running
 
@@ -25,15 +25,15 @@ Requires KVM (`/dev/kvm`). CI enables it via udev rules.
 
 ### vm-test.nix — Template Rendering + nixos-rebuild
 
-End-to-end test of the `stamusctl nix init` and `nix switch` pipeline:
+End-to-end test of the `nmxstamusctl nix init` and `nix switch` pipeline:
 
-1. Boots a NixOS VM with stamusctl and the test template pre-loaded
-2. Runs `stamusctl nix init --config /tmp/test-config --default`
+1. Boots a NixOS VM with nmxstamusctl and the test template pre-loaded
+2. Runs `nmxstamusctl nix init --config /tmp/test-config --default`
 3. Verifies `configuration.nix` was rendered (no `{{ }}` markers remain)
-4. Verifies the hostname parameter was injected (`stamusctl-test`)
+4. Verifies the hostname parameter was injected (`nmxstamusctl-test`)
 5. Verifies `values.yaml` was created
 6. Runs a real `nixos-rebuild build` to prove the rendered config is valid NixOS (store paths are pre-cached via `system.extraDependencies` so this is fast)
-7. Runs `stamusctl nix switch` against a **stub** `nixos-rebuild` that validates argument passing (real switch would kill the test driver)
+7. Runs `nmxstamusctl nix switch` against a **stub** `nixos-rebuild` that validates argument passing (real switch would kill the test driver)
 
 The test template lives in `fixtures/template/` and uses Go template syntax (`{{ .Values.hostname }}`), so this test exercises the full template rendering engine.
 
@@ -43,8 +43,8 @@ Validates the ISO's graphical environment works:
 
 1. Boots a VM that mirrors the ISO configuration (LXQt + LightDM + auto-login)
 2. Waits for the display manager and LXQt session to start
-3. Verifies `stamusctl` is in `PATH`
-4. Runs `stamusctl version` and `stamusctl --help`
+3. Verifies `nmxstamusctl` is in `PATH`
+4. Runs `nmxstamusctl version` and `nmxstamusctl --help`
 
 ## Fixtures
 
@@ -54,7 +54,7 @@ Minimal template that exercises the Go template engine:
 
 | File                             | Purpose                                                                   |
 | -------------------------------- | ------------------------------------------------------------------------- |
-| `config.yaml`                    | Declares a single `hostname` parameter (default: `stamusctl-test`)        |
+| `config.yaml`                    | Declares a single `hostname` parameter (default: `nmxstamusctl-test`)        |
 | `configuration.nix`              | NixOS config with `{{ .Values.hostname }}` — must be rendered, not static |
 | `tests/check-hostname.sh`        | Shell test: verifies `networking.hostName` is present in rendered config  |
 | `tests/check-config-rendered.sh` | Shell test: verifies no `{{ }}` template markers remain                   |

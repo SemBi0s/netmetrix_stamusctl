@@ -32,7 +32,7 @@ var (
 // Constants
 const (
 	binaryNameEnv = "STAMUSCTL_NAME"
-	CtlName       = "stamusctl"
+	CtlName       = "nmxstamusctl"
 )
 
 func init() {

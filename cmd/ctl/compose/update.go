@@ -26,13 +26,13 @@ making changes.
 
 Examples:
   # Update to the latest version
-  stamusctl compose update
+  nmxstamusctl compose update
 
   # Update to a specific version
-  stamusctl compose update --version 1.2.3
+  nmxstamusctl compose update --version 1.2.3
 
   # Update a specific configuration
-  stamusctl compose update -c myconfig
+  nmxstamusctl compose update -c myconfig
 `,
 		RunE: updateHandler,
 	}

@@ -24,19 +24,19 @@ specified in key=value format.
 
 Examples:
   # Set a single value
-  stamusctl config set scirius.token=MySecureToken
+  nmxstamusctl config set scirius.token=MySecureToken
 
   # Set multiple values at once
-  stamusctl config set nginx.image=nginx:1.25 scirius.enabled=true
+  nmxstamusctl config set nginx.image=nginx:1.25 scirius.enabled=true
 
   # Set values for a specific config
-  stamusctl config set -c myconfig suricata.interfaces=eth0
+  nmxstamusctl config set -c myconfig suricata.interfaces=eth0
 
   # Set values from a file
-  stamusctl config set -F values.yaml
+  nmxstamusctl config set -F values.yaml
 
   # Set and apply changes immediately
-  stamusctl config set --apply scirius.debug=true
+  nmxstamusctl config set --apply scirius.debug=true
 `,
 		ValidArgsFunction: completion.CompleteConfigKeysForSetFunc(),
 		RunE: func(cmd *cobra.Command, args []string) error {
