@@ -28,6 +28,9 @@ pub enum ApiError {
     Unavailable(String),
     /// 504: the request took longer than the API timeout.
     Timeout,
+    /// 500: the settings were saved and apply, but reading the answer failed
+    /// (the cause was logged where it happened).
+    SavedUnread,
     /// 500; the cause was logged where it happened.
     Internal,
 }
@@ -37,10 +40,14 @@ pub const NOT_JSON_MESSAGE: &str = "Le corps doit être du JSON";
 /// Body of a 504.
 pub const TIMEOUT_MESSAGE: &str =
     "Délai de réponse dépassé : réduisez la période ou réessayez dans un instant";
+/// Body of the 500 when saved settings could not be read back.
+pub const SAVED_UNREAD_MESSAGE: &str =
+    "Paramètres enregistrés, mais leur relecture a échoué : rechargez la page";
 /// Body of the 503 when every export slot is taken.
 pub const EXPORTS_BUSY_MESSAGE: &str = "Trop d'exports en cours, réessayez dans un instant";
 
-/// Body of the 503 when too many requests already wait for a connection.
+/// Body of the 503 when too many requests already wait for a connection, or
+/// for a graph another request is computing.
 pub const BUSY_MESSAGE: &str = "Trop de requêtes en cours, réessayez dans un instant";
 
 impl ApiError {
@@ -67,7 +74,7 @@ impl ApiError {
             ApiError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ApiError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Timeout => StatusCode::GATEWAY_TIMEOUT,
-            ApiError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::SavedUnread | ApiError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -80,6 +87,7 @@ impl ApiError {
             ApiError::UnsupportedMediaType => NOT_JSON_MESSAGE,
             ApiError::Timeout => TIMEOUT_MESSAGE,
             ApiError::MethodNotAllowed => "Méthode non autorisée pour cette ressource",
+            ApiError::SavedUnread => SAVED_UNREAD_MESSAGE,
             ApiError::Internal => INTERNAL_MESSAGE,
         }
     }

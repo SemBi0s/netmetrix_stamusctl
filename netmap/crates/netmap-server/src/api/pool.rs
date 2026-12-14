@@ -162,6 +162,11 @@ impl ReaderPool {
         self.permits.available_permits()
     }
 
+    /// Requests waiting in the bounded queue right now (tests, diagnostics).
+    pub fn waiting(&self) -> usize {
+        MAX_WAITING - self.queue.available_permits()
+    }
+
     /// A free connection, waiting for one if the queue has room (503 if not).
     async fn queued_permit(&self) -> Result<OwnedSemaphorePermit, ApiError> {
         if let Ok(p) = self.permits.clone().try_acquire_owned() {
