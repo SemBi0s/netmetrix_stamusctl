@@ -1,0 +1,43 @@
+[package]
+name = "netmap-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "netmap_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "netmap"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+# raw_value: eve.rs reads only the sub-object of the event's own type.
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror.workspace = true
+duckdb.workspace = true
+zstd.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+axum.workspace = true
+rust-embed.workspace = true
+sha2.workspace = true
+base64.workspace = true
+futures-util.workspace = true
+netmap-types = { path = "../netmap-types" }
+
+# mallopt / malloc_trim (glibc): server::tune_allocator, server::release_free_memory.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
+
+[build-dependencies]
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tower.workspace = true

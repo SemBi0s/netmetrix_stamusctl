@@ -1,0 +1,46 @@
+[package]
+name = "netmap-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+# Mounts the design-system gallery at /_ds.
+dev-gallery = []
+
+[dependencies]
+netmap-types = { path = "../netmap-types" }
+netmap-layout = { path = "../netmap-layout" }
+nmx-ds = { path = "../nmx-ds" }
+leptos = { workspace = true, features = ["csr"] }
+leptos_router = { workspace = true }
+gloo-net = { workspace = true }
+gloo-timers = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
+js-sys = { workspace = true }
+web-sys = { workspace = true, features = [
+    "AddEventListenerOptions",
+    "CanvasRenderingContext2d",
+    "CssStyleDeclaration",
+    "DedicatedWorkerGlobalScope",
+    "DomRect",
+    "ErrorEvent",
+    "HtmlCanvasElement",
+    "MessageChannel",
+    "MessageEvent",
+    "MessagePort",
+    "MutationObserver",
+    "NodeList",
+    "MutationObserverInit",
+    "PointerEvent",
+    "ResizeObserver",
+    "TextMetrics",
+    "WheelEvent",
+    "Worker",
+] }
+send_wrapper = "0.6"
+console_error_panic_hook = "0.1"

@@ -1,0 +1,22 @@
+[package]
+name = "evegen"
+description = "Synthetic Suricata EVE NDJSON generator for Netmap load tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "evegen"
+path = "src/lib.rs"
+
+[[bin]]
+name = "evegen"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# The generated lines must parse with the server's own EVE parser.
+netmap-server = { path = "../../crates/netmap-server" }
