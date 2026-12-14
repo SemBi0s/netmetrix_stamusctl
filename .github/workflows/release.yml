@@ -105,16 +105,16 @@ jobs:
                   persist-credentials: false
 
             - name: Download nmxstamusctl
-              uses: actions/download-artifact@v8
+              uses: actions/download-artifact@v7
               with:
                   name: nmxstamusctl-${{matrix.os}}-${{matrix.arch}}
             - name: Download stamusd
-              uses: actions/download-artifact@v8
+              uses: actions/download-artifact@v7
               with:
                   name: stamusd-${{matrix.os}}-${{matrix.arch}}
 
             - name: Download NixOS ISO
-              uses: actions/download-artifact@v8
+              uses: actions/download-artifact@v7
               with:
                   name: nmxstamusctl-live-iso
 
