@@ -10,15 +10,15 @@ import (
 	"stamus-ctl/internal/app"
 	"stamus-ctl/pkg"
 
-	"github.com/docker/docker/api/types"
+	"github.com/moby/moby/api/types/container"
 	"github.com/spf13/afero"
 	"github.com/spf13/viper"
 )
 
-type mocked map[string]types.Container
+type mocked map[string]container.Summary
 
 func createMocked() mocked {
-	return make(map[string]types.Container)
+	return make(map[string]container.Summary)
 }
 
 var Mocked mocked = createMocked()
@@ -31,7 +31,7 @@ func (m *mocked) Up(path string) error {
 	}
 	// Create mocked services
 	for _, service := range services {
-		(*m)[service] = types.Container{
+		(*m)[service] = container.Summary{
 			ID:    randomContainerId(),
 			Names: []string{"/" + service},
 		}
@@ -59,8 +59,8 @@ func (m *mocked) RestartContainers(containers []string) error {
 	return nil
 }
 
-func (m *mocked) Ps() ([]types.Container, error) {
-	var containers []types.Container
+func (m *mocked) Ps() ([]container.Summary, error) {
+	var containers []container.Summary
 	for _, container := range *m {
 		containers = append(containers, container)
 	}
@@ -71,8 +71,8 @@ func (m *mocked) Logs() (pkg.LogsResponse, error) {
 	var logs []pkg.ContainerLogs
 	for _, container := range *m {
 		logs = append(logs, pkg.ContainerLogs{
-			Container: container,
-			Logs:      []string{"log1", "log2"},
+			Summary: container,
+			Logs:    []string{"log1", "log2"},
 		})
 	}
 	return pkg.LogsResponse{Containers: logs}, nil
@@ -106,15 +106,15 @@ func randomContainerId() string {
 	return hex.EncodeToString(bytes)
 }
 
-func createContainer(service string) types.Container {
-	return types.Container{
+func createContainer(service string) container.Summary {
+	return container.Summary{
 		ID:         randomContainerId(),
 		Names:      []string{"/" + service},
 		Image:      service,
 		ImageID:    randomContainerId(),
 		Command:    "bash -c 'while true; do echo hello; sleep 1; done'",
 		Created:    time.Now().Unix(),
-		Ports:      []types.Port{{PrivatePort: 80, PublicPort: 8080, Type: "tcp"}},
+		Ports:      []container.PortSummary{{PrivatePort: 80, PublicPort: 8080, Type: "tcp"}},
 		SizeRw:     1000,
 		SizeRootFs: 2000,
 		Labels: map[string]string{
@@ -130,7 +130,7 @@ func createContainer(service string) types.Container {
 			NetworkMode: "default",
 		},
 		// NetworkSettings: SummaryNetworkSettings{},
-		Mounts: []types.MountPoint{
+		Mounts: []container.MountPoint{
 			{
 				Type:        "bind",
 				Name:        "mocked",

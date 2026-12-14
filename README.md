@@ -306,7 +306,7 @@ Manages containerized Stamus stack deployments using Docker Compose.
     - `--user` - Username or UID
     - `--workdir` - Working directory
     - `--env` - Set environment variables
-    - `--no-TTY` - Disable pseudo-TTY allocation
+    - `--no-tty` / `-T` - Disable pseudo-TTY allocation (`--no-TTY` still works)
     - `--dry-run` - Execute command in dry run mode
     - `--index` - Index of container if multiple instances
 

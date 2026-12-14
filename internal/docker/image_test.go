@@ -3,8 +3,8 @@ package docker
 import (
 	"testing"
 
-	"github.com/docker/docker/api/types/image"
 	"github.com/go-playground/assert/v2"
+	"github.com/moby/moby/api/types/image"
 )
 
 func TestImageName(t *testing.T) {

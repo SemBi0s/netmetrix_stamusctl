@@ -9,17 +9,17 @@ import (
 
 	"stamus-ctl/internal/app"
 
-	"github.com/docker/docker/api/types"
 	"github.com/go-playground/assert/v2"
+	"github.com/moby/moby/api/types/container"
 	"github.com/spf13/afero"
 )
 
 // mockContainerLister implements ContainerLister for testing.
 type mockContainerLister struct {
-	fn func(string) ([]types.Container, error)
+	fn func(string) ([]container.Summary, error)
 }
 
-func (m *mockContainerLister) GetContainersByProject(projectName string) ([]types.Container, error) {
+func (m *mockContainerLister) GetContainersByProject(projectName string) ([]container.Summary, error) {
 	if m.fn != nil {
 		return m.fn(projectName)
 	}
@@ -114,8 +114,8 @@ func TestGetInstances_WithUpInstance(t *testing.T) {
 	}
 
 	cm := newTestConfigManager(data, &mockContainerLister{
-		fn: func(projectName string) ([]types.Container, error) {
-			return []types.Container{
+		fn: func(projectName string) ([]container.Summary, error) {
+			return []container.Summary{
 				{State: "running", Status: "Up 10 minutes"},
 				{State: "running", Status: "Up 5 minutes"},
 			}, nil
@@ -160,8 +160,8 @@ func TestGetInstances_WithDownInstance(t *testing.T) {
 	}
 
 	cm := newTestConfigManager(data, &mockContainerLister{
-		fn: func(projectName string) ([]types.Container, error) {
-			return []types.Container{
+		fn: func(projectName string) ([]container.Summary, error) {
+			return []container.Summary{
 				{State: "exited", Status: "Exited (0) 5 minutes ago"},
 			}, nil
 		},
@@ -206,13 +206,13 @@ func TestGetInstances_MixedUpDownInstances(t *testing.T) {
 	}
 
 	cm := newTestConfigManager(data, &mockContainerLister{
-		fn: func(projectName string) ([]types.Container, error) {
+		fn: func(projectName string) ([]container.Summary, error) {
 			if projectName == "up-project" {
-				return []types.Container{
+				return []container.Summary{
 					{State: "running", Status: "Up 5 minutes"},
 				}, nil
 			}
-			return []types.Container{
+			return []container.Summary{
 				{State: "exited", Status: "Exited (0)"},
 			}, nil
 		},
@@ -250,7 +250,7 @@ func TestGetInstances_DockerAPIError(t *testing.T) {
 	}
 
 	cm := newTestConfigManager(data, &mockContainerLister{
-		fn: func(projectName string) ([]types.Container, error) {
+		fn: func(projectName string) ([]container.Summary, error) {
 			return nil, errors.New("docker daemon not running")
 		},
 	})
@@ -358,7 +358,7 @@ func TestRemoveString_EmptySlice(t *testing.T) {
 // Tests for calculateStatus function
 
 func TestCalculateStatus_AllRunning(t *testing.T) {
-	containers := []types.Container{
+	containers := []container.Summary{
 		{State: "running", Status: "Up 10 minutes"},
 		{State: "running", Status: "Up 5 minutes"},
 		{State: "running", Status: "Up 2 minutes"},
@@ -373,7 +373,7 @@ func TestCalculateStatus_AllRunning(t *testing.T) {
 }
 
 func TestCalculateStatus_SomeRunning(t *testing.T) {
-	containers := []types.Container{
+	containers := []container.Summary{
 		{State: "running", Status: "Up 10 minutes"},
 		{State: "exited", Status: "Exited (0) 5 minutes ago"},
 		{State: "running", Status: "Up 2 minutes"},
@@ -388,7 +388,7 @@ func TestCalculateStatus_SomeRunning(t *testing.T) {
 }
 
 func TestCalculateStatus_NoneRunning(t *testing.T) {
-	containers := []types.Container{
+	containers := []container.Summary{
 		{State: "exited", Status: "Exited (0) 10 minutes ago"},
 		{State: "exited", Status: "Exited (1) 5 minutes ago"},
 	}
@@ -402,7 +402,7 @@ func TestCalculateStatus_NoneRunning(t *testing.T) {
 }
 
 func TestCalculateStatus_HasUnhealthy(t *testing.T) {
-	containers := []types.Container{
+	containers := []container.Summary{
 		{State: "running", Status: "Up 10 minutes (healthy)"},
 		{State: "running", Status: "Up 5 minutes (unhealthy)"},
 		{State: "running", Status: "Up 2 minutes"},
@@ -417,7 +417,7 @@ func TestCalculateStatus_HasUnhealthy(t *testing.T) {
 }
 
 func TestCalculateStatus_EmptyContainers(t *testing.T) {
-	containers := []types.Container{}
+	containers := []container.Summary{}
 
 	status, cs := calculateStatus(containers)
 
@@ -428,7 +428,7 @@ func TestCalculateStatus_EmptyContainers(t *testing.T) {
 }
 
 func TestCalculateStatus_MultipleUnhealthy(t *testing.T) {
-	containers := []types.Container{
+	containers := []container.Summary{
 		{State: "running", Status: "Up 10 minutes (unhealthy)"},
 		{State: "running", Status: "Up 5 minutes (unhealthy)"},
 	}
@@ -443,7 +443,7 @@ func TestCalculateStatus_MultipleUnhealthy(t *testing.T) {
 
 func TestCalculateStatus_UnhealthyTakesPrecedence(t *testing.T) {
 	// Even if not all containers are running, unhealthy takes precedence
-	containers := []types.Container{
+	containers := []container.Summary{
 		{State: "running", Status: "Up 10 minutes (unhealthy)"},
 		{State: "exited", Status: "Exited (0) 5 minutes ago"},
 	}
@@ -480,8 +480,8 @@ func TestGetInstances_WithPartialInstance(t *testing.T) {
 	}
 
 	cm := newTestConfigManager(data, &mockContainerLister{
-		fn: func(projectName string) ([]types.Container, error) {
-			return []types.Container{
+		fn: func(projectName string) ([]container.Summary, error) {
+			return []container.Summary{
 				{State: "running", Status: "Up 10 minutes"},
 				{State: "exited", Status: "Exited (0) 5 minutes ago"},
 				{State: "running", Status: "Up 3 minutes"},
@@ -524,8 +524,8 @@ func TestGetInstances_WithUnhealthyInstance(t *testing.T) {
 	}
 
 	cm := newTestConfigManager(data, &mockContainerLister{
-		fn: func(projectName string) ([]types.Container, error) {
-			return []types.Container{
+		fn: func(projectName string) ([]container.Summary, error) {
+			return []container.Summary{
 				{State: "running", Status: "Up 10 minutes (healthy)"},
 				{State: "running", Status: "Up 5 minutes (unhealthy)"},
 			}, nil

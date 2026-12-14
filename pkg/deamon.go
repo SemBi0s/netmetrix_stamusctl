@@ -1,6 +1,6 @@
 package pkg
 
-import "github.com/docker/docker/api/types"
+import "github.com/moby/moby/api/types/container"
 
 // Common
 type Config struct {
@@ -62,7 +62,7 @@ type LogsRequest struct {
 	Until      string   `json:"until"`      // Show logs until(e.g. 2013-01-02T13:23:37Z) or relative (e.g. 42m for 42 minutes)
 }
 type ContainerLogs struct {
-	types.Container
+	container.Summary
 	Logs []string `json:"logs"` // Logs from the container
 }
 type LogsResponse struct {
@@ -74,7 +74,7 @@ type RestartRequest struct {
 	Containers []string `json:"containers"` // Container ID to restart,
 }
 type PsResponse struct {
-	Containers []types.Container `json:"containers"`
+	Containers []container.Summary `json:"containers"`
 }
 
 // Health

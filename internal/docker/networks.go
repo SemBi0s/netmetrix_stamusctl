@@ -5,14 +5,15 @@ import (
 
 	"stamus-ctl/internal/logging"
 
-	"github.com/docker/docker/api/types/network"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
 )
 
 func GetNetworkIdByName(name string) (string, error) {
 	var networks []network.Summary
 	err := WithRetrySimple(func() error {
-		var listErr error
-		networks, listErr = cli.NetworkList(ctx, network.ListOptions{})
+		result, listErr := cli.NetworkList(ctx, client.NetworkListOptions{})
+		networks = result.Items
 		return listErr
 	}, "list-networks")
 	if err != nil {

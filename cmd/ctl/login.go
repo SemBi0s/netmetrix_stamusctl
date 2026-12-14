@@ -5,8 +5,7 @@ import (
 	"context"
 
 	// External
-	"github.com/docker/docker/api/types/registry"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 	"github.com/spf13/cobra"
 
 	// Custom
@@ -78,21 +77,21 @@ func LoginHandler(registryInfo models.RegistryInfo) error {
 	}
 
 	// Create a Docker client
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		logging.Sugar.Info("Error creating Docker client:", err)
 		return err
 	}
 
 	// Log in to registry
-	authConfig := registry.AuthConfig{
+	loginOptions := client.RegistryLoginOptions{
 		ServerAddress: registryInfo.Registry,
 		Username:      registryInfo.Username,
 		Password:      registryInfo.Password,
 	}
 
 	if registryInfo.Verif {
-		_, err = cli.RegistryLogin(context.Background(), authConfig)
+		_, err = cli.RegistryLogin(context.Background(), loginOptions)
 		if err != nil {
 			return err
 		}

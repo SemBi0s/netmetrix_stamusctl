@@ -6,7 +6,7 @@ import (
 	"stamus-ctl/internal/app"
 	"stamus-ctl/internal/utils"
 
-	"github.com/docker/docker/api/types"
+	"github.com/moby/moby/api/types/container"
 	"github.com/spf13/afero"
 )
 
@@ -28,7 +28,7 @@ type ContainerStatus struct {
 }
 
 // calculateStatus determines the status based on container states
-func calculateStatus(containers []types.Container) (Status, ContainerStatus) {
+func calculateStatus(containers []container.Summary) (Status, ContainerStatus) {
 	cs := ContainerStatus{Total: len(containers)}
 
 	if cs.Total == 0 {
