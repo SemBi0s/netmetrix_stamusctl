@@ -130,6 +130,7 @@ Only the command name changes: existing configurations (`config` folders, `~/.co
 
 - The `stamusctl` command is not installed any more; use `nmxstamusctl` in scripts. Do not rename the binary back: it recognises command-line mode by its own name.
 - Parameters read from the environment use the command name as prefix: `STAMUSCTL_…` becomes `NMXSTAMUSCTL_…`.
+- If a script sets `STAMUS_APP_NAME` or `STAMUSCTL_NAME` to `stamusctl`, change the value to `nmxstamusctl`: with the old value, command-line mode is not recognised either.
 - `STAMUSCTL_SURICATA_IMAGE`, `STAMUSCTL_CONFIG_PATH`, `STAMUSCTL_NAME` and the daemon `stamusd` keep their names.
 
 

@@ -8,7 +8,7 @@ const gitlab = [
 				label: 'nmxstamusctl',
 			},
 			{
-				url: `${process.env.CI_API_V4_URL}/projects/${process.env.CI_PROJECT_ID}/packages/generic/stamusd/${process.env.NEXT_VERSION}/nmxstamusctl`,
+				url: `${process.env.CI_API_V4_URL}/projects/${process.env.CI_PROJECT_ID}/packages/generic/nmxstamusctl/${process.env.NEXT_VERSION}/stamusd`,
 				label: 'stamusd',
 			},
 		],
