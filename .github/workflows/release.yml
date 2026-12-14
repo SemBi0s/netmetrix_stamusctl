@@ -18,16 +18,16 @@ jobs:
             version: ${{ steps.get_version.outputs.version }}
         steps:
             - name: Checkout
-              uses: actions/checkout@v4
+              uses: actions/checkout@v7
               with:
                   fetch-depth: 0
                   persist-credentials: false
 
             - name: Setup Node.js
-              uses: actions/setup-node@v4
+              uses: actions/setup-node@v7
               with:
                   node-version: 'lts/*'
-            - uses: pnpm/action-setup@v4
+            - uses: pnpm/action-setup@v6
             - name: Install dependencies
               run: pnpm install
 
@@ -52,15 +52,15 @@ jobs:
                     - { runner: ubuntu-latest, os: linux, arch: amd64 }
                     # - { runner: macos-latest, os: darwin, arch: amd64 }
         steps:
-            - uses: actions/checkout@v4
+            - uses: actions/checkout@v7
             - name: Setup Go
-              uses: actions/setup-go@v5
+              uses: actions/setup-go@v7
               with:
                   go-version-file: go.mod
             - name: Build
               run: VERSION=${{ needs.get-version.outputs.version }} make cli && mv dist/nmxstamusctl dist/nmxstamusctl-${{matrix.os}}-${{matrix.arch}}
             - name: Upload
-              uses: actions/upload-artifact@v4
+              uses: actions/upload-artifact@v7
               with:
                   name: nmxstamusctl-${{matrix.os}}-${{matrix.arch}}
                   path: dist/*
@@ -75,15 +75,15 @@ jobs:
                     - { runner: ubuntu-latest, os: linux, arch: amd64 }
                     # - { runner: macos-latest, os: darwin, arch: amd64 }
         steps:
-            - uses: actions/checkout@v4
+            - uses: actions/checkout@v7
             - name: Setup Go
-              uses: actions/setup-go@v5
+              uses: actions/setup-go@v7
               with:
                   go-version-file: go.mod
             - name: Build
               run: VERSION=${{ needs.get-version.outputs.version }} make daemon && mv dist/stamusd dist/stamusd-${{matrix.os}}-${{matrix.arch}}
             - name: Upload
-              uses: actions/upload-artifact@v4
+              uses: actions/upload-artifact@v7
               with:
                   name: stamusd-${{matrix.os}}-${{matrix.arch}}
                   path: dist/*
@@ -99,30 +99,30 @@ jobs:
 
         steps:
             - name: Checkout
-              uses: actions/checkout@v4
+              uses: actions/checkout@v7
               with:
                   fetch-depth: 0
                   persist-credentials: false
 
             - name: Download nmxstamusctl
-              uses: actions/download-artifact@v4
+              uses: actions/download-artifact@v8
               with:
                   name: nmxstamusctl-${{matrix.os}}-${{matrix.arch}}
             - name: Download stamusd
-              uses: actions/download-artifact@v4
+              uses: actions/download-artifact@v8
               with:
                   name: stamusd-${{matrix.os}}-${{matrix.arch}}
 
             - name: Download NixOS ISO
-              uses: actions/download-artifact@v4
+              uses: actions/download-artifact@v8
               with:
                   name: nmxstamusctl-live-iso
 
             - name: Setup Node.js
-              uses: actions/setup-node@v4
+              uses: actions/setup-node@v7
               with:
                   node-version: 'lts/*'
-            - uses: pnpm/action-setup@v4
+            - uses: pnpm/action-setup@v6
             - name: Install dependencies
               run: pnpm install
 
