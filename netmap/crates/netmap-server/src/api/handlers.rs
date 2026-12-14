@@ -72,7 +72,8 @@ pub async fn delete_dataset(State(st): State<AppState>, P(id): P<String>) -> Api
 /// Served from [`GraphCache`](super::graph_cache::GraphCache) when the same
 /// graph (window rounded to its grain) was computed within its TTL.
 /// Concurrent misses on one key run one query; the others wait for it and
-/// read the cache.
+/// read the cache, or get a 503 when too many already wait
+/// ([`Flight::turn`](super::graph_cache::Flight::turn)).
 pub async fn graph(State(st): State<AppState>, Q(q): Q<ApiQuery>) -> ApiResult {
     let mut p = params(&st, &q)?;
     let span = round_window(&mut p);
@@ -86,10 +87,12 @@ pub async fn graph(State(st): State<AppState>, Q(q): Q<ApiQuery>) -> ApiResult {
     // Dropped on every path, an aborted request included.
     let flight = cache.flight(&key);
     let res = {
-        let _turn = flight.turn().await;
-        match cache.get(&key, Instant::now()) {
-            Some(b) => Ok(b),
-            None => {
+        let turn = flight.turn().await;
+        // Looked up before a refusal too: the flight may have just ended.
+        match (cache.get(&key, Instant::now()), turn) {
+            (Some(b), _) => Ok(b),
+            (None, Err(busy)) => Err(busy),
+            (None, Ok(_turn)) => {
                 let generation = cache.generation();
                 let nets = st.nets.clone();
                 let run = st
@@ -481,7 +484,50 @@ fn settings_view(
     Ok(v)
 }
 
-async fn settings_answer(st: &AppState) -> ApiResult {
+/// Saves `patch` (or, for `None`, forgets every saved value) and makes the
+/// result the effective settings, in **one blocking step that runs to its
+/// end** even when the request is dropped (API timeout, client gone): the
+/// DB and the shared settings never disagree. The answer is read in that
+/// step too, not through the reader pool: once saved, a change is never
+/// answered with the pool's 503. Lock order: `settings_write`, then the
+/// store lock, released before the settings write lock (see
+/// `AppState::baseline_settings`).
+async fn write_settings(st: &AppState, patch: Option<serde_json::Value>) -> ApiResult {
+    let store = st.store.clone();
+    let shared = st.baseline_settings.clone();
+    let turn = st.settings_write.clone();
+    let defaults = st.baseline_defaults.clone();
+    let retention = st.retention;
+    let task = tokio::task::spawn_blocking(move || {
+        let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+        let (values, view) = super::with_store_blocking(&store, |s| {
+            let values = match &patch {
+                Some(p) => match settings::save(s.writer(), p, &defaults) {
+                    Ok(v) => v.values,
+                    Err(SettingsError::Db(e)) => return Err(e),
+                    Err(e) => return Ok(Err(ApiError::bad(e.to_string()))),
+                },
+                None => {
+                    settings::reset(s.writer())?;
+                    (*defaults).clone()
+                }
+            };
+            // Saved: a failure to read the answer must not keep the values
+            // from being published below.
+            let view = settings_view(s.writer(), &defaults, &retention);
+            Ok(Ok((values, view)))
+        })??;
+        // The store lock is released: only now the settings write lock.
+        *shared.write().unwrap_or_else(|e| e.into_inner()) = values;
+        view.map_err(|e| ApiError::internal(&e))
+    });
+    match task.await {
+        Ok(r) => json(r?),
+        Err(e) => Err(ApiError::internal(&e.into())),
+    }
+}
+
+pub async fn get_settings(State(st): State<AppState>) -> ApiResult {
     let defaults = st.baseline_defaults.clone();
     let retention = st.retention;
     json(
@@ -491,54 +537,14 @@ async fn settings_answer(st: &AppState) -> ApiResult {
     )
 }
 
-/// Saves `patch` (or, for `None`, forgets every saved value) and makes the
-/// result the effective settings, in **one blocking step that runs to its
-/// end** even when the request is dropped (API timeout, client gone): the
-/// DB and the shared settings never disagree. Lock order: `settings_write`,
-/// then the store lock, released before the settings write lock (see
-/// `AppState::baseline_settings`).
-async fn write_settings(st: &AppState, patch: Option<serde_json::Value>) -> Result<(), ApiError> {
-    let store = st.store.clone();
-    let shared = st.baseline_settings.clone();
-    let turn = st.settings_write.clone();
-    let defaults = st.baseline_defaults.clone();
-    let task = tokio::task::spawn_blocking(move || {
-        let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
-        let values = super::with_store_blocking(&store, |s| match &patch {
-            Some(p) => match settings::save(s.writer(), p, &defaults) {
-                Ok(v) => Ok(Ok(v.values)),
-                Err(SettingsError::Db(e)) => Err(e),
-                Err(e) => Ok(Err(ApiError::bad(e.to_string()))),
-            },
-            None => {
-                settings::reset(s.writer())?;
-                Ok(Ok((*defaults).clone()))
-            }
-        })??;
-        // The store lock is released: only now the settings write lock.
-        *shared.write().unwrap_or_else(|e| e.into_inner()) = values;
-        Ok(())
-    });
-    match task.await {
-        Ok(r) => r,
-        Err(e) => Err(ApiError::internal(&e.into())),
-    }
-}
-
-pub async fn get_settings(State(st): State<AppState>) -> ApiResult {
-    settings_answer(&st).await
-}
-
 /// `PUT /settings`: a partial object; unknown keys, wrong types and out of
 /// range values are a French 400 and nothing is saved.
 pub async fn put_settings(State(st): State<AppState>, JsonBody(patch): JsonBody) -> ApiResult {
-    write_settings(&st, Some(patch)).await?;
-    settings_answer(&st).await
+    write_settings(&st, Some(patch)).await
 }
 
 /// `DELETE /settings`: forgets every saved value, back to the defaults.
 /// Requires the JSON content type like every write (ruling R27).
 pub async fn reset_settings(State(st): State<AppState>, _json: JsonContentType) -> ApiResult {
-    write_settings(&st, None).await?;
-    settings_answer(&st).await
+    write_settings(&st, None).await
 }

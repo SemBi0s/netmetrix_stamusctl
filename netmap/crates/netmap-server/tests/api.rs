@@ -770,26 +770,50 @@ async fn json_routes_time_out_in_french() {
     assert_eq!(s, StatusCode::OK);
 }
 
-/// Only so many requests wait for a connection; the next ones get a 503.
-#[tokio::test]
-async fn waiting_requests_are_bounded() {
-    let app = fixture_app();
-    let pool = app.state.reader_pool.clone();
+/// Yields until `count()` is `want`: what the spawned requests need to reach
+/// their queue, whatever the scheduler does.
+async fn reaches(what: &str, want: usize, count: impl Fn() -> usize) {
+    let t0 = std::time::Instant::now();
+    while count() != want {
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(10),
+            "{what}: {} instead of {want}",
+            count()
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Every pooled connection, taken until the guards are dropped.
+async fn hold_pool(app: &App) -> Vec<tokio::sync::OwnedSemaphorePermit> {
     let mut held = Vec::new();
     for _ in 0..POOL_SIZE {
-        held.push(pool.permit().await);
+        held.push(app.state.reader_pool.permit().await);
     }
-    let waiting: Vec<_> = (0..MAX_WAITING)
+    held
+}
+
+/// `n` more requests waiting for a connection (the pool must be held); each
+/// task tells whether its request was served.
+async fn wait_in_pool(app: &App, n: usize) -> Vec<tokio::task::JoinHandle<bool>> {
+    let pool = &app.state.reader_pool;
+    let want = pool.waiting() + n;
+    let tasks = (0..n)
         .map(|_| {
             let pool = pool.clone();
             tokio::spawn(async move { pool.run(|_, _| Ok(())).await.is_ok() })
         })
         .collect();
-    // Single-threaded runtime: the scheduler runs a limited batch of tasks
-    // between two yields, so yield until all of them have queued.
-    for _ in 0..4 {
-        tokio::task::yield_now().await;
-    }
+    reaches("waiting for a connection", want, || pool.waiting()).await;
+    tasks
+}
+
+/// Only so many requests wait for a connection; the next ones get a 503.
+#[tokio::test]
+async fn waiting_requests_are_bounded() {
+    let app = fixture_app();
+    let held = hold_pool(&app).await;
+    let waiting = wait_in_pool(&app, MAX_WAITING).await;
     let (s, v) = app.json(&format!("/netmap/api/top-talkers?{WIN}")).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
     assert!(error_text(&v).contains("Trop de requêtes"), "{v}");
@@ -800,6 +824,77 @@ async fn waiting_requests_are_bounded() {
     }
     let (s, _) = app.json(&format!("/netmap/api/top-talkers?{WIN}")).await;
     assert_eq!(s, StatusCode::OK);
+}
+
+/// A caller that goes away gives its place in the queue to the next one.
+#[tokio::test]
+async fn an_abandoned_wait_frees_its_place() {
+    let app = fixture_app();
+    let held = hold_pool(&app).await;
+    let mut waiting = wait_in_pool(&app, MAX_WAITING).await;
+    let gone = waiting.swap_remove(MAX_WAITING / 2);
+    gone.abort();
+    assert!(gone.await.unwrap_err().is_cancelled());
+    assert_eq!(app.state.reader_pool.waiting(), MAX_WAITING - 1);
+    waiting.extend(wait_in_pool(&app, 1).await);
+    drop(held);
+    for w in waiting {
+        assert!(w.await.unwrap());
+    }
+    assert_eq!(app.state.reader_pool.waiting(), 0);
+}
+
+/// Requests for a graph being computed wait for it, but only so many, all
+/// graphs together; the next ones get a 503, unless the cache answers them.
+#[tokio::test]
+async fn graph_waiters_are_bounded() {
+    let app = fixture_app();
+    let day =
+        |d: u32| format!("/netmap/api/graph?from=2026-12-0{d}T00:00:00Z&to=2026-12-0{d}T12:00:00Z");
+    let (cached, a, b) = (day(7), day(8), day(9));
+    let (s, v) = app.json(&cached).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    let ask = |uri: &str| {
+        let (app, uri) = (app.router(), uri.to_owned());
+        tokio::spawn(async move { send(app, Method::GET, &uri, &[]).await.0 })
+    };
+    let pool = &app.state.reader_pool;
+    let cache = &app.state.graph_cache;
+    let held = hold_pool(&app).await;
+    // The first request of each graph runs its query (it waits for a
+    // connection, not for a flight); the others wait for that one.
+    let mut served = vec![ask(&a), ask(&b)];
+    reaches("running their query", 2, || pool.waiting()).await;
+    let mut waiters: Vec<_> = (0..MAX_WAITING)
+        .map(|i| ask(if i % 2 == 0 { &a } else { &b }))
+        .collect();
+    reaches("waiting for a flight", MAX_WAITING, || cache.waiting()).await;
+    assert_eq!(pool.waiting(), 2);
+
+    for uri in [&a, &b] {
+        let (s, v) = app.json(uri).await;
+        assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+        assert!(error_text(&v).contains("Trop de requêtes"), "{v}");
+    }
+    let (s, v) = app.json(&cached).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // A caller that goes away frees its place for another one.
+    let gone = waiters.pop().unwrap();
+    gone.abort();
+    assert!(gone.await.unwrap_err().is_cancelled());
+    assert_eq!(cache.waiting(), MAX_WAITING - 1);
+    waiters.push(ask(&b));
+    reaches("waiting for a flight", MAX_WAITING, || cache.waiting()).await;
+
+    // Once the flights end, everybody waiting is served.
+    drop(held);
+    served.append(&mut waiters);
+    for r in served {
+        assert_eq!(r.await.unwrap(), StatusCode::OK);
+    }
+    assert_eq!((cache.waiting(), cache.flights()), (0, 0));
 }
 
 #[tokio::test]
@@ -1475,7 +1570,7 @@ mod baseline_api {
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
-    use super::{App, empty_app, error_text};
+    use super::{App, MAX_WAITING, empty_app, error_text, hold_pool, wait_in_pool};
 
     const HOST: &str = "10.0.0.2";
 
@@ -2312,6 +2407,40 @@ mod baseline_api {
         assert_eq!(view.values, view.defaults);
         assert!(view.saved.is_empty());
         assert_eq!(shared(&app).min_learning_hours, 72);
+    }
+
+    /// The change is saved: a full reader pool must not turn its answer
+    /// into an error.
+    #[tokio::test]
+    async fn settings_writes_answer_while_the_pool_is_full() {
+        let app = empty_app();
+        for (method, body, expect) in [
+            (Method::PUT, json!({"scan_min_ports": 77}).to_string(), 77),
+            (Method::DELETE, String::new(), 25),
+        ] {
+            let held = hold_pool(&app).await;
+            let waiting = wait_in_pool(&app, MAX_WAITING).await;
+            let (s, answer) = call(
+                &app,
+                method.clone(),
+                "/netmap/api/settings",
+                Some(("application/json", &body)),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{method}: {answer}");
+            assert_eq!(answer["values"]["scan_min_ports"], expect, "{method}");
+            assert_eq!(shared(&app).scan_min_ports, expect, "{method}");
+            // Reading the settings still goes through the pool.
+            let (s, v) = get(&app, "/settings").await;
+            assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{method}: {v}");
+            drop(held);
+            for w in waiting {
+                assert!(w.await.unwrap());
+            }
+            let (s, v) = get(&app, "/settings").await;
+            assert_eq!(s, StatusCode::OK, "{method}: {v}");
+            assert_eq!(answer, v, "{method}: the same answer as a GET");
+        }
     }
 
     #[tokio::test]

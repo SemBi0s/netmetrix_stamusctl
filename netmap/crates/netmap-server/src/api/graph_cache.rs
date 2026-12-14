@@ -18,7 +18,8 @@
 //!
 //! Deleting a dataset clears the cache and bumps its generation: a query
 //! that started before the delete does not put its answer back. Concurrent
-//! misses on one key share one query ([`GraphCache::flight`]).
+//! misses on one key share one query ([`GraphCache::flight`]); the requests
+//! waiting for another one's query are bounded ([`Flight::turn`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -26,7 +27,10 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use chrono::{DateTime, DurationRound, TimeDelta, Utc};
+use tokio::sync::Semaphore;
 
+use super::error::{ApiError, BUSY_MESSAGE};
+use super::pool::MAX_WAITING;
 use crate::query::{Grain, MAX_SPAN_DAYS, Params, grain_for};
 
 /// Lifetime of a minute-grain answer (windows up to 2 days).
@@ -118,6 +122,9 @@ pub struct GraphCache {
     max: usize,
     state: Mutex<State>,
     flights: Mutex<HashMap<GraphKey, Arc<tokio::sync::Mutex<()>>>>,
+    /// Places to wait for another request's flight, all keys together
+    /// ([`MAX_WAITING`]).
+    queue: Semaphore,
 }
 
 impl GraphCache {
@@ -129,6 +136,7 @@ impl GraphCache {
             max: max.max(1),
             state: Mutex::new(State::default()),
             flights: Mutex::new(HashMap::new()),
+            queue: Semaphore::new(MAX_WAITING),
         }
     }
 
@@ -218,6 +226,11 @@ impl GraphCache {
     pub fn flights(&self) -> usize {
         self.flights_lock().len()
     }
+
+    /// Requests waiting for another one's flight right now (tests).
+    pub fn waiting(&self) -> usize {
+        MAX_WAITING - self.queue.available_permits()
+    }
 }
 
 /// A turn on one key's query lock (see [`GraphCache::flight`]); dropping
@@ -229,9 +242,17 @@ pub struct Flight<'a> {
 }
 
 impl Flight<'_> {
-    /// Waits for the flights before this one on the same key.
-    pub async fn turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.lock.lock().await
+    /// Waits for the flights before this one on the same key, if the queue
+    /// (shared by all keys) has room; a 503 at once if not.
+    pub async fn turn(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, ApiError> {
+        if let Ok(turn) = self.lock.try_lock() {
+            return Ok(turn);
+        }
+        // Given back when its turn comes, or when the caller goes away.
+        let Ok(_place) = self.cache.queue.try_acquire() else {
+            return Err(ApiError::Unavailable(BUSY_MESSAGE.into()));
+        };
+        Ok(self.lock.lock().await)
     }
 }
 
@@ -431,7 +452,7 @@ mod tests {
             let other = c.flight(&key("live", 301));
             assert!(!Arc::ptr_eq(&a.lock, &other.lock));
         }
-        let held = a.turn().await;
+        let held = a.turn().await.unwrap();
         assert!(b.lock.try_lock().is_err(), "the second waits for the first");
         drop(held);
         drop(a);
@@ -450,7 +471,7 @@ mod tests {
             let c = c.clone();
             tokio::spawn(async move {
                 let f = c.flight(&key("live", 300));
-                let _turn = f.turn().await;
+                let _turn = f.turn().await.unwrap();
                 let _ = started_tx.send(());
                 std::future::pending::<()>().await;
             })

@@ -40,7 +40,8 @@ pub const TIMEOUT_MESSAGE: &str =
 /// Body of the 503 when every export slot is taken.
 pub const EXPORTS_BUSY_MESSAGE: &str = "Trop d'exports en cours, réessayez dans un instant";
 
-/// Body of the 503 when too many requests already wait for a connection.
+/// Body of the 503 when too many requests already wait for a connection, or
+/// for a graph another request is computing.
 pub const BUSY_MESSAGE: &str = "Trop de requêtes en cours, réessayez dans un instant";
 
 impl ApiError {

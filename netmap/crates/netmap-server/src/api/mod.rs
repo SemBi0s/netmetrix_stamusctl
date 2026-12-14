@@ -362,3 +362,16 @@ pub async fn with_store<T: Send + 'static>(
         Err(e) => Err(ApiError::internal(&anyhow::Error::from(e))),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn no_store_replaces_what_a_handler_set() {
+        let res = ([(CACHE_CONTROL, "public, max-age=60")], "{}").into_response();
+        let res = no_store(res).await;
+        let values: Vec<_> = res.headers().get_all(CACHE_CONTROL).iter().collect();
+        assert_eq!(values, ["no-store"]);
+    }
+}
