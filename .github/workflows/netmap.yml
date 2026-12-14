@@ -32,7 +32,7 @@ jobs:
       run:
         working-directory: netmap
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install the pinned toolchain
         run: rustup toolchain install 1.100 --profile minimal -c rustfmt -c clippy -t wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
@@ -52,10 +52,10 @@ jobs:
       # The registry tags `publish` puts on this very image once e2e passed.
       tags: ${{ steps.meta.outputs.tags }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # Computed here so the labels are in the image that e2e tests and publish pushes.
       - id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ env.IMAGE }}
           tags: |
@@ -71,9 +71,9 @@ jobs:
             rm -f netmap/crates/netmap-server/data/oui.csv
             echo "::warning::oui.csv unavailable, building without vendor table"
           fi
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
       - name: Build the web assets
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: netmap
           target: web-dist
@@ -91,7 +91,7 @@ jobs:
           echo "total gzip bytes: $total"
           test "$total" -lt 700000
       - name: Build the image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: netmap
           push: false
@@ -101,7 +101,7 @@ jobs:
           outputs: type=docker,dest=${{ runner.temp }}/netmap-image.tar
           cache-from: type=gha,scope=netmap
           cache-to: type=gha,scope=netmap,mode=max
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: netmap-image
           path: ${{ runner.temp }}/netmap-image.tar
@@ -115,8 +115,8 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
         with:
           name: netmap-image
           path: ${{ runner.temp }}
@@ -181,7 +181,7 @@ jobs:
       - name: netmap logs
         if: failure()
         run: docker logs netmap-e2e
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: e2e-screenshots
@@ -200,12 +200,12 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: netmap-image
           path: ${{ runner.temp }}
       - run: docker load -i "$RUNNER_TEMP/netmap-image.tar"
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
