@@ -19,11 +19,11 @@ import (
 	"stamus-ctl/internal/logging"
 	"stamus-ctl/internal/utils"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/mount"
-	"github.com/docker/docker/api/types/network"
-	"github.com/docker/docker/client"
-	"github.com/docker/docker/pkg/stdcopy"
+	"github.com/moby/moby/api/pkg/stdcopy"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
 	"github.com/spf13/afero"
 	"gopkg.in/yaml.v3"
 )
@@ -140,16 +140,16 @@ func runContainer(configName, pcap string) error {
 	// Attach and register the wait before starting, so neither the output
 	// nor the exit status is lost if Suricata exits (and is auto-removed)
 	// quickly.
-	attach, err := cli.ContainerAttach(ctx, resp.ID, container.AttachOptions{Stream: true, Stdout: true, Stderr: true})
+	attach, err := cli.ContainerAttach(ctx, resp.ID, client.ContainerAttachOptions{Stream: true, Stdout: true, Stderr: true})
 	if err != nil {
 		return fmt.Errorf("container attach: %w", err)
 	}
 	defer attach.Close()
-	statusCh, errCh := cli.ContainerWait(ctx, resp.ID, container.WaitConditionRemoved)
+	wait := cli.ContainerWait(ctx, resp.ID, client.ContainerWaitOptions{Condition: container.WaitConditionRemoved})
 
-	if err := cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+	if _, err := cli.ContainerStart(ctx, resp.ID, client.ContainerStartOptions{}); err != nil {
 		// AutoRemove only applies to a container that ran: remove it here.
-		_ = cli.ContainerRemove(ctx, resp.ID, container.RemoveOptions{Force: true})
+		_, _ = cli.ContainerRemove(ctx, resp.ID, client.ContainerRemoveOptions{Force: true})
 		return fmt.Errorf("container start: %w", err)
 	}
 
@@ -157,7 +157,7 @@ func runContainer(configName, pcap string) error {
 		return fmt.Errorf("reading suricata output: %w", err)
 	}
 
-	return replayResult(statusCh, errCh)
+	return replayResult(wait.Result, wait.Error)
 }
 
 // replayResult turns the container's wait result into an error when the
