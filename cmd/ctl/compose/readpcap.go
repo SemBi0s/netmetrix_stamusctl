@@ -14,7 +14,6 @@ import (
 	"stamus-ctl/internal/app"
 	flags "stamus-ctl/internal/handlers"
 	handlers "stamus-ctl/internal/handlers/compose"
-	"stamus-ctl/internal/logging"
 )
 
 // Commands
@@ -52,11 +51,7 @@ func readPcap(_ *cobra.Command, args []string) error {
 		PcapPath: pcapFile,
 		Config:   config.(string),
 	}
-	err = handlers.PcapHandler(params)
-	if err != nil {
-		logging.Sugar.Error(err)
-	}
-	return nil
+	return handlers.PcapHandler(params)
 }
 
 // checkFile checks if a file exists and has the specified extension.

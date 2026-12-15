@@ -251,7 +251,7 @@ func TestReadPcap_NonExistentFile_ReturnsError(t *testing.T) {
 	assert.Contains(t, err.Error(), "does not exist")
 }
 
-func TestReadPcap_ValidFile_CallsHandler(t *testing.T) {
+func TestReadPcap_ValidFile_ReturnsHandlerError(t *testing.T) {
 	// Use a real temp file (checkFile uses app.FS which is OsFs in this test,
 	// but we set MemMapFs to create the file in memory).
 	// Actually checkFile uses app.FS — let's use OsFs + real temp file.
@@ -268,7 +268,9 @@ func TestReadPcap_ValidFile_CallsHandler(t *testing.T) {
 
 	cmd := readPcapCmd()
 	require.NoError(t, cmd.Flags().Set("config", "testconf"))
-	// PcapHandler will fail (no docker/suricata) but readPcap returns nil even on error.
+	// The instance does not exist, so PcapHandler fails before Docker is
+	// used; readPcap must return that error so the command exits non-zero.
 	err = readPcap(cmd, []string{tmpFile.Name()})
-	assert.NoError(t, err) // readPcap eats the error from PcapHandler
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "don't exist")
 }

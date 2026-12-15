@@ -1,12 +1,15 @@
 package handlers
 
 import (
+	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"stamus-ctl/internal/app"
 
+	"github.com/docker/docker/api/types/container"
 	"github.com/spf13/afero"
 )
 
@@ -299,21 +302,129 @@ func TestResolveSuricataImage_EmptySuricataImage(t *testing.T) {
 // TestPcapHandler_InstanceAndSuricataDataExist covers the third-statement path
 // in PcapHandler: both instance dir and containers-data/suricata/etc exist.
 // runContainer is then called (which calls Docker and fails), but the path is covered.
-func TestPcapHandler_InstanceAndSuricataDataExist(t *testing.T) {
-	oldFS := app.FS
-	app.FS = afero.NewMemMapFs()
-	defer func() { app.FS = oldFS }()
+// ---------------------------------------------------------------------------
+// Mount sources must be absolute, whatever form the paths are given in
+// ---------------------------------------------------------------------------
 
-	instPath := "/full-instance"
-	suricataEtc := instPath + "/containers-data/suricata/etc"
-	if err := app.FS.MkdirAll(suricataEtc, 0o755); err != nil {
+func mountSources(t *testing.T, configName, pcap string) map[string]string {
+	t.Helper()
+	_, hostCfg, _, err := createConfig(configName, pcap, "suricata:latest")
+	if err != nil {
+		t.Fatalf("createConfig: %v", err)
+	}
+	sources := map[string]string{}
+	for _, m := range hostCfg.Mounts {
+		sources[m.Target] = m.Source
+	}
+	return sources
+}
+
+func TestCreateConfig_AbsoluteConfigPath(t *testing.T) {
+	sources := mountSources(t, "/srv/stack/config", "/captures/test.pcap")
+	want := map[string]string{
+		"/etc/suricata":         "/srv/stack/config/containers-data/suricata/etc",
+		"/etc/suricata/rules":   "/srv/stack/config/containers-data/suricata/rules",
+		"/var/log/suricata":     "/srv/stack/config/containers-data/suricata/logs",
+		"/var/log/suricata/fpc": "/srv/stack/config/fpc",
+		"/replay/test.pcap":     "/captures/test.pcap",
+	}
+	for target, source := range want {
+		if sources[target] != source {
+			t.Errorf("mount %s: source %q, want %q", target, sources[target], source)
+		}
+	}
+}
+
+func TestCreateConfig_RelativePathsAreMadeAbsolute(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources := mountSources(t, "./config", "captures/test.pcap")
+	if got, want := sources["/etc/suricata/rules"], filepath.Join(cwd, "config", "containers-data", "suricata", "rules"); got != want {
+		t.Errorf("rules source %q, want %q", got, want)
+	}
+	if got, want := sources["/replay/test.pcap"], filepath.Join(cwd, "captures", "test.pcap"); got != want {
+		t.Errorf("pcap source %q, want %q", got, want)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// PcapHandler must report a failed replay
+// ---------------------------------------------------------------------------
+
+func TestPcapHandler_ReturnsReplayError(t *testing.T) {
+	oldFS, oldRun := app.FS, runReplay
+	app.FS = afero.NewMemMapFs()
+	defer func() { app.FS, runReplay = oldFS, oldRun }()
+
+	instPath := "/started-instance"
+	if err := app.FS.MkdirAll(instPath+"/containers-data/suricata/etc", 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
+	runReplay = func(string, string) error { return errors.New("bind source path does not exist") }
 
-	// PcapHandler will proceed past both Stat checks and call runContainer.
-	// runContainer requires Docker and will fail, but PcapHandler ignores the
-	// error from runContainer (uses `output, _`), so it returns nil.
 	err := PcapHandler(ReadPcapParams{Config: instPath, PcapPath: "/test.pcap"})
-	// PcapHandler returns nil regardless of runContainer's result.
-	_ = err
+	if err == nil || !strings.Contains(err.Error(), "bind source path does not exist") {
+		t.Fatalf("expected the replay error, got %v", err)
+	}
+}
+
+func TestPcapHandler_Success(t *testing.T) {
+	oldFS, oldRun := app.FS, runReplay
+	app.FS = afero.NewMemMapFs()
+	defer func() { app.FS, runReplay = oldFS, oldRun }()
+
+	instPath := "/started-instance"
+	if err := app.FS.MkdirAll(instPath+"/containers-data/suricata/etc", 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	called := false
+	runReplay = func(string, string) error { called = true; return nil }
+
+	if err := PcapHandler(ReadPcapParams{Config: instPath, PcapPath: "/test.pcap"}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !called {
+		t.Fatal("replay was not run")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The replay's exit status decides success
+// ---------------------------------------------------------------------------
+
+func TestReplayResult(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  container.WaitResponse
+		waitErr error
+		wantErr string
+	}{
+		{name: "exit 0", status: container.WaitResponse{StatusCode: 0}},
+		{name: "exit 1", status: container.WaitResponse{StatusCode: 1}, wantErr: "exited with code 1"},
+		{name: "wait error", waitErr: errors.New("connection lost"), wantErr: "connection lost"},
+		{name: "daemon error", status: container.WaitResponse{StatusCode: 0, Error: &container.WaitExitError{Message: "boom"}}, wantErr: "boom"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			statusCh := make(chan container.WaitResponse, 1)
+			errCh := make(chan error, 1)
+			if c.waitErr != nil {
+				errCh <- c.waitErr
+			} else {
+				statusCh <- c.status
+			}
+			err := replayResult(statusCh, errCh)
+			if c.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", c.wantErr, err)
+			}
+		})
+	}
 }
