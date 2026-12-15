@@ -21,10 +21,10 @@ import (
 	"stamus-ctl/internal/logging"
 	"stamus-ctl/internal/utils"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/mount"
-	"github.com/docker/docker/api/types/network"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/mount"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
 	"github.com/spf13/afero"
 	"gopkg.in/yaml.v3"
 )
@@ -35,7 +35,7 @@ type ReadPcapParams struct {
 }
 
 func initCli() *client.Client {
-	docker, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	docker, err := client.New(client.FromEnv)
 	cli := docker
 
 	if err != nil {
@@ -121,13 +121,17 @@ func runContainer(configName, pcap string) (string, error) {
 		return "", err
 	}
 
-	resp, err := cli.ContainerCreate(ctx, &config, &hostConfig, &networkConfig, nil, "")
+	resp, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config:           &config,
+		HostConfig:       &hostConfig,
+		NetworkingConfig: &networkConfig,
+	})
 	if err != nil {
 		logger.With("error", err).Error("container create")
 		return "", err
 	}
 
-	if err := cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+	if _, err := cli.ContainerStart(ctx, resp.ID, client.ContainerStartOptions{}); err != nil {
 		logger.With("error", err).Error("container start")
 		return "", err
 	}
@@ -144,7 +148,7 @@ func runContainer(configName, pcap string) (string, error) {
 	// 	logging.Sugar.Info(status.Error)
 	// }
 
-	out, _ := cli.ContainerLogs(ctx, resp.ID, container.LogsOptions{
+	out, _ := cli.ContainerLogs(ctx, resp.ID, client.ContainerLogsOptions{
 		ShowStdout: true,
 		ShowStderr: true,
 		Timestamps: false,

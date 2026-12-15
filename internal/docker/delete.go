@@ -3,7 +3,7 @@ package docker
 import (
 	"stamus-ctl/internal/logging"
 
-	"github.com/docker/docker/api/types/image"
+	"github.com/moby/moby/client"
 )
 
 func DeleteDockerImageByName(registry, name string) (bool, error) {
@@ -14,7 +14,7 @@ func DeleteDockerImageByName(registry, name string) (bool, error) {
 	}
 
 	err = WithRetrySimple(func() error {
-		_, removeErr := cli.ImageRemove(ctx, id, image.RemoveOptions{})
+		_, removeErr := cli.ImageRemove(ctx, id, client.ImageRemoveOptions{})
 		return removeErr
 	}, "image-remove")
 	if err != nil {

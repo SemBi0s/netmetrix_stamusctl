@@ -6,7 +6,7 @@ import (
 
 	"stamus-ctl/internal/logging"
 
-	"github.com/docker/docker/api/types/image"
+	"github.com/moby/moby/client"
 )
 
 func PullImageIfNotExisted(registry string, name string) (bool, error) {
@@ -40,7 +40,7 @@ func PullImageIfNotExisted(registry string, name string) (bool, error) {
 	)
 
 	err = WithRetrySimple(func() error {
-		reader, pullErr := cli.ImagePull(ctx, registry+name, image.PullOptions{})
+		reader, pullErr := cli.ImagePull(ctx, registry+name, client.ImagePullOptions{})
 		if pullErr != nil {
 			return pullErr
 		}

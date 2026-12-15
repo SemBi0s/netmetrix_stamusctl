@@ -5,6 +5,7 @@ import (
 
 	"stamus-ctl/internal/app"
 
+	"github.com/moby/moby/api/types/container"
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -201,7 +202,7 @@ func TestCreateContainer_HasExpectedFields(t *testing.T) {
 	require.Len(t, c.Names, 1)
 	assert.Equal(t, "/myservice", c.Names[0])
 	assert.Equal(t, "myservice", c.Image)
-	assert.Equal(t, "running", c.State)
+	assert.Equal(t, container.StateRunning, c.State)
 	assert.NotEmpty(t, c.ID)
 	assert.Len(t, c.ID, 64)
 }

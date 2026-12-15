@@ -12,39 +12,38 @@ import (
 	"stamus-ctl/pkg/mocker"
 
 	// External
-	"github.com/docker/docker/api/types"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 )
 
-func HandlePs() ([]types.Container, error) {
+func HandlePs() ([]container.Summary, error) {
 	if app.Mode.IsTest() {
 		return mocker.Mocked.Ps()
 	}
 	return handlePs()
 }
 
-func handlePs() ([]types.Container, error) {
+func handlePs() ([]container.Summary, error) {
 	// Create docker client
-	apiClient, err := client.NewClientWithOpts(client.FromEnv)
+	apiClient, err := client.New(client.FromEnv)
 	if err != nil {
 		return nil, err
 	}
 	defer apiClient.Close()
 	// Get containers
-	containers, err := apiClient.ContainerList(context.Background(), container.ListOptions{All: true})
+	result, err := apiClient.ContainerList(context.Background(), client.ContainerListOptions{All: true})
 	if err != nil {
 		return nil, err
 	}
-	return containers, nil
+	return result.Items, nil
 }
 
 // filterContainers filters containers by name or ID, matching against the provided list.
-func filterContainers(containers []types.Container, nameOrIDs []string) []types.Container {
+func filterContainers(containers []container.Summary, nameOrIDs []string) []container.Summary {
 	if len(nameOrIDs) == 0 {
 		return containers
 	}
-	var filtered []types.Container
+	var filtered []container.Summary
 	for _, cont := range containers {
 		for _, nameOrID := range nameOrIDs {
 			// Match by ID
@@ -87,7 +86,7 @@ func handleLogs(logParams pkg.LogsRequest) (pkg.LogsResponse, error) {
 		containers = filterContainers(containers, logParams.Containers)
 	}
 	// Create docker client
-	apiClient, err := client.NewClientWithOpts(client.FromEnv)
+	apiClient, err := client.New(client.FromEnv)
 	if err != nil {
 		return pkg.LogsResponse{}, err
 	}
@@ -95,7 +94,7 @@ func handleLogs(logParams pkg.LogsRequest) (pkg.LogsResponse, error) {
 	// Get logs
 	response := pkg.LogsResponse{}
 	for _, current := range containers {
-		reader, err := apiClient.ContainerLogs(context.Background(), current.ID, container.LogsOptions{
+		reader, err := apiClient.ContainerLogs(context.Background(), current.ID, client.ContainerLogsOptions{
 			Since:      logParams.Since,
 			Until:      logParams.Until,
 			Tail:       logParams.Tail,
@@ -121,8 +120,8 @@ func handleLogs(logParams pkg.LogsRequest) (pkg.LogsResponse, error) {
 		logs := strings.Split(rawLogs, "\n")
 		// Create response
 		response.Containers = append(response.Containers, pkg.ContainerLogs{
-			Container: current,
-			Logs:      logs,
+			Summary: current,
+			Logs:    logs,
 		})
 	}
 
