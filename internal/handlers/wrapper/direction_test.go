@@ -1,6 +1,9 @@
 package wrapper
 
 import (
+	"context"
+	"os"
+	"strconv"
 	"testing"
 
 	"stamus-ctl/internal/app"
@@ -8,6 +11,7 @@ import (
 
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const minimalCompose = `services:
@@ -142,4 +146,25 @@ func TestHandleDown_PathResolution_DaemonMode(t *testing.T) {
 	containers, err := mocker.Mocked.Ps()
 	assert.NoError(t, err)
 	assert.Empty(t, containers, "expected no containers after Down in daemon mode")
+}
+
+// The PreRunE of compose replaces remove-orphans by COMPOSE_REMOVE_ORPHANS,
+// unless the flag is marked as changed: the value of the caller must win.
+func TestDownCommand_RemoveOrphansSurvivesPreRun(t *testing.T) {
+	const variable = "COMPOSE_REMOVE_ORPHANS"
+	for _, env := range []string{"unset", "true", "false"} {
+		for _, removeOrphans := range []bool{true, false} {
+			t.Run("env "+env+", flag "+strconv.FormatBool(removeOrphans), func(t *testing.T) {
+				t.Setenv(variable, env) // restores the variable at the end
+				if env == "unset" {
+					os.Unsetenv(variable)
+				}
+				command, err := downCommand("config", removeOrphans, false)
+				require.NoError(t, err)
+				command.SetContext(context.Background())
+				require.NoError(t, command.PreRunE(command, nil))
+				assert.Equal(t, strconv.FormatBool(removeOrphans), command.Flags().Lookup("remove-orphans").Value.String())
+			})
+		}
+	}
 }

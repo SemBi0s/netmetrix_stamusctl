@@ -6,7 +6,8 @@ import (
 
 	"stamus-ctl/internal/logging"
 
-	"github.com/docker/docker/api/types/image"
+	"github.com/moby/moby/api/types/image"
+	"github.com/moby/moby/client"
 )
 
 func ImageName(image image.Summary) string {
@@ -32,8 +33,8 @@ func GetImagesName(images []image.Summary) []string {
 func GetInstalledImagesName() ([]string, error) {
 	var images []image.Summary
 	err := WithRetrySimple(func() error {
-		var listErr error
-		images, listErr = cli.ImageList(ctx, image.ListOptions{All: true})
+		result, listErr := cli.ImageList(ctx, client.ImageListOptions{All: true})
+		images = result.Items
 		return listErr
 	}, "list-images")
 	if err != nil {
@@ -70,8 +71,8 @@ func GetImageIdFromName(registry, name string) (string, error) {
 	logger.Debug("searching for imageID")
 	var images []image.Summary
 	err := WithRetrySimple(func() error {
-		var listErr error
-		images, listErr = cli.ImageList(ctx, image.ListOptions{All: true})
+		result, listErr := cli.ImageList(ctx, client.ImageListOptions{All: true})
+		images = result.Items
 		return listErr
 	}, "list-images-for-id")
 	if err != nil {

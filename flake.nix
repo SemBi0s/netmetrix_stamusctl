@@ -23,7 +23,7 @@
 
             src = ./.;
 
-            vendorHash = "sha256-OQeUaQ5e8Mf7soWOb0KN5RnNU7cBavsLnm3t3ig43zg=";
+            vendorHash = "sha256-hpP/zALnfB0x8qkdcbDcoHuqXQgHcksWFcdUC9SgmLk=";
 
             subPackages = "cmd";
             env.CGO_ENABLED = 0;

@@ -20,10 +20,11 @@ import (
 	"stamus-ctl/internal/logging"
 
 	"github.com/adrg/xdg"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/image"
-	"github.com/docker/docker/api/types/registry"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/jsonstream"
+	"github.com/moby/moby/api/types/registry"
+	"github.com/moby/moby/client"
+	"github.com/moby/moby/client/pkg/jsonmessage"
 	cp "github.com/otiai10/copy"
 	"github.com/spf13/afero"
 )
@@ -68,7 +69,7 @@ func (r *RegistryInfo) TryPullConfig(ctx context.Context, cli *client.Client, im
 	// Create docker client
 
 	// Create auth config
-	pullOptions := image.PullOptions{}
+	pullOptions := client.ImagePullOptions{}
 	if r.Username != "" && r.Password != "" {
 		authConfig := registry.AuthConfig{
 			Username: r.Username,
@@ -79,7 +80,7 @@ func (r *RegistryInfo) TryPullConfig(ctx context.Context, cli *client.Client, im
 			return fmt.Errorf("%w: %v", ErrMarshalingAuthConfig, err)
 		}
 		authStr := base64.URLEncoding.EncodeToString(encodedJSON)
-		pullOptions = image.PullOptions{
+		pullOptions = client.ImagePullOptions{
 			RegistryAuth: authStr,
 		}
 	}
@@ -93,8 +94,9 @@ func (r *RegistryInfo) TryPullConfig(ctx context.Context, cli *client.Client, im
 
 	// Parse progress details
 	type ImagePullResponse struct {
-		Progress string `json:"progress"`
-		Status   string `json:"status"`
+		Progress string               `json:"progress"`
+		Detail   *jsonstream.Progress `json:"progressDetail"`
+		Status   string               `json:"status"`
 	}
 	scanner := bufio.NewScanner(out)
 	for scanner.Scan() {
@@ -107,6 +109,10 @@ func (r *RegistryInfo) TryPullConfig(ctx context.Context, cli *client.Client, im
 			continue // Skip lines that can't be unmarshalled
 		}
 
+		// API 1.52 and later only send the detail, not the rendered progress
+		if pullResp.Progress == "" && pullResp.Detail != nil {
+			pullResp.Progress = jsonmessage.RenderTUIProgress(*pullResp.Detail, 200)
+		}
 		if pullResp.Progress != "" {
 			fmt.Printf("\r%s %s", pullResp.Status, pullResp.Progress)
 		}
@@ -124,7 +130,7 @@ func (r *RegistryInfo) PullConfigAndUnwrap(destPath string, project, version str
 
 	logger := logging.Sugar.With("imageURL", imageURL, "imageName", imageName)
 
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		return err
 	}
@@ -142,22 +148,22 @@ func (r *RegistryInfo) PullConfigAndUnwrap(destPath string, project, version str
 	}
 
 	// Run container
-	resp, err := cli.ContainerCreate(ctx, &container.Config{
+	resp, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{Config: &container.Config{
 		Image: imageURL,
 		Cmd:   []string{"sleep", "60"},
-	}, nil, nil, nil, "")
+	}})
 	if err != nil {
 		logger.Debug("Container creation failed")
 		return err
 	}
-	if err := cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+	if _, err := cli.ContainerStart(ctx, resp.ID, client.ContainerStartOptions{}); err != nil {
 		logger.Debug("Container start failed")
 		return err
 	}
 
 	// Kill container
 	defer func() {
-		if err := cli.ContainerRemove(ctx, resp.ID, container.RemoveOptions{Force: true}); err != nil {
+		if _, err := cli.ContainerRemove(ctx, resp.ID, client.ContainerRemoveOptions{Force: true}); err != nil {
 			fmt.Printf("Failed to remove container: %v\n", err)
 		}
 	}()
@@ -201,13 +207,13 @@ func (r *RegistryInfo) PullConfigAndUnwrap(destPath string, project, version str
 }
 
 func copyFromContainer(cli *client.Client, ctx context.Context, containerID, srcPath, destPath string) error {
-	reader, _, err := cli.CopyFromContainer(ctx, containerID, srcPath)
+	result, err := cli.CopyFromContainer(ctx, containerID, client.CopyFromContainerOptions{SourcePath: srcPath})
 	if err != nil {
 		return err
 	}
-	defer reader.Close()
+	defer result.Content.Close()
 
-	tr := tar.NewReader(reader)
+	tr := tar.NewReader(result.Content)
 	for {
 		header, err := tr.Next()
 		if err == io.EOF {
@@ -403,7 +409,7 @@ func pullRemoteInclude(ctx context.Context, registryInfo *RegistryInfo, imageRef
 	defer cancel()
 
 	// 1. Pull image (reuse TryPullConfig pattern)
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	cli, err := client.New(client.FromEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -416,10 +422,10 @@ func pullRemoteInclude(ctx context.Context, registryInfo *RegistryInfo, imageRef
 	}
 
 	// 2. Create temporary container
-	resp, err := cli.ContainerCreate(ctx, &container.Config{
+	resp, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{Config: &container.Config{
 		Image: imageRef,
 		Cmd:   []string{"sleep", "60"},
-	}, nil, nil, nil, "")
+	}})
 	if err != nil {
 		logger.Debug("Container creation failed")
 		return nil, err
@@ -428,7 +434,7 @@ func pullRemoteInclude(ctx context.Context, registryInfo *RegistryInfo, imageRef
 		// Use background context to ensure cleanup happens even if parent context cancelled
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if err := cli.ContainerRemove(cleanupCtx, resp.ID, container.RemoveOptions{
+		if _, err := cli.ContainerRemove(cleanupCtx, resp.ID, client.ContainerRemoveOptions{
 			Force: true,
 		}); err != nil {
 			logger.Error("Failed to remove container", "containerID", resp.ID, "error", err)
@@ -438,14 +444,14 @@ func pullRemoteInclude(ctx context.Context, registryInfo *RegistryInfo, imageRef
 	// 3. Extract file from container (reuse existing tar code from copyFromContainer)
 	// Normalize the path to ensure it starts with /
 	extractPath := "/" + strings.TrimPrefix(filePath, "/")
-	reader, _, err := cli.CopyFromContainer(ctx, resp.ID, extractPath)
+	result, err := cli.CopyFromContainer(ctx, resp.ID, client.CopyFromContainerOptions{SourcePath: extractPath})
 	if err != nil {
 		return nil, fmt.Errorf("failed to extract file %s from container: %w", filePath, err)
 	}
-	defer reader.Close()
+	defer result.Content.Close()
 
 	// 4. Read tar archive and extract file
-	tarReader := tar.NewReader(reader)
+	tarReader := tar.NewReader(result.Content)
 	for {
 		header, err := tarReader.Next()
 		if err == io.EOF {

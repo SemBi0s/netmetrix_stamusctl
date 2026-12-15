@@ -9,9 +9,8 @@ import (
 	"stamus-ctl/internal/logging"
 	"stamus-ctl/pkg"
 
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
 	"github.com/gin-gonic/gin"
+	"github.com/moby/moby/client"
 )
 
 // Readiness godoc
@@ -79,17 +78,17 @@ func checkDockerConnectivity() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	apiClient, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	apiClient, err := client.New(client.FromEnv)
 	if err != nil {
 		return false
 	}
 	defer apiClient.Close()
 
 	// Try to ping the Docker daemon
-	_, err = apiClient.Ping(ctx)
+	_, err = apiClient.Ping(ctx, client.PingOptions{})
 	if err != nil {
 		// Fallback: try to list containers as a connectivity check
-		_, err = apiClient.ContainerList(ctx, container.ListOptions{Limit: 1})
+		_, err = apiClient.ContainerList(ctx, client.ContainerListOptions{Limit: 1})
 		if err != nil {
 			return false
 		}

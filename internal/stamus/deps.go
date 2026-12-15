@@ -5,10 +5,8 @@ import (
 	"io"
 	"os"
 
-	"github.com/docker/docker/api/types"
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/api/types/filters"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/client"
 )
 
 // FileOpener abstracts file system operations for config management.
@@ -20,7 +18,7 @@ type FileOpener interface {
 
 // ContainerLister abstracts Docker container queries.
 type ContainerLister interface {
-	GetContainersByProject(projectName string) ([]types.Container, error)
+	GetContainersByProject(projectName string) ([]container.Summary, error)
 }
 
 // ConfigManager holds dependencies for config and instance operations.
@@ -52,19 +50,18 @@ func (o *osFileOpener) ReadAll(r io.Reader) ([]byte, error) {
 // dockerContainerLister implements ContainerLister with real Docker API.
 type dockerContainerLister struct{}
 
-func (d *dockerContainerLister) GetContainersByProject(projectName string) ([]types.Container, error) {
-	apiClient, err := client.NewClientWithOpts(client.FromEnv)
+func (d *dockerContainerLister) GetContainersByProject(projectName string) ([]container.Summary, error) {
+	apiClient, err := client.New(client.FromEnv)
 	if err != nil {
 		return nil, err
 	}
 	defer apiClient.Close()
 
-	return apiClient.ContainerList(context.Background(), container.ListOptions{
-		All: true,
-		Filters: filters.NewArgs(
-			filters.Arg("label", "com.docker.compose.project="+projectName),
-		),
+	result, err := apiClient.ContainerList(context.Background(), client.ContainerListOptions{
+		All:     true,
+		Filters: make(client.Filters).Add("label", "com.docker.compose.project="+projectName),
 	})
+	return result.Items, err
 }
 
 // DefaultManager is the package-level ConfigManager used by backward-compatible wrapper functions.

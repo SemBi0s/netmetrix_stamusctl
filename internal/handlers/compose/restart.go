@@ -13,8 +13,7 @@ import (
 	"stamus-ctl/pkg/mocker"
 
 	// External
-	"github.com/docker/docker/api/types/container"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 )
 
 func HandleConfigRestart(conf string) error {
@@ -44,7 +43,7 @@ func HandleContainersRestart(containers []string) error {
 // Given a list of container IDs, restarts them
 func handleContainersRestart(containers []string) error {
 	// Create docker client
-	apiClient, err := client.NewClientWithOpts(client.FromEnv)
+	apiClient, err := client.New(client.FromEnv)
 	if err != nil {
 		return err
 	}
@@ -79,11 +78,12 @@ func handleContainersRestart(containers []string) error {
 // RestartContainer restarts a container given its ID
 func RestartContainer(containerID string) error {
 	// Create docker client
-	apiClient, err := client.NewClientWithOpts(client.FromEnv)
+	apiClient, err := client.New(client.FromEnv)
 	if err != nil {
 		return err
 	}
 	defer apiClient.Close()
 	// Restart container
-	return apiClient.ContainerRestart(context.Background(), containerID, container.StopOptions{})
+	_, err = apiClient.ContainerRestart(context.Background(), containerID, client.ContainerRestartOptions{})
+	return err
 }

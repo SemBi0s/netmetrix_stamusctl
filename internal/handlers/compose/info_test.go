@@ -7,7 +7,7 @@ import (
 	"stamus-ctl/pkg"
 	"stamus-ctl/pkg/mocker"
 
-	"github.com/docker/docker/api/types"
+	"github.com/moby/moby/api/types/container"
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -18,17 +18,17 @@ import (
 // ---------------------------------------------------------------------------
 
 func TestFilterContainers(t *testing.T) { //nolint:funlen // table-driven test with many cases
-	nginx := types.Container{ID: "abc123", Names: []string{"/nginx"}}
-	redis := types.Container{ID: "def456", Names: []string{"/redis"}}
-	multi := types.Container{ID: "ghi789", Names: []string{"/alias", "/multi"}}
+	nginx := container.Summary{ID: "abc123", Names: []string{"/nginx"}}
+	redis := container.Summary{ID: "def456", Names: []string{"/redis"}}
+	multi := container.Summary{ID: "ghi789", Names: []string{"/alias", "/multi"}}
 
-	all := []types.Container{nginx, redis, multi}
+	all := []container.Summary{nginx, redis, multi}
 
 	tests := []struct {
 		name      string
-		input     []types.Container
+		input     []container.Summary
 		nameOrIDs []string
-		want      []types.Container
+		want      []container.Summary
 	}{
 		{
 			name:      "empty filter returns all containers",
@@ -46,19 +46,19 @@ func TestFilterContainers(t *testing.T) { //nolint:funlen // table-driven test w
 			name:      "match by exact ID",
 			input:     all,
 			nameOrIDs: []string{"abc123"},
-			want:      []types.Container{nginx},
+			want:      []container.Summary{nginx},
 		},
 		{
 			name:      "match by name without leading slash",
 			input:     all,
 			nameOrIDs: []string{"nginx"},
-			want:      []types.Container{nginx},
+			want:      []container.Summary{nginx},
 		},
 		{
 			name:      "match by name with leading slash",
 			input:     all,
 			nameOrIDs: []string{"/redis"},
-			want:      []types.Container{redis},
+			want:      []container.Summary{redis},
 		},
 		{
 			name:      "no match returns empty result",
@@ -70,17 +70,17 @@ func TestFilterContainers(t *testing.T) { //nolint:funlen // table-driven test w
 			name:      "multiple filters return multiple containers",
 			input:     all,
 			nameOrIDs: []string{"nginx", "redis"},
-			want:      []types.Container{nginx, redis},
+			want:      []container.Summary{nginx, redis},
 		},
 		{
 			name:      "match on second name in Names slice",
 			input:     all,
 			nameOrIDs: []string{"multi"},
-			want:      []types.Container{multi},
+			want:      []container.Summary{multi},
 		},
 		{
 			name:      "empty input returns empty result",
-			input:     []types.Container{},
+			input:     []container.Summary{},
 			nameOrIDs: []string{"nginx"},
 			want:      nil,
 		},

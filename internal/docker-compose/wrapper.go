@@ -22,9 +22,11 @@ import (
 	"github.com/docker/cli/cli-plugins/plugin"
 	"github.com/docker/cli/cli/command"
 	"github.com/docker/cli/cli/flags"
-	"github.com/docker/compose/v2/cmd/compatibility"
-	commands "github.com/docker/compose/v2/cmd/compose"
-	"github.com/docker/compose/v2/pkg/compose"
+	"github.com/docker/compose/v5/cmd/compatibility"
+	commands "github.com/docker/compose/v5/cmd/compose"
+	"github.com/docker/compose/v5/cmd/display"
+	"github.com/docker/compose/v5/cmd/formatter"
+	"github.com/docker/compose/v5/pkg/compose"
 	"github.com/docker/go-connections/tlsconfig"
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
@@ -105,8 +107,14 @@ func WrappedCmd(composeFlags models.ComposeFlags) ([]*cobra.Command, map[string]
 		panic(err)
 	}
 	// Create docker command
-	backend := compose.NewComposeService(dockerCli).(commands.Backend)
-	cmdDocker := commands.RootCommand(dockerCli, backend)
+	backendOptions := &commands.BackendOptions{
+		Options: []compose.Option{
+			compose.WithNavigationMenu(func(isDockerDesktopActive, isLogsViewEnabled bool, signals chan<- os.Signal) compose.NavigationMenu {
+				return formatter.NewKeyboardManager(isDockerDesktopActive, isLogsViewEnabled, signals)
+			}),
+		},
+	}
+	cmdDocker := commands.RootCommand(dockerCli, backendOptions)
 
 	// Stuff to return
 	cmds := []*cobra.Command{}
@@ -118,8 +126,15 @@ func WrappedCmd(composeFlags models.ComposeFlags) ([]*cobra.Command, map[string]
 		if composeFlags.Contains(command) {
 			// Filter flags
 			flags := composeFlags[command].ExtractFlags(cmdDocker.Flags(), c.Flags())
+			normalize := c.Flags().GetNormalizeFunc()
 			c.ResetFlags()
+			if command == "exec" {
+				// Keep --no-TTY, which compose renamed to --no-tty. Not for the
+				// other commands: down would accept --volume for --volumes.
+				c.Flags().SetNormalizeFunc(normalize)
+			}
 			c.Flags().AddFlagSet(flags)
+			setDisplay(c, dockerCli, backendOptions)
 			// Modify file flag
 			if c.Flags().Lookup("file") != nil {
 				modifyFileFlag(c)
@@ -130,6 +145,28 @@ func WrappedCmd(composeFlags models.ComposeFlags) ([]*cobra.Command, map[string]
 		}
 	}
 	return cmds, mappedCmds
+}
+
+// setDisplay does what the root command of docker compose does before it runs a
+// subcommand. Cobra does not run it here, as the subcommands get another parent.
+func setDisplay(c *cobra.Command, dockerCli command.Cli, backendOptions *commands.BackendOptions) {
+	currentRunE := c.RunE
+	c.RunE = func(cmd *cobra.Command, args []string) error {
+		// The keyboard menu of `up` stays opt-in
+		if _, ok := os.LookupEnv(commands.ComposeMenu); !ok {
+			os.Setenv(commands.ComposeMenu, "false")
+		}
+		// Without an event processor, compose shows no progress at all
+		display.Mode = display.ModePlain
+		events := display.Plain(dockerCli.Err())
+		if dockerCli.Err().IsTerminal() {
+			display.Mode = display.ModeTTY
+			detached, _ := cmd.Flags().GetBool("detach")
+			events = display.Full(dockerCli.Err(), dockerCli.Err(), detached)
+		}
+		backendOptions.Add(compose.WithEventProcessor(events))
+		return currentRunE(cmd, args)
+	}
 }
 
 // Modify the file flag to be hidden and add a folder flag

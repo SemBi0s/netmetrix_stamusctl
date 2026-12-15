@@ -34,7 +34,7 @@ type ReadPcapParams struct {
 }
 
 func initCli() *client.Client {
-	docker, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
+	docker, err := client.New(client.FromEnv)
 	cli := docker
 
 	if err != nil {
@@ -128,7 +128,11 @@ func runContainer(configName, pcap string) error {
 		return fmt.Errorf("image pull: %w", err)
 	}
 
-	resp, err := cli.ContainerCreate(ctx, &config, &hostConfig, &networkConfig, nil, "")
+	resp, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
+		Config:           &config,
+		HostConfig:       &hostConfig,
+		NetworkingConfig: &networkConfig,
+	})
 	if err != nil {
 		return fmt.Errorf("container create: %w", err)
 	}
