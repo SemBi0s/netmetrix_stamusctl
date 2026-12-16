@@ -4,10 +4,8 @@ import (
 	// Core
 
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,6 +19,7 @@ import (
 	"stamus-ctl/internal/logging"
 	"stamus-ctl/internal/utils"
 
+	"github.com/moby/moby/api/pkg/stdcopy"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/api/types/network"
@@ -50,9 +49,15 @@ func createConfig(configName, pcap string, image string) (container.Config, cont
 	splitted := strings.Split(pcap, "/")
 	pcapName := splitted[len(splitted)-1]
 
-	dir, err := os.Getwd()
+	// Docker bind mounts need absolute sources: resolve both paths against
+	// the working directory unless they are already absolute.
+	dir, err := filepath.Abs(configName)
 	if err != nil {
-		return container.Config{}, container.HostConfig{}, network.NetworkingConfig{}, nil
+		return container.Config{}, container.HostConfig{}, network.NetworkingConfig{}, err
+	}
+	pcapSource, err := filepath.Abs(pcap)
+	if err != nil {
+		return container.Config{}, container.HostConfig{}, network.NetworkingConfig{}, err
 	}
 
 	config := container.Config{
@@ -67,27 +72,27 @@ func createConfig(configName, pcap string, image string) (container.Config, cont
 		Mounts: []mount.Mount{
 			{
 				Type:   mount.TypeBind,
-				Source: dir + "/" + configName + "/containers-data/suricata/etc",
+				Source: filepath.Join(dir, "containers-data/suricata/etc"),
 				Target: "/etc/suricata",
 			},
 			{
 				Type:   mount.TypeBind,
-				Source: dir + "/" + configName + "/containers-data/suricata/rules",
+				Source: filepath.Join(dir, "containers-data/suricata/rules"),
 				Target: "/etc/suricata/rules",
 			},
 			{
 				Type:   mount.TypeBind,
-				Source: dir + "/" + configName + "/containers-data/suricata/logs",
+				Source: filepath.Join(dir, "containers-data/suricata/logs"),
 				Target: "/var/log/suricata",
 			},
 			{
 				Type:   mount.TypeBind,
-				Source: dir + "/" + configName + "/fpc",
+				Source: filepath.Join(dir, "fpc"),
 				Target: "/var/log/suricata/fpc",
 			},
 			{
 				Type:     mount.TypeBind,
-				Source:   pcap,
+				Source:   pcapSource,
 				Target:   "/replay/" + pcapName,
 				ReadOnly: true,
 			},
@@ -99,26 +104,28 @@ func createConfig(configName, pcap string, image string) (container.Config, cont
 	return config, hostConfig, networkConfig, nil
 }
 
-func runContainer(configName, pcap string) (string, error) {
+// runReplay runs the replay; tests replace it to avoid Docker.
+var runReplay = runContainer
+
+func runContainer(configName, pcap string) error {
 	logger := logging.Sugar.With("name", "suricata-readpcap")
 	cli := initCli()
 	ctx := context.Background()
+
 	// Resolve suricata image from compose or fallback to default
 	image, err := resolveSuricataImage(configName)
 	if err != nil {
 		logger.With("error", err).Warn("image resolution failed; using default")
 	}
+
 	config, hostConfig, networkConfig, err := createConfig(configName, pcap, image)
 	if err != nil {
-		logger.With("error", err).Error("container configs")
-		return "", err
+		return fmt.Errorf("container configs: %w", err)
 	}
 
 	reg, name := splitImageRef(image)
-	_, err = docker.PullImageIfNotExisted(reg, name)
-	if err != nil {
-		logger.With("error", err).Error("image pull")
-		return "", err
+	if _, err := docker.PullImageIfNotExisted(reg, name); err != nil {
+		return fmt.Errorf("image pull: %w", err)
 	}
 
 	resp, err := cli.ContainerCreate(ctx, client.ContainerCreateOptions{
@@ -127,51 +134,46 @@ func runContainer(configName, pcap string) (string, error) {
 		NetworkingConfig: &networkConfig,
 	})
 	if err != nil {
-		logger.With("error", err).Error("container create")
-		return "", err
+		return fmt.Errorf("container create: %w", err)
 	}
+
+	// Attach and register the wait before starting, so neither the output
+	// nor the exit status is lost if Suricata exits (and is auto-removed)
+	// quickly.
+	attach, err := cli.ContainerAttach(ctx, resp.ID, client.ContainerAttachOptions{Stream: true, Stdout: true, Stderr: true})
+	if err != nil {
+		return fmt.Errorf("container attach: %w", err)
+	}
+	defer attach.Close()
+	wait := cli.ContainerWait(ctx, resp.ID, client.ContainerWaitOptions{Condition: container.WaitConditionRemoved})
 
 	if _, err := cli.ContainerStart(ctx, resp.ID, client.ContainerStartOptions{}); err != nil {
-		logger.With("error", err).Error("container start")
-		return "", err
+		// AutoRemove only applies to a container that ran: remove it here.
+		_, _ = cli.ContainerRemove(ctx, resp.ID, client.ContainerRemoveOptions{Force: true})
+		return fmt.Errorf("container start: %w", err)
 	}
 
-	// statusCh, errCh := cli.ContainerWait(ctx, resp.ID, container.WaitConditionNotRunning)
-	// select {
-	// case err := <-errCh:
-	// 	if err != nil {
-	// 		logging.Sugar.Warn(err)
-	// 		return "", err
-	// 	}
-	// case status := <-statusCh:
-	// 	logging.Sugar.Info(status.StatusCode)
-	// 	logging.Sugar.Info(status.Error)
-	// }
+	if _, err := stdcopy.StdCopy(os.Stdout, os.Stderr, attach.Reader); err != nil {
+		return fmt.Errorf("reading suricata output: %w", err)
+	}
 
-	out, _ := cli.ContainerLogs(ctx, resp.ID, client.ContainerLogsOptions{
-		ShowStdout: true,
-		ShowStderr: true,
-		Timestamps: false,
-		Follow:     true,
-		Tail:       "40",
-	})
-	hdr := make([]byte, 8)
-	for {
-		_, err := out.Read(hdr)
-		if err != nil {
-			return "", err
+	return replayResult(wait.Result, wait.Error)
+}
+
+// replayResult turns the container's wait result into an error when the
+// replay did not exit cleanly.
+func replayResult(statusCh <-chan container.WaitResponse, errCh <-chan error) error {
+	select {
+	case err := <-errCh:
+		return fmt.Errorf("waiting for suricata: %w", err)
+	case status := <-statusCh:
+		if status.Error != nil && status.Error.Message != "" {
+			return fmt.Errorf("suricata: %s", status.Error.Message)
 		}
-		var w io.Writer
-		switch hdr[0] {
-		case 1:
-			w = os.Stdout
-		default:
-			w = os.Stderr
+		if status.StatusCode != 0 {
+			return fmt.Errorf("suricata exited with code %d", status.StatusCode)
 		}
-		count := binary.BigEndian.Uint32(hdr[4:])
-		dat := make([]byte, count)
-		_, _ = out.Read(dat)
-		fmt.Fprint(w, string(dat))
+		return nil
 	}
 }
 
@@ -272,9 +274,5 @@ func PcapHandler(params ReadPcapParams) error {
 		return errors.New("instance '" + params.Config + "' seems do not have been started.")
 	}
 
-	output, _ := runContainer(params.Config, params.PcapPath)
-
-	logging.Sugar.Info(output)
-
-	return nil
+	return runReplay(params.Config, params.PcapPath)
 }
