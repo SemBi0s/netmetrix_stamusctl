@@ -21,14 +21,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use duckdb::{Connection, InterruptHandle};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::error;
 
 use super::error::{ApiError, BUSY_MESSAGE};
 use crate::query::{QResult, QueryError};
-use crate::store::{ColdMissing, Store, ThawCache, ThawGuard};
+use crate::store::{ColdMissing, Store, ThawCache, ThawGuard, with_cold_pins};
 
 /// Connections in the pool (Task 9: 4).
 pub const POOL_SIZE: usize = 4;
@@ -238,8 +238,10 @@ impl ReaderPool {
             Ok(c) => c,
             Err(e) => return Ok(Err(e.into())),
         };
-        // Unpinned when this returns (after the last run).
+        // Unpinned when this returns (after the last run). `held`: the cold
+        // files they pin, the only ones `scan_sql` resolves for `f`.
         let mut pins: Vec<ThawGuard> = Vec::new();
+        let mut held: Vec<String> = Vec::new();
         let mut round = 1;
         loop {
             *lock(&cancel.0.running) = Some(conn.interrupt_handle());
@@ -254,7 +256,9 @@ impl ReaderPool {
                     anyhow::anyhow!("query cancelled before it started").into()
                 ));
             }
-            let out = catch_unwind(AssertUnwindSafe(|| f(&conn, &self.data_dir)));
+            let out = with_cold_pins(&held, || {
+                catch_unwind(AssertUnwindSafe(|| f(&conn, &self.data_dir)))
+            });
             // Not interruptible any more from here on.
             *lock(&cancel.0.running) = None;
             let out = match out {
@@ -262,14 +266,16 @@ impl ReaderPool {
                     if round < MAX_COLD_ROUNDS && e.downcast_ref::<ColdMissing>().is_some() =>
                 {
                     let files = &e.downcast_ref::<ColdMissing>().expect("checked").files;
-                    match self.unpack(files) {
+                    let cache = ThawCache::for_dir(&self.data_dir);
+                    match pin_each(files, cancel, |f| cache.pin(std::slice::from_ref(f))) {
                         Ok(g) => {
                             pins.extend(g);
+                            held.extend(files.iter().cloned());
                             round += 1;
                             // Checked at the top of the next round.
                             continue;
                         }
-                        Err(e) => Ok(Err(QueryError::Internal(e))),
+                        Err(e) => Ok(Err(e)),
                     }
                 }
                 out => out,
@@ -300,20 +306,6 @@ impl ReaderPool {
         }
     }
 
-    /// Unpacks and pins the cold `files`, one after another (the cache
-    /// unpacks one file at a time anyway); an error names the day.
-    fn unpack(&self, files: &[String]) -> Result<Vec<ThawGuard>> {
-        let cache = ThawCache::for_dir(&self.data_dir);
-        let mut pins = Vec::with_capacity(files.len());
-        for f in files {
-            let g = cache
-                .pin(std::slice::from_ref(f))
-                .with_context(|| format!("unpacking {}", archived_day(f)))?;
-            pins.push(g);
-        }
-        Ok(pins)
-    }
-
     /// An idle connection, or a fresh clone (after a panic dropped one).
     fn take(&self) -> Result<Connection> {
         if let Some(c) = lock(&self.idle).pop() {
@@ -323,14 +315,38 @@ impl ReaderPool {
     }
 }
 
-/// `cold/<table>/dataset=<d>/day=<D>/…` → "the archived day D of <table>".
-fn archived_day(cold_rel: &str) -> String {
-    let mut parts = cold_rel.split('/');
-    let table = parts.nth(1).unwrap_or("?");
-    match cold_rel.split('/').find_map(|p| p.strip_prefix("day=")) {
-        Some(day) => format!("the archived day {day} of {table}"),
-        None => format!("the archived file {cold_rel}"),
+/// Unpacks and pins the cold `files` with `pin`, one after another (the
+/// cache unpacks one file at a time anyway), checking `cancel` before each:
+/// a query given up stops unpacking. An unpack error is a
+/// [`QueryError::Unpack`] naming the day.
+fn pin_each(
+    files: &[String],
+    cancel: &Cancel,
+    mut pin: impl FnMut(&String) -> Result<ThawGuard>,
+) -> QResult<Vec<ThawGuard>> {
+    let mut pins = Vec::with_capacity(files.len());
+    for f in files {
+        if cancel.is_cancelled() {
+            return Err(anyhow::anyhow!("query cancelled while unpacking archived days").into());
+        }
+        let g = pin(f).map_err(|cause| match archived_day(f) {
+            Some((table, day)) => QueryError::Unpack { day, table, cause },
+            None => QueryError::Internal(cause.context(format!("unpacking {f}"))),
+        })?;
+        pins.push(g);
     }
+    Ok(pins)
+}
+
+/// `cold/<table>/dataset=<d>/day=<D>/…` → `(table, D)`.
+fn archived_day(cold_rel: &str) -> Option<(String, String)> {
+    let mut parts = cold_rel.split('/');
+    if parts.next() != Some("cold") {
+        return None;
+    }
+    let table = parts.next()?;
+    let day = cold_rel.split('/').find_map(|p| p.strip_prefix("day="))?;
+    Some((table.to_owned(), day.to_owned()))
 }
 
 /// These mutexes only guard a `Vec` push/pop and a `try_clone`, which cannot
@@ -340,4 +356,49 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
         m.clear_poison();
         e.into_inner()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    const A: &str = "cold/flows/dataset=live/day=2026-11-30/cold-1.parquet.zst";
+    const B: &str = "cold/dns/dataset=live/day=2026-12-01/cold-2.parquet.zst";
+
+    #[test]
+    fn a_cancel_stops_unpacking_between_files() {
+        let cancel = Cancel::new();
+        let done = RefCell::new(Vec::new());
+        let r = pin_each(&[A.to_string(), B.to_string()], &cancel, |f| {
+            done.borrow_mut().push(f.clone());
+            // The caller goes away while the first file unpacks.
+            cancel.cancel();
+            Ok(guard())
+        });
+        assert!(matches!(r, Err(QueryError::Internal(_))));
+        assert_eq!(*done.borrow(), [A.to_string()], "second file unpacked");
+    }
+
+    #[test]
+    fn an_unpack_error_names_the_day() {
+        let r = pin_each(&[B.to_string()], &Cancel::new(), |_| {
+            Err(anyhow::anyhow!("opening /data/x: No space left on device"))
+        });
+        let Err(e @ QueryError::Unpack { .. }) = r else {
+            panic!("not an unpack error");
+        };
+        assert_eq!(
+            e.to_string(),
+            "impossible de décompresser le jour archivé 2026-12-01 (dns) : \
+             opening /data/x: No space left on device"
+        );
+        assert_eq!(archived_day("thaw/x/day=2026-12-01/a"), None);
+    }
+
+    /// A guard pinning nothing.
+    fn guard() -> ThawGuard {
+        let dir = std::env::temp_dir().join("netmap-pool-test-no-such-dir");
+        ThawCache::for_dir(&dir).pin(&[]).unwrap()
+    }
 }

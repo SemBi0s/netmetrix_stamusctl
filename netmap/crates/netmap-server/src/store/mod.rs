@@ -14,7 +14,7 @@ mod archive;
 mod cold;
 pub use archive::{
     ColdMissing, HOST_RETENTION_DAYS, Retention, dataset_dir_name, is_cold_day, scan_sql,
-    scan_sql_warm,
+    scan_sql_warm, with_cold_pins,
 };
 pub use cold::{
     COLD_LEVEL, THAW_KEEP, ThawCache, ThawGuard, compress_file, decompress_file, thaw_rel,

@@ -33,6 +33,9 @@ pub enum ApiError {
     SavedUnread,
     /// 500; the cause was logged where it happened.
     Internal,
+    /// 500 with a French message naming the archived day that could not be
+    /// unpacked (the whole cause was logged).
+    Unpack(String),
 }
 
 /// Body of a 415.
@@ -74,7 +77,9 @@ impl ApiError {
             ApiError::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ApiError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Timeout => StatusCode::GATEWAY_TIMEOUT,
-            ApiError::SavedUnread | ApiError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            ApiError::SavedUnread | ApiError::Internal | ApiError::Unpack(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
         }
     }
 
@@ -83,7 +88,8 @@ impl ApiError {
             ApiError::BadRequest(m)
             | ApiError::NotFound(m)
             | ApiError::Conflict(m)
-            | ApiError::Unavailable(m) => m,
+            | ApiError::Unavailable(m)
+            | ApiError::Unpack(m) => m,
             ApiError::UnsupportedMediaType => NOT_JSON_MESSAGE,
             ApiError::Timeout => TIMEOUT_MESSAGE,
             ApiError::MethodNotAllowed => "Méthode non autorisée pour cette ressource",
@@ -99,6 +105,12 @@ impl From<QueryError> for ApiError {
             QueryError::Invalid(m) => ApiError::bad(m),
             e @ QueryError::UnknownDataset(_) => ApiError::not_found(e.to_string()),
             QueryError::Internal(cause) => ApiError::internal(&cause),
+            e @ QueryError::Unpack { .. } => {
+                if let QueryError::Unpack { cause, .. } = &e {
+                    error!(error = %format!("{e}: {cause:#}"), "API request failed");
+                }
+                ApiError::Unpack(capitalise(e.to_string()))
+            }
         }
     }
 }

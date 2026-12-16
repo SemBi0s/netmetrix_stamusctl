@@ -360,6 +360,34 @@ pub struct ColdMissing {
     pub files: Vec<String>,
 }
 
+thread_local! {
+    /// Cold files the query running on this thread holds pinned
+    /// ([`with_cold_pins`]).
+    static HELD_COLD: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with `held` as the cold files the calling query holds pinned
+/// (its own [`ThawGuard`](super::ThawGuard)s, alive for the whole of `f`):
+/// [`scan_sql`] resolves only those. A copy pinned by another query is never
+/// read without a pin of this one (its last unpin may delete a doomed copy
+/// mid-read). The previous set is restored afterwards, even on a panic.
+pub fn with_cold_pins<R>(held: &[String], f: impl FnOnce() -> R) -> R {
+    struct Restore(Vec<String>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = std::mem::take(&mut self.0);
+            HELD_COLD.with(|h| *h.borrow_mut() = prev);
+        }
+    }
+    let prev = HELD_COLD.with(|h| std::mem::replace(&mut *h.borrow_mut(), held.to_vec()));
+    let _restore = Restore(prev);
+    f()
+}
+
+fn holds_cold(rel: &str) -> bool {
+    HELD_COLD.with(|h| h.borrow().iter().any(|f| f == rel))
+}
+
 /// Query source for one archived table, restricted to `dataset` and the
 /// inclusive UTC day range `[from, to]`: the hot table filtered on both,
 /// `UNION ALL BY NAME` a `read_parquet` of **only** the parts of that dataset
@@ -370,11 +398,11 @@ pub struct ColdMissing {
 ///   on the same connection: a part committed in between would otherwise
 ///   leave its rows neither hot (deleted) nor listed (not yet read).
 /// - Cold rows (packed days, see [`Store::pack_next`]) are read through
-///   their unpacked copy when the [`ThawCache`] has it pinned. Otherwise the
-///   call fails with [`ColdMissing`] listing every unpinned cold file of the
-///   range (it never unpacks: that runs outside any transaction, see
-///   `ReaderPool::run_blocking`). For API queries; the baseline uses
-///   [`scan_sql_warm`].
+///   their unpacked copy when the calling query holds it pinned
+///   ([`with_cold_pins`]). Otherwise the call fails with [`ColdMissing`]
+///   listing every such cold file of the range (it never unpacks: that runs
+///   outside any transaction, see `ReaderPool::run_blocking`). For API
+///   queries; the baseline uses [`scan_sql_warm`].
 /// - Always also bound `ts`/`bucket` in the outer query; IP filters cannot
 ///   use Parquet statistics (IPs are stored as `_hi`/`_lo` and rebuilt), so
 ///   a query on a host must carry a day/time bound to stay cheap.
@@ -424,13 +452,11 @@ fn scan_sql_mode(
         .collect::<Result<_, _>>()?;
     let mut files = Vec::with_capacity(rows.len());
     let mut missing = Vec::new();
-    let mut cache = None;
     for (file, cold) in rows {
         if !cold {
             files.push(file);
         } else if with_cold {
-            let cache = cache.get_or_insert_with(|| ThawCache::for_dir(data_dir));
-            if cache.is_pinned(&file) {
+            if holds_cold(&file) {
                 files.push(thaw_rel(&file)?);
             } else {
                 missing.push(file);

@@ -173,10 +173,13 @@ fn plan_locked(st: &mut Store, now: DateTime<Utc>) -> Result<SeedProgress> {
                SELECT day FROM conv_1h WHERE dataset = 'live'
                UNION ALL SELECT day FROM host_1h WHERE dataset = 'live'
                UNION ALL SELECT day FROM flows WHERE dataset = 'live'
-               -- cold (packed) parts are never read by the baseline
                UNION ALL SELECT day FROM archive_parts
-                 WHERE dataset = 'live' AND table_name IN ('conv_1h', 'host_1h', 'flows')
-                   AND NOT cold)
+                 WHERE dataset = 'live' AND table_name IN ('conv_1h', 'host_1h', 'flows'))
+             -- the baseline never reads cold (packed) data: a day with any
+             -- cold row is incomplete without it, so it is not seeded
+             WHERE day NOT IN (SELECT day FROM archive_parts
+                 WHERE dataset = 'live' AND cold
+                   AND table_name IN ('conv_1h', 'host_1h', 'flows'))
              ORDER BY 1",
         )?
         .query_map([], |r| r.get::<_, String>(0))?

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use axum::http::StatusCode;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use netmap_server::api::ReaderPool;
 use netmap_server::api::pool::Cancel;
@@ -731,16 +732,16 @@ fn baseline_never_unpacks() {
         0
     );
 
-    // The seed plan lists no cold day (a day with only late warm rows next
-    // to its cold file is listed: those rows are warm), and seeding ends
-    // without unpacking.
+    // The seed plan lists no day with a cold row (D9, whose late rows are
+    // warm, included: the day is incomplete without its cold file), and
+    // seeding ends without unpacking.
     meta_set(&c, SEED_STATE, "running").unwrap();
     let store = Mutex::new(s);
     prepare(&store, now()).unwrap();
     let days = meta_get(&store.lock().unwrap().reader().unwrap(), SEED_DAYS)
         .unwrap()
         .unwrap();
-    assert!(!days.contains(D8), "{days}");
+    assert!(!days.contains(D8) && !days.contains(D9), "{days}");
     assert!(days.contains(D3), "{days}");
     let nets = Networks::parse("10.0.0.0/8,192.168.0.0/16", "").unwrap();
     let mut n = 0;
@@ -769,24 +770,166 @@ async fn unpack_failure_is_a_clear_error() {
         })
         .unwrap();
     let e = match r {
-        Err(QueryError::Internal(e)) => format!("{e:#}"),
+        Err(e @ QueryError::Unpack { .. }) => e.to_string(),
         Err(e) => panic!("unexpected error {e}"),
         Ok(_) => panic!("query succeeded without its cold file"),
     };
-    assert!(e.contains("archived day 2026-11-30"), "{e}");
+    assert!(
+        e.starts_with("impossible de décompresser le jour archivé 2026-11-30 (flows) : "),
+        "{e}"
+    );
+    assert!(!e.contains(dir.path().to_str().unwrap()), "path sent: {e}");
     let tmp: Vec<_> = thaw_files(dir.path())
         .into_iter()
         .filter(|p| p.to_string_lossy().ends_with(".tmp"))
         .collect();
     assert!(tmp.is_empty(), "{tmp:?}");
-    // The same query through `run`: a 500, and the pool still works.
+    // The same query through `run`: a 500 whose message names the day, and
+    // the pool still works.
     let pp = Arc::new(params(D9));
     let r = pool
         .run(move |c, d| host::host_flows(c, d, &pp, host, &FlowFilter::default(), None, 100))
         .await;
-    assert!(r.is_err());
+    let e = r.unwrap_err();
+    assert_eq!(e.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        e.message()
+            .starts_with("Impossible de décompresser le jour archivé 2026-11-30 (flows) : "),
+        "{}",
+        e.message()
+    );
     let pp = Arc::new(params("2026-12-07"));
     pool.run(move |c, d| host::host_flows(c, d, &pp, host, &FlowFilter::default(), None, 100))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn another_querys_pin_is_not_enough() {
+    let dir = TempDir::new().unwrap();
+    let mut s = store_with_history(&dir, 50);
+    seed_done(&s);
+    let host = some_host(&s);
+    pack_all(&mut s, now());
+    let pool = Arc::new(ReaderPool::new(&s, 2).unwrap());
+    let warm_free = {
+        // Expected result: computed with the query's own pins.
+        let pp = Arc::new(params(D9));
+        pool.run(move |c, d| host::host_flows(c, d, &pp, host, &FlowFilter::default(), None, 5_000))
+            .await
+            .unwrap()
+    };
+    let cache = ThawCache::for_dir(dir.path());
+    let cold = parts(&s, "flows", D9, true);
+    // Query A holds the copy pinned.
+    let a = Arc::new(Mutex::new(Some(cache.pin(&cold).unwrap())));
+    let copy = dir.path().join(thaw_rel(&cold[0]).unwrap());
+    assert!(copy.is_file());
+    let rounds = Arc::new(AtomicUsize::new(0));
+    let (r, a2, cold2, p) = (
+        rounds.clone(),
+        a.clone(),
+        cold.clone(),
+        Arc::new(params(D9)),
+    );
+    let page = pool
+        .run(move |c, d| {
+            if r.fetch_add(1, Ordering::SeqCst) > 0 {
+                // B holds its own pin now: retention forgets the file and A
+                // ends; the doomed copy must stay for B.
+                let cache = ThawCache::for_dir(d);
+                cache.forget(&cold2[0]);
+                drop(a2.lock().unwrap().take());
+                assert!(d.join(thaw_rel(&cold2[0]).unwrap()).is_file());
+            }
+            host::host_flows(c, d, &p, host, &FlowFilter::default(), None, 5_000)
+        })
+        .await
+        .unwrap();
+    assert!(
+        rounds.load(Ordering::SeqCst) >= 2,
+        "B read a copy it did not pin"
+    );
+    assert_eq!(
+        serde_json::to_string(&page).unwrap(),
+        serde_json::to_string(&warm_free).unwrap()
+    );
+    assert!(a.lock().unwrap().is_none());
+    assert!(!copy.exists(), "doomed copy removed at B's last unpin");
+}
+
+#[tokio::test]
+async fn a_cancelled_query_unpacks_nothing() {
+    let dir = TempDir::new().unwrap();
+    let mut s = store_with_history(&dir, 20);
+    seed_done(&s);
+    let host = some_host(&s);
+    pack_all(&mut s, now());
+    let pool = Arc::new(ReaderPool::new(&s, 2).unwrap());
+    let p = params(D9);
+    let cancel = Cancel::new();
+    let permit = pool.permit().await;
+    let r = pool
+        .run_blocking(permit, &cancel, |c, d| {
+            let r = host::host_flows(c, d, &p, host, &FlowFilter::default(), None, 100);
+            // The caller goes away once the first run has listed the cold
+            // files it needs.
+            cancel.cancel();
+            r
+        })
+        .unwrap();
+    assert!(matches!(r, Err(QueryError::Internal(_))));
+    assert!(thaw_files(dir.path()).is_empty());
+}
+
+#[test]
+fn conv_cold_host_warm_hour_is_not_evaluated() {
+    let dir = TempDir::new().unwrap();
+    let mut s = store_with_history(&dir, 50);
+    seed_done(&s);
+    let c = s.reader().unwrap();
+    let first = t(&format!("{D9}T00:00:00Z")) - Duration::days(10);
+    for h in 0..72 {
+        let at = (first + Duration::hours(h)).format("%Y-%m-%dT%H:00:00Z");
+        meta_set(&c, &format!("learned_hour:{at}"), "1").unwrap();
+    }
+    // conv_1h days are packed before host_1h ones.
+    let mut steps = 0;
+    while !is_cold(&s, "conv_1h", D9) {
+        assert!(s.pack_next(now(), 7).unwrap());
+        steps += 1;
+        assert!(steps < 100);
+    }
+    assert!(!is_cold(&s, "host_1h", D9), "host_1h D9 packed already");
+    let profiles = |c: &duckdb::Connection| -> (i64, u64) {
+        c.query_row(
+            "SELECT count(*), coalesce(bit_xor(hash(v)), 0) FROM baseline_volume v",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    };
+    let before = profiles(&c);
+    let settings = netmap_server::baseline::settings::builtin();
+    let mut conn = s.reader().unwrap();
+    // Only the hours of D9 are ready.
+    let end = t(&format!("{D9}T23:59:00Z"));
+    let mut evaluated = Vec::new();
+    while let Some(step) = evaluate_next_hour(&mut conn, &settings, end, end).unwrap() {
+        if let HourStep::Evaluated(h) = step {
+            evaluated.push(h);
+        }
+    }
+    assert!(evaluated.is_empty(), "{evaluated:?}");
+    assert_eq!(
+        count(
+            &s,
+            &format!(
+                "SELECT count(*) FROM baseline_hours_done WHERE hour = TIMESTAMPTZ '{D9}T10:00:00Z'"
+            )
+        ),
+        1
+    );
+    assert_eq!(profiles(&c), before);
+    assert!(thaw_files(dir.path()).is_empty());
 }

@@ -343,16 +343,17 @@ fn next_hour_with_flows(
     Ok(None)
 }
 
-/// The days of `[from, to]` whose `host_1h` rows are (partly) in cold
-/// storage. The baseline never unpacks them ([`crate::store::scan_sql_warm`]):
-/// their hours are marked done, unevaluated.
+/// The days of `[from, to]` whose `host_1h` or `conv_1h` rows are (partly)
+/// in cold storage (`conv_1h` days are packed before `host_1h` ones). The
+/// baseline never unpacks them ([`crate::store::scan_sql_warm`]): their
+/// hours are marked done, unevaluated.
 fn cold_days(
     tx: &Transaction,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Result<BTreeSet<NaiveDate>> {
     tx.prepare(
-        "SELECT DISTINCT day::VARCHAR FROM archive_parts WHERE table_name = 'host_1h' \
+        "SELECT DISTINCT day::VARCHAR FROM archive_parts WHERE table_name IN ('host_1h', 'conv_1h') \
          AND dataset = 'live' AND cold AND day BETWEEN ?::DATE AND ?::DATE",
     )?
     .query_map(
