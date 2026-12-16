@@ -119,6 +119,8 @@ mod tests {
             skipped_lines: 1,
             db_bytes: 2,
             parquet_bytes: 3,
+            cold_bytes: 5,
+            cold_after_days: 7,
             rss_bytes: 4,
             skip_example: None,
         };

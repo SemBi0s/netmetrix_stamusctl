@@ -274,6 +274,12 @@ pub struct Health {
     pub skipped_lines: u64,
     pub db_bytes: u64,
     pub parquet_bytes: u64,
+    /// Total size of the cold `*.zst` files (packed archive days).
+    #[serde(default)]
+    pub cold_bytes: u64,
+    /// `NETMAP_COLD_AFTER_DAYS`; 0 when packing is off.
+    #[serde(default)]
+    pub cold_after_days: u32,
     pub rss_bytes: u64,
     /// One recent reason a line was skipped (an error message, truncated;
     /// never the line itself).

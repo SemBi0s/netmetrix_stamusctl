@@ -54,7 +54,8 @@ pub async fn run(cfg: Config) -> Result<()> {
         .values;
     let baseline_settings = Arc::new(RwLock::new(baseline_settings));
     let store = Arc::new(Mutex::new(store));
-    let health = Arc::new(HealthCounters::new(&cfg.data_dir));
+    let health =
+        Arc::new(HealthCounters::new(&cfg.data_dir).with_cold_after_days(cfg.cold_after_days));
     let state = AppState::new(
         store.clone(),
         cfg.networks.clone(),
