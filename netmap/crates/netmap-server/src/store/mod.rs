@@ -12,7 +12,10 @@ use duckdb::{Appender, Config, Connection, OptionalExt, appender_params_from_ite
 
 mod archive;
 mod cold;
-pub use archive::{HOST_RETENTION_DAYS, Retention, dataset_dir_name, is_cold_day, scan_sql};
+pub use archive::{
+    HOST_RETENTION_DAYS, PACK_UNLINK_GRACE, PackPlan, PackedFile, Retention, dataset_dir_name,
+    is_cold_day, prepare_pack, scan_sql,
+};
 pub use cold::{
     COLD_LEVEL, THAW_KEEP, ThawCache, ThawGuard, compress_file, decompress_file, thaw_rel,
 };
@@ -55,7 +58,9 @@ pub struct Store {
     data_dir: PathBuf,
     /// Parts unlisted by retention/`delete_dataset`, unlinked at the next
     /// maintenance call (lost on exit: the open-time cleanup removes them).
-    pending_unlink: Vec<String>,
+    /// With a not-before time for those unlisted by packing (`None`: at the
+    /// next maintenance call).
+    pending_unlink: Vec<(String, Option<DateTime<Utc>>)>,
     /// Archive parts `(table, dataset, day)` whose export failed, with the
     /// time they may be tried again; skipped until then so one bad part
     /// never blocks the others (see `archive`).

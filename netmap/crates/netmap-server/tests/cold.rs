@@ -15,7 +15,8 @@ use netmap_server::eve::*;
 use netmap_server::net::{Networks, parse_ip};
 use netmap_server::rollup::Aggregator;
 use netmap_server::store::{
-    Batch, Checkpoint, Retention, Store, StoreConfig, ThawCache, is_cold_day, thaw_rel,
+    Batch, Checkpoint, PACK_UNLINK_GRACE, Retention, Store, StoreConfig, ThawCache, is_cold_day,
+    prepare_pack, thaw_rel,
 };
 use tempfile::TempDir;
 
@@ -303,15 +304,16 @@ fn packs_days_older_than_the_boundary_only() {
         ),
         20
     );
-    // The warm parts of packed days are gone once the loop ended (the last
-    // call flushed the deferred unlinks).
+    // The warm parts of packed days outlive the pack by the unlink grace
+    // (tested in `packed_warm_parts_outlive_the_grace`).
+    assert!(dir.path().join(&warm_d9[0]).exists());
+    assert!(!s.pack_next(now() + PACK_UNLINK_GRACE, 7).unwrap());
     assert!(!dir.path().join(&warm_d9[0]).exists());
     let left: Vec<_> = files_under(&dir.path().join("flows/dataset=live"))
         .into_iter()
         .filter(|p| !p.to_string_lossy().contains(D3))
         .collect();
     assert!(left.is_empty(), "warm files left: {left:?}");
-    assert!(!s.pack_next(now(), 7).unwrap());
     // Reopening keeps the cold files (they are listed).
     drop(s);
     let s = open(&dir);
@@ -492,6 +494,83 @@ fn retention_removes_cold_files() {
 }
 
 #[test]
+fn packed_warm_parts_outlive_the_grace() {
+    // A reader that listed the warm parts just before the pack committed
+    // must still find them: they are unlinked only after the grace, however
+    // many maintenance calls happen meanwhile.
+    let dir = TempDir::new().unwrap();
+    let mut s = store_with_history(&dir, 5);
+    seed_done(&s);
+    let warm = parts(&s, "flows", D9, false);
+    pack_all(&mut s, now());
+    assert!(is_cold(&s, "flows", D9));
+    let just_before = now() + PACK_UNLINK_GRACE - Duration::seconds(1);
+    for _ in 0..3 {
+        assert!(!s.pack_next(just_before, 7).unwrap());
+        s.archive_next(just_before).unwrap();
+    }
+    assert!(
+        dir.path().join(&warm[0]).is_file(),
+        "unlinked before the grace"
+    );
+    assert!(!s.pack_next(now() + PACK_UNLINK_GRACE, 7).unwrap());
+    assert!(!dir.path().join(&warm[0]).exists(), "kept after the grace");
+    let left: Vec<_> = files_under(dir.path())
+        .into_iter()
+        .filter(|p| {
+            let p = p.to_string_lossy();
+            p.contains("part-") && (p.contains(D9) || p.contains(D8)) && !p.contains("_1m")
+        })
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn prepare_runs_without_the_store_and_a_changed_day_is_discarded() {
+    let dir = TempDir::new().unwrap();
+    let mut s = store_with_history(&dir, 5);
+    seed_done(&s);
+    // The maintenance loop's sequence: plan (lock), prepare (no lock, a
+    // reader connection), finish (lock).
+    let plan = s.pack_plan(now(), 7).unwrap().unwrap();
+    assert_eq!((plan.table(), plan.day()), ("flows", D9));
+    let reader = s.reader().unwrap();
+    let packed = prepare_pack(&reader, &plan);
+    assert!(packed.is_ok());
+    // A late part for the day lands meanwhile: the prepared file no longer
+    // covers every warm row, so it is discarded.
+    s.write_batch(&batch(vec![flow_n(t(&format!("{D9}T23:00:00Z")), 77)]))
+        .unwrap();
+    s.roll_over(now()).unwrap();
+    assert_eq!(parts(&s, "flows", D9, false).len(), 2);
+    assert!(s.finish_pack(plan, packed, now()).unwrap());
+    assert!(!is_cold(&s, "flows", D9));
+    let zst: Vec<_> = files_under(&dir.path().join("cold"))
+        .into_iter()
+        .filter(|p| p.to_string_lossy().contains(".zst"))
+        .collect();
+    assert!(zst.is_empty(), "{zst:?}");
+    // Planned again: both parts become one cold file.
+    let plan = s.pack_plan(now(), 7).unwrap().unwrap();
+    assert_eq!((plan.table(), plan.day()), ("flows", D9));
+    let packed = prepare_pack(&reader, &plan);
+    assert!(s.finish_pack(plan, packed, now()).unwrap());
+    let cold = parts(&s, "flows", D9, true);
+    assert_eq!(cold.len(), 1);
+    assert!(parts(&s, "flows", D9, false).is_empty());
+    assert_eq!(
+        count(
+            &s,
+            &format!(
+                "SELECT rows::BIGINT FROM archive_parts WHERE file = '{}'",
+                cold[0]
+            )
+        ),
+        6
+    );
+}
+
+#[test]
 fn views_ignore_cold_rows() {
     let dir = TempDir::new().unwrap();
     let mut s = store_with_history(&dir, 5);
@@ -504,4 +583,152 @@ fn views_ignore_cold_rows() {
     drop(s);
     let s = open(&dir);
     assert_eq!(count(&s, "SELECT count(*) FROM v_flows"), 5 + 1);
+}
+
+/// zstd-wraps `src` at `level`, optionally with long-distance matching and
+/// a 128 MiB window; returns the wrapped size.
+fn wrap(src: &Path, level: i32, long: bool) -> u64 {
+    let dst = src.with_extension("zst");
+    let mut enc = zstd::stream::Encoder::new(std::fs::File::create(&dst).unwrap(), level).unwrap();
+    if long {
+        enc.long_distance_matching(true).unwrap();
+        enc.window_log(27).unwrap();
+    }
+    std::io::copy(&mut std::fs::File::open(src).unwrap(), &mut enc).unwrap();
+    enc.finish().unwrap();
+    std::fs::metadata(&dst).unwrap().len()
+}
+
+/// Inner-format measurement on real archive parts (review of Task 2):
+/// `NETMAP_MEASURE_DIR=<dir holding <table>/dataset=live/day=…/part-*.parquet>
+/// cargo test --test cold measure_inner_formats -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs NETMAP_MEASURE_DIR"]
+fn measure_inner_formats() {
+    let root = PathBuf::from(std::env::var("NETMAP_MEASURE_DIR").unwrap());
+    let orders = [
+        ("flows", "ts_end, src_ip_hi, src_ip_lo"),
+        ("dns", "ts, src_ip_hi, src_ip_lo"),
+        ("tls", "ts, src_ip_hi, src_ip_lo"),
+        ("http", "ts, src_ip_hi, src_ip_lo"),
+        ("files", "ts, src_ip_hi, src_ip_lo"),
+        ("alerts", "ts, src_ip_hi, src_ip_lo"),
+        ("conv_1h", "bucket, src_ip_hi, src_ip_lo"),
+        ("host_1h", "bucket, ip_hi, ip_lo"),
+    ];
+    let tmp = TempDir::new().unwrap();
+    let c = duckdb::Connection::open_in_memory().unwrap();
+    const V: [&str; 7] = [
+        "a uncomp+zstd19",
+        "a' uncomp rg1M+zstd19",
+        "b zstd22+zstd19",
+        "c uncomp+zstd19 long",
+        "c' uncomp+zstd22 long",
+        "d zstd22 alone",
+        "e zstd22 rg1M alone",
+    ];
+    let mut total_warm = 0u64;
+    let mut totals = [0u64; V.len()];
+    eprintln!("table day rows warm | {}", V.join(" | "));
+    for (table, order) in orders {
+        let mut days: Vec<PathBuf> = std::fs::read_dir(root.join(table).join("dataset=live"))
+            .map(|rd| rd.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        days.sort();
+        for day in days {
+            let parts: Vec<String> = files_under(&day)
+                .into_iter()
+                .filter(|p| p.extension().is_some_and(|x| x == "parquet"))
+                .map(|p| p.display().to_string())
+                .collect();
+            if parts.is_empty() {
+                continue;
+            }
+            let warm: u64 = parts
+                .iter()
+                .map(|p| std::fs::metadata(p).unwrap().len())
+                .sum();
+            let list = parts
+                .iter()
+                .map(|p| format!("'{p}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let rows: i64 = c
+                .query_row(
+                    &format!("SELECT count(*) FROM read_parquet([{list}])"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let merged = |name: &str, opts: &str| -> PathBuf {
+                let out = tmp.path().join(name);
+                c.execute_batch(&format!(
+                    "COPY (SELECT * FROM read_parquet([{list}], hive_partitioning = false, \
+                     union_by_name = true) ORDER BY {order}) TO '{}' (FORMAT parquet, {opts})",
+                    out.display()
+                ))
+                .unwrap();
+                out
+            };
+            let plain = merged("plain.parquet", "COMPRESSION uncompressed");
+            let plain_rg = merged(
+                "plain_rg.parquet",
+                "COMPRESSION uncompressed, ROW_GROUP_SIZE 1048576",
+            );
+            let z22 = merged("z22.parquet", "COMPRESSION zstd, COMPRESSION_LEVEL 22");
+            let z22_rg = merged(
+                "z22_rg.parquet",
+                "COMPRESSION zstd, COMPRESSION_LEVEL 22, ROW_GROUP_SIZE 1048576",
+            );
+            let size = |p: &Path| std::fs::metadata(p).unwrap().len();
+            let got = [
+                wrap(&plain, 19, false),
+                wrap(&plain_rg, 19, false),
+                wrap(&z22, 19, false),
+                wrap(&plain, 19, true),
+                wrap(&plain, 22, true),
+                size(&z22),
+                size(&z22_rg),
+            ];
+            total_warm += warm;
+            for (t, g) in totals.iter_mut().zip(got) {
+                *t += g;
+            }
+            let day_name = day.file_name().unwrap().to_string_lossy().into_owned();
+            eprintln!(
+                "{table} {day_name} {rows} {warm} | {}",
+                got.iter()
+                    .map(|g| format!("{g} ({:.2})", warm as f64 / *g as f64))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            );
+        }
+    }
+    // Where the bytes of the warm parts go (all flows days).
+    let flows = files_under(&root.join("flows"))
+        .into_iter()
+        .map(|p| format!("'{}'", p.display()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !flows.is_empty() {
+        let mut st = c
+            .prepare(&format!(
+                "SELECT path_in_schema, sum(total_compressed_size)::BIGINT AS b \
+                 FROM parquet_metadata([{flows}]) GROUP BY ALL ORDER BY b DESC"
+            ))
+            .unwrap();
+        let cols: Vec<(String, i64)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        eprintln!("flows column bytes (warm, zstd pages): {cols:?}");
+    }
+    eprintln!("TOTAL warm {total_warm}");
+    for (v, t) in V.iter().zip(totals) {
+        eprintln!(
+            "TOTAL {v}: {t} B, ratio {:.2}",
+            total_warm as f64 / t as f64
+        );
+    }
 }

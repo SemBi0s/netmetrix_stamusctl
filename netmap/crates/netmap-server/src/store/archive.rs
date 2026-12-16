@@ -570,7 +570,7 @@ impl Store {
     /// a loop (releasing the lock in between) until it returns `false`.
     /// Also performs the unlinks deferred by earlier calls.
     pub fn archive_next(&mut self, now: DateTime<Utc>) -> Result<bool> {
-        self.flush_unlinks();
+        self.flush_unlinks(now);
         if self.next_live(now)? {
             return Ok(true);
         }
@@ -580,7 +580,7 @@ impl Store {
     /// Archives every live day older than `today(now - 10 min)`.
     /// Equivalent to looping [`Store::archive_next`] over live days.
     pub fn roll_over(&mut self, now: DateTime<Utc>) -> Result<()> {
-        self.flush_unlinks();
+        self.flush_unlinks(now);
         while self.next_live(now)? {}
         Ok(())
     }
@@ -590,7 +590,7 @@ impl Store {
     /// marks them sealed. A batch for a sealed replay reopens it
     /// (`sealed_at = NULL`), so its new rows become extra parts here.
     pub fn seal_idle_replays(&mut self, now: DateTime<Utc>) -> Result<()> {
-        self.flush_unlinks();
+        self.flush_unlinks(now);
         while self.next_replay(now)? {}
         Ok(())
     }
@@ -684,7 +684,7 @@ impl Store {
     /// maintenance call (or the next open), so in-flight readers that listed
     /// them never hit a missing file.
     pub fn apply_retention(&mut self, now: DateTime<Utc>, r: &Retention) -> Result<()> {
-        self.flush_unlinks();
+        self.flush_unlinks(now);
         let today = now.date_naive();
         for t in TABLES {
             let days = match t.kind {
@@ -715,7 +715,8 @@ impl Store {
             refresh_view(&tx, &self.data_dir, t)?;
             tx.commit().context("committing retention")?;
             forget_thawed(&self.data_dir, &files);
-            self.pending_unlink.extend(files);
+            self.pending_unlink
+                .extend(files.into_iter().map(|f| (f, None)));
         }
 
         let old: Vec<String> = self
@@ -752,7 +753,7 @@ impl Store {
         if id == "live" {
             bail!("le jeu de données « live » (Direct) ne peut pas être supprimé");
         }
-        self.flush_unlinks();
+        self.flush_unlinks(Utc::now());
         self.unlist_dataset(id)
     }
 
@@ -775,13 +776,19 @@ impl Store {
         refresh_all(&tx, &self.data_dir)?;
         tx.commit().context("committing dataset deletion")?;
         forget_thawed(&self.data_dir, &files);
-        self.pending_unlink.extend(files);
+        self.pending_unlink
+            .extend(files.into_iter().map(|f| (f, None)));
         Ok(())
     }
 
-    /// Unlinks the parts unlisted by an earlier call.
-    fn flush_unlinks(&mut self) {
-        let files = std::mem::take(&mut self.pending_unlink);
+    /// Unlinks the files unlisted by earlier calls whose not-before time
+    /// (if any: packing sets one, see [`PACK_UNLINK_GRACE`]) is reached.
+    fn flush_unlinks(&mut self, now: DateTime<Utc>) {
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_unlink)
+            .into_iter()
+            .partition(|(_, at)| at.is_none_or(|at| at <= now));
+        self.pending_unlink = later;
+        let files: Vec<String> = due.into_iter().map(|(f, _)| f).collect();
         remove_parts(&self.data_dir, &files);
     }
 
@@ -904,30 +911,184 @@ fn ledger(conn: &Connection, files: &[&Path]) -> Result<(u64, u64)> {
 /// `cold/<table>/dataset=live/day=D/cold-<ms>.parquet.zst` (the parts merged
 /// as one uncompressed Parquet, wrapped in zstd, see `store/cold.rs`).
 ///
+/// **Lock time.** The heavy work (merge, zstd-19, verification) runs in
+/// [`prepare_pack`], which needs no [`Store`]; only the two short steps
+/// around it take the store lock. The maintenance loop calls, per step:
+///
+/// ```text
+/// let plan = lock(store).pack_plan(now, cold_after_days)?;   // short
+/// let Some(plan) = plan else { break };                    // nothing to do
+/// let conn = lock(store).reader()?;                        // or one kept
+/// let packed = prepare_pack(&conn, &plan);                 // NO lock: slow
+/// let more = lock(store).finish_pack(plan, packed, now)?;  // short
+/// ```
+///
+/// [`Store::pack_next`] does the three in one call (tests, tools).
+///
 /// **Crash safety.** Every intermediate file is a `*.tmp`; the cold file is
-/// renamed into place, fsynced, and only then one transaction swaps the warm
-/// rows of `archive_parts` for the cold row. A crash before the commit leaves
-/// an unlisted cold file (removed at the next open) and a fully warm day;
-/// after it, warm parts left on disk are unlisted (removed likewise).
+/// renamed into place and fsynced, and only then one transaction swaps the
+/// warm rows of `archive_parts` for the cold row. A crash before the commit
+/// leaves an unlisted cold file (removed at the next open) and a fully warm
+/// day; after it, warm parts left on disk are unlisted (removed likewise).
+/// If the day's warm parts changed while the file was prepared (a late part,
+/// retention), [`Store::finish_pack`] discards it; the day is planned again.
+///
+/// **Readers.** Warm parts unlisted by a pack are unlinked only
+/// [`PACK_UNLINK_GRACE`] after the commit, so a query that listed them just
+/// before still finds them.
+#[derive(Debug)]
+pub struct PackPlan {
+    table: &'static Table,
+    day: String,
+    /// The warm parts to merge (relative to `data_dir`), as listed.
+    warm: Vec<String>,
+    data_dir: PathBuf,
+}
+
+impl PackPlan {
+    pub fn table(&self) -> &'static str {
+        self.table.name
+    }
+    pub fn day(&self) -> &str {
+        &self.day
+    }
+    fn failure_key(&self) -> (String, String, String) {
+        (
+            format!("{PACK_KEY}{}", self.table.name),
+            "live".to_owned(),
+            self.day.clone(),
+        )
+    }
+}
+
+impl std::fmt::Debug for Table {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name)
+    }
+}
+
+/// A verified cold file renamed into place but not listed yet (made by
+/// [`prepare_pack`], committed or discarded by [`Store::finish_pack`]).
+#[derive(Debug)]
+pub struct PackedFile {
+    rel: String,
+    path: PathBuf,
+    rows: u64,
+}
+
+/// Grace before the warm parts unlisted by a pack are unlinked: longer than
+/// the longest read that may have listed them (a CSV export,
+/// `Limits::export_deadline` = 10 min; JSON routes 30 s).
+pub const PACK_UNLINK_GRACE: TimeDelta = TimeDelta::minutes(15);
+
+/// Merges, compresses and verifies the cold file of `plan`, then renames it
+/// into place (unlisted). Slow (a whole day through zstd-19): call it
+/// **without** the store lock, on a reader connection (it only reads the
+/// plan's Parquet files, never a table). Every `*.tmp` is removed whatever
+/// happens; on error no cold file is left.
+pub fn prepare_pack(conn: &Connection, plan: &PackPlan) -> Result<PackedFile> {
+    let t = plan.table;
+    let day = &plan.day;
+    let rel_dir = format!(
+        "{COLD_DIR}/{}/dataset={}/day={day}",
+        t.name,
+        dataset_dir_name("live")?
+    );
+    let dir = plan.data_dir.join(&rel_dir);
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let mut ms = Utc::now().timestamp_millis();
+    let (rel, path) = loop {
+        let rel = format!("{rel_dir}/cold-{ms}.parquet.zst");
+        let path = plan.data_dir.join(&rel);
+        if !path.exists() {
+            break (rel, path);
+        }
+        ms += 1;
+    };
+    let stem = dir.join(format!("cold-{ms}"));
+    let plain = stem.with_extension("parquet.tmp");
+    let packed = stem.with_extension("parquet.zst.tmp");
+    let verify = stem.with_extension("verify.parquet.tmp");
+    let warm_paths: Vec<PathBuf> = plan.warm.iter().map(|f| plan.data_dir.join(f)).collect();
+    let warm_refs: Vec<&Path> = warm_paths.iter().map(PathBuf::as_path).collect();
+
+    let written = (|| -> Result<u64> {
+        let list = warm_refs
+            .iter()
+            .map(|f| Ok(lit(path_str(f)?)))
+            .collect::<Result<Vec<_>>>()?
+            .join(", ");
+        let rows = conn
+            .execute(
+                &format!(
+                    "COPY (SELECT * FROM read_parquet([{list}], hive_partitioning = false, \
+                     union_by_name = true) ORDER BY {}) TO {} \
+                     (FORMAT parquet, COMPRESSION uncompressed)",
+                    t.order,
+                    lit(path_str(&plain)?)
+                ),
+                [],
+            )
+            .with_context(|| format!("merging the warm parts of {rel}"))?;
+        compress_file(&plain, &packed)?;
+        decompress_file(&packed, &verify)?;
+        let want = ledger(conn, &warm_refs)?;
+        let got = ledger(conn, &[verify.as_path()])?;
+        if want != got || want.0 != rows as u64 {
+            bail!(
+                "cold file {rel} does not match its warm parts \
+                 (rows/hash {got:?} vs {want:?}, {rows} written)"
+            );
+        }
+        fs::rename(&packed, &path).with_context(|| format!("renaming {}", packed.display()))?;
+        fsync_dir(&dir);
+        Ok(want.0)
+    })();
+    for f in [&plain, &packed, &verify] {
+        let _ = fs::remove_file(f);
+    }
+    match written {
+        Ok(rows) => Ok(PackedFile { rel, path, rows }),
+        Err(e) => {
+            prune_dirs(&plain, &plan.data_dir);
+            Err(e)
+        }
+    }
+}
+
 impl Store {
-    /// Packs at most one (table, `live`, day) of a Raw or Hour table whose
-    /// day is older than `today(now) - cold_after_days` and has warm parts.
-    /// Returns `false` when nothing is eligible: `cold_after_days == 0`, the
-    /// baseline seed not `done`, or no such day (failed days still waiting
-    /// for their retry are skipped). A failure is logged and recorded like a
-    /// failed archive part (retried after [`PART_RETRY`]) and counts as work
-    /// done. Performs the unlinks deferred by earlier calls first.
+    /// Packs at most one (table, `live`, day), all three steps under `&mut
+    /// self`: [`pack_plan`](Self::pack_plan), [`prepare_pack`] on the
+    /// writer connection, [`finish_pack`](Self::finish_pack). The server's
+    /// maintenance loop runs the middle step without the lock instead.
     pub fn pack_next(&mut self, now: DateTime<Utc>, cold_after_days: u32) -> Result<bool> {
-        self.flush_unlinks();
-        if cold_after_days == 0 {
+        let Some(plan) = self.pack_plan(now, cold_after_days)? else {
             return Ok(false);
+        };
+        let packed = prepare_pack(&self.conn, &plan);
+        self.finish_pack(plan, packed, now)
+    }
+
+    /// Short, under the lock. Performs the due deferred unlinks, then picks
+    /// the next (table, `live`, day) to pack: a Raw or Hour table, a day
+    /// older than `today(now) - cold_after_days` with warm parts, not waiting
+    /// for the retry of an earlier failure. `None` when nothing is eligible,
+    /// when `cold_after_days == 0` or while the baseline seed is not `done`.
+    pub fn pack_plan(
+        &mut self,
+        now: DateTime<Utc>,
+        cold_after_days: u32,
+    ) -> Result<Option<PackPlan>> {
+        self.flush_unlinks(now);
+        if cold_after_days == 0 {
+            return Ok(None);
         }
         let seeded =
             crate::baseline::store::meta_get(&self.conn, crate::baseline::state::SEED_STATE)?
                 .as_deref()
                 == Some("done");
         if !seeded {
-            return Ok(false);
+            return Ok(None);
         }
         let boundary = (now.date_naive() - TimeDelta::days(i64::from(cold_after_days))).to_string();
         for t in TABLES
@@ -952,153 +1113,145 @@ impl Store {
                 if self.failed_parts.get(&k).is_some_and(|at| now < *at) {
                     continue;
                 }
-                match self.pack_day(t, &day, now) {
-                    Ok(()) => {
-                        if self.failed_parts.remove(&k).is_some() {
-                            info!(table = t.name, day, "packing retried successfully");
-                        }
-                    }
-                    Err(e) if std::mem::take(&mut self.fail_next_pack) => return Err(e),
-                    Err(e) => {
-                        error!(
-                            table = t.name,
-                            day,
-                            "packing a day failed: {e:#}; skipped, retried in {} min",
-                            PART_RETRY.num_minutes()
-                        );
-                        self.failed_parts.insert(k, now + PART_RETRY);
-                    }
+                let warm = warm_parts(&self.conn, t, &day)?;
+                return Ok(Some(PackPlan {
+                    table: t,
+                    day,
+                    warm,
+                    data_dir: self.data_dir.clone(),
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Short, under the lock. Commits the cold file made by
+    /// [`prepare_pack`] if the day's warm parts are still exactly the
+    /// planned ones (else the file is discarded and the day planned again
+    /// later). A failure (of the preparation or of the commit) is logged and
+    /// recorded, the day is retried after [`PART_RETRY`]. Returns `true`
+    /// (work was done: keep stepping) unless the error is the test hook's.
+    pub fn finish_pack(
+        &mut self,
+        plan: PackPlan,
+        packed: Result<PackedFile>,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let k = plan.failure_key();
+        let res = packed.and_then(|f| {
+            if std::mem::take(&mut self.fail_next_pack) {
+                // Leaves the renamed file on disk, as a crash would.
+                return Err(anyhow::anyhow!("test hook: pack commit refused").context(HookFailure));
+            }
+            self.commit_pack(&plan, f, now)
+        });
+        match res {
+            Ok(()) => {
+                if self.failed_parts.remove(&k).is_some() {
+                    info!(
+                        table = plan.table.name,
+                        day = plan.day,
+                        "packing retried successfully"
+                    );
                 }
-                return Ok(true);
             }
-        }
-        Ok(false)
-    }
-
-    /// Test hook: the next pack stops right after renaming its cold file into
-    /// place, before the commit, and leaves it on disk (what a crash at that
-    /// point leaves); [`pack_next`](Self::pack_next) returns the error.
-    #[doc(hidden)]
-    pub fn fail_next_pack(&mut self) {
-        self.fail_next_pack = true;
-    }
-
-    /// Turns the warm parts of live (t, day) into one cold file.
-    fn pack_day(&mut self, t: &Table, day: &str, now: DateTime<Utc>) -> Result<()> {
-        let warm: Vec<String> = self
-            .conn
-            .prepare(
-                "SELECT file FROM archive_parts WHERE table_name = ? AND dataset = 'live' \
-                 AND day = ?::DATE AND NOT cold ORDER BY file",
-            )?
-            .query_map(params![t.name, day], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-        if warm.is_empty() {
-            bail!("no warm part for {} {day}", t.name);
-        }
-        let rel_dir = format!(
-            "{COLD_DIR}/{}/dataset={}/day={day}",
-            t.name,
-            dataset_dir_name("live")?
-        );
-        let dir = self.data_dir.join(&rel_dir);
-        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let mut ms = Utc::now().timestamp_millis();
-        let (rel, path) = loop {
-            let rel = format!("{rel_dir}/cold-{ms}.parquet.zst");
-            let path = self.data_dir.join(&rel);
-            if !path.exists() {
-                break (rel, path);
-            }
-            ms += 1;
-        };
-        let stem = dir.join(format!("cold-{ms}"));
-        let plain = stem.with_extension("parquet.tmp");
-        let packed = stem.with_extension("parquet.zst.tmp");
-        let verify = stem.with_extension("verify.parquet.tmp");
-        let warm_paths: Vec<PathBuf> = warm.iter().map(|f| self.data_dir.join(f)).collect();
-        let warm_refs: Vec<&Path> = warm_paths.iter().map(PathBuf::as_path).collect();
-
-        let written = (|| -> Result<u64> {
-            let list = warm_refs
-                .iter()
-                .map(|f| Ok(lit(path_str(f)?)))
-                .collect::<Result<Vec<_>>>()?
-                .join(", ");
-            let rows = self
-                .conn
-                .execute(
-                    &format!(
-                        "COPY (SELECT * FROM read_parquet([{list}], hive_partitioning = false, \
-                         union_by_name = true) ORDER BY {}) TO {} \
-                         (FORMAT parquet, COMPRESSION uncompressed)",
-                        t.order,
-                        lit(path_str(&plain)?)
-                    ),
-                    [],
-                )
-                .with_context(|| format!("merging the warm parts of {rel}"))?;
-            compress_file(&plain, &packed)?;
-            decompress_file(&packed, &verify)?;
-            let want = ledger(&self.conn, &warm_refs)?;
-            let got = ledger(&self.conn, &[verify.as_path()])?;
-            if want != got || want.0 != rows as u64 {
-                bail!(
-                    "cold file {rel} does not match its warm parts \
-                     (rows/hash {got:?} vs {want:?}, {rows} written)"
-                );
-            }
-            fs::rename(&packed, &path).with_context(|| format!("renaming {}", packed.display()))?;
-            fsync_dir(&dir);
-            Ok(want.0)
-        })();
-        for f in [&plain, &packed, &verify] {
-            let _ = fs::remove_file(f);
-        }
-        let rows = match written {
-            Ok(rows) => rows,
+            Err(e) if e.downcast_ref::<HookFailure>().is_some() => return Err(e),
             Err(e) => {
-                prune_dirs(&plain, &self.data_dir);
-                return Err(e);
+                error!(
+                    table = plan.table.name,
+                    day = plan.day,
+                    "packing a day failed: {e:#}; skipped, retried in {} min",
+                    PART_RETRY.num_minutes()
+                );
+                self.failed_parts.insert(k, now + PART_RETRY);
             }
-        };
-        if self.fail_next_pack {
-            bail!("test hook: pack commit refused");
         }
+        Ok(true)
+    }
 
-        let switched = (|| -> Result<()> {
+    fn commit_pack(&mut self, plan: &PackPlan, f: PackedFile, now: DateTime<Utc>) -> Result<()> {
+        let t = plan.table;
+        let switched = (|| -> Result<bool> {
             let tx = self.conn.transaction()?;
+            if warm_parts(&tx, t, &plan.day)? != plan.warm {
+                return Ok(false);
+            }
             {
                 let mut del = tx.prepare("DELETE FROM archive_parts WHERE file = ?")?;
-                for f in &warm {
-                    del.execute([f])?;
+                for w in &plan.warm {
+                    del.execute([w])?;
                 }
             }
             tx.execute(
                 "INSERT INTO archive_parts (table_name, dataset, day, file, rows, created_at, cold) \
                  VALUES (?, 'live', ?::DATE, ?, ?, ?, true)",
-                params![t.name, day, rel, rows, ts(now)],
+                params![t.name, plan.day, f.rel, f.rows, ts(now)],
             )?;
             refresh_view(&tx, &self.data_dir, t)?;
             tx.commit().context("committing the cold file")?;
-            Ok(())
+            Ok(true)
         })();
-        if let Err(e) = switched {
-            // Not committed: the day is still warm, the cold file must go.
-            let _ = fs::remove_file(&path);
-            prune_dirs(&path, &self.data_dir);
-            return Err(e);
+        match switched {
+            Ok(true) => {
+                info!(
+                    table = t.name,
+                    day = plan.day,
+                    parts = plan.warm.len(),
+                    rows = f.rows,
+                    "day packed into a cold file"
+                );
+                let at = now + PACK_UNLINK_GRACE;
+                self.pending_unlink
+                    .extend(plan.warm.iter().map(|w| (w.clone(), Some(at))));
+                Ok(())
+            }
+            Ok(false) | Err(_) => {
+                // Not committed: the day is still warm, the cold file must go.
+                let _ = fs::remove_file(&f.path);
+                prune_dirs(&f.path, &self.data_dir);
+                match switched {
+                    Err(e) => Err(e),
+                    _ => {
+                        info!(
+                            table = t.name,
+                            day = plan.day,
+                            "warm parts changed while packing; planned again"
+                        );
+                        Ok(())
+                    }
+                }
+            }
         }
-        info!(
-            table = t.name,
-            day,
-            parts = warm.len(),
-            rows,
-            "day packed into a cold file"
-        );
-        self.pending_unlink.extend(warm);
-        Ok(())
     }
+
+    /// Test hook: the next [`finish_pack`](Self::finish_pack) stops before
+    /// its commit and leaves the prepared cold file on disk (what a crash
+    /// after the rename leaves); it returns the error.
+    #[doc(hidden)]
+    pub fn fail_next_pack(&mut self) {
+        self.fail_next_pack = true;
+    }
+}
+
+/// Marks the test hook's error (returned, not recorded as a failure).
+#[derive(Debug)]
+struct HookFailure;
+
+impl std::fmt::Display for HookFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("test hook")
+    }
+}
+
+/// The warm parts of live (t, day), ordered.
+fn warm_parts(conn: &Connection, t: &Table, day: &str) -> Result<Vec<String>> {
+    Ok(conn
+        .prepare(
+            "SELECT file FROM archive_parts WHERE table_name = ? AND dataset = 'live' \
+             AND day = ?::DATE AND NOT cold ORDER BY file",
+        )?
+        .query_map(params![t.name, day], |r| r.get(0))?
+        .collect::<Result<_, _>>()?)
 }
 
 #[cfg(test)]
