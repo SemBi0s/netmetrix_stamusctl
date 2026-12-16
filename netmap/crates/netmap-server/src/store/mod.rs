@@ -13,8 +13,8 @@ use duckdb::{Appender, Config, Connection, OptionalExt, appender_params_from_ite
 mod archive;
 mod cold;
 pub use archive::{
-    HOST_RETENTION_DAYS, PACK_UNLINK_GRACE, PackPlan, PackedFile, Retention, dataset_dir_name,
-    is_cold_day, prepare_pack, scan_sql,
+    ColdMissing, HOST_RETENTION_DAYS, PACK_UNLINK_GRACE, PackPlan, PackedFile, Retention,
+    dataset_dir_name, is_cold_day, prepare_pack, scan_sql, scan_sql_warm, with_cold_pins,
 };
 pub use cold::{
     COLD_LEVEL, THAW_KEEP, ThawCache, ThawGuard, compress_file, decompress_file, thaw_rel,

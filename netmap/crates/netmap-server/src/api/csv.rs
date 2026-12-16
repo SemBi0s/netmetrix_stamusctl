@@ -20,6 +20,7 @@
 //! - **Deadline:** a timer interrupts the query at `export_deadline` even
 //!   when it has not written anything yet.
 
+use std::cell::RefCell;
 use std::io::{self, BufWriter, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -134,13 +135,15 @@ pub async fn export(state: &AppState, p: Params, ip: u128, f: FlowFilter) -> Res
         let _slot = slot;
         let rt_done = rt.clone();
         let why = Arc::new(AtomicU8::new(OPEN));
-        let writer = ChanWriter {
+        // Borrowed per run: a run that needs cold days unpacked fails
+        // before writing anything and runs again (`run_blocking`).
+        let writer = RefCell::new(ChanWriter {
             tx: tx.clone(),
             rt,
             chunk_timeout: limits.export_chunk_timeout,
             deadline,
             state: why.clone(),
-        };
+        });
         let chunk = limits.export_chunk.max(1);
         let before = limits.export_before_query;
         let r = pool.run_blocking(permit, &producer_cancel, move |c, d| {
@@ -150,7 +153,8 @@ pub async fn export(state: &AppState, p: Params, ip: u128, f: FlowFilter) -> Res
             if !host_known(c, &p, ip)? {
                 return Ok(None);
             }
-            let mut out = BufWriter::with_capacity(chunk, writer);
+            let mut w = writer.borrow_mut();
+            let mut out = BufWriter::with_capacity(chunk, &mut *w);
             let notice = host_flows_csv(c, d, &p, ip, &f, &mut out)?;
             Ok(Some(notice))
         });

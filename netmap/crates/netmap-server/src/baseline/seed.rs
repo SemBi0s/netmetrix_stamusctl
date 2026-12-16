@@ -59,7 +59,7 @@ use super::store::{self as bstore, meta_get, meta_set};
 use super::volume::{HISTORY, HOUR_GRACE};
 use crate::eve::FlowEv;
 use crate::net::Networks;
-use crate::store::{Store, scan_sql, ts};
+use crate::store::{Store, scan_sql_warm, ts};
 
 /// `baseline_meta`: start of the newest stored live hour at planning time
 /// (RFC 3339). Hours before it are seeded; while seeding runs, the volume
@@ -175,6 +175,11 @@ fn plan_locked(st: &mut Store, now: DateTime<Utc>) -> Result<SeedProgress> {
                UNION ALL SELECT day FROM flows WHERE dataset = 'live'
                UNION ALL SELECT day FROM archive_parts
                  WHERE dataset = 'live' AND table_name IN ('conv_1h', 'host_1h', 'flows'))
+             -- the baseline never reads cold (packed) data: a day with any
+             -- cold row is incomplete without it, so it is not seeded
+             WHERE day NOT IN (SELECT day FROM archive_parts
+                 WHERE dataset = 'live' AND cold
+                   AND table_name IN ('conv_1h', 'host_1h', 'flows'))
              ORDER BY 1",
         )?
         .query_map([], |r| r.get::<_, String>(0))?
@@ -187,7 +192,7 @@ fn plan_locked(st: &mut Store, now: DateTime<Utc>) -> Result<SeedProgress> {
         info!("no live history: baseline seeding not needed");
         return Ok(SeedProgress::Done);
     };
-    let (sql, p) = scan_sql(&tx, &dir, "host_1h", "live", last, last)?;
+    let (sql, p) = scan_sql_warm(&tx, &dir, "host_1h", "live", last, last)?;
     let newest: Option<i64> = tx.query_row(
         &format!("SELECT epoch(max(bucket))::BIGINT FROM ({sql}) AS s"),
         duckdb::params_from_iter(p),
@@ -302,14 +307,14 @@ fn read_day(
 ) -> Result<Day> {
     // One read transaction: the archive part list and the rows agree.
     let tx = conn.transaction()?;
-    let (flows_sql, flows_p) = scan_sql(&tx, dir, "flows", "live", day, day)?;
+    let (flows_sql, flows_p) = scan_sql_warm(&tx, dir, "flows", "live", day, day)?;
     let raw_rows: i64 = tx.query_row(
         &format!("SELECT count(*) FROM ({flows_sql}) AS s"),
         duckdb::params_from_iter(flows_p.iter().cloned()),
         |r| r.get(0),
     )?;
     let raw = raw_rows > 0;
-    let (conv_sql, conv_p) = scan_sql(&tx, dir, "conv_1h", "live", day, day)?;
+    let (conv_sql, conv_p) = scan_sql_warm(&tx, dir, "conv_1h", "live", day, day)?;
     // The fields `observe_flow` reads, with the first and last time seen.
     let (sql, p) = if raw {
         (
@@ -364,7 +369,7 @@ fn read_day(
     }
     drop(st);
 
-    let (host_sql, host_p) = scan_sql(&tx, dir, "host_1h", "live", day, day)?;
+    let (host_sql, host_p) = scan_sql_warm(&tx, dir, "host_1h", "live", day, day)?;
     let mut hours = BTreeSet::new();
     let mut st = tx.prepare(&format!(
         "SELECT DISTINCT epoch(bucket)::BIGINT FROM ({host_sql}) AS s WHERE flows_out > 0"
