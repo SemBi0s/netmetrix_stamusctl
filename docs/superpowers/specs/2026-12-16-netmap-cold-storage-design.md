@@ -41,7 +41,7 @@ metadata.
 1. A live day whose UTC date is older than `NETMAP_COLD_AFTER_DAYS` (default
    7) days is packed: per (table, dataset=live, day), all its parts are merged
    into one uncompressed Parquet and that file is compressed with zstd level
-   19 to `data_dir/cold/<table>/dataset=<dir>/day=YYYY-MM-DD.parquet.zst`.
+   19 to `data_dir/cold/<table>/dataset=<dir>/day=YYYY-MM-DD/cold-<unix_ms>.parquet.zst`.
    The warm parts are removed only after the cold file is written, fsynced,
    verified (decompressed and its row count checked against the warm parts),
    and the switch is committed.
@@ -120,15 +120,15 @@ metadata.
 ## Settled after the builder check (Claude's calls, correct if wrong)
 
 1. **Unpacking runs outside the store lock and outside the query's read
-   transaction.** Query paths first ask a thaw manager for the cold
-   (table, day) files their range needs (read from `archive_parts` with a
-   plain read), get back a guard that pins those unpacked copies, then open
-   their transaction and call `scan_sql` as today. Inside the transaction
-   `scan_sql` resolves cold rows to their unpacked path; if a row is cold but
-   not pinned (a day was packed in between), the query is retried once from
-   the thaw step. Unpacking is single-flight per (table, day): concurrent
-   requests for the same file wait for the one unpack. Days of one request
-   are unpacked one after another (no parallel decompress).
+   transaction.** `scan_sql` never unpacks. For API queries it resolves a cold
+   row to its unpacked copy only if that copy is pinned; otherwise it fails
+   with a typed "cold files needed" error listing them. The reader pool
+   catches that error, unpacks and pins the listed files (no transaction
+   open), and runs the query again; a bounded number of rounds (one per
+   archived table at most). Pins are released when the request ends. If a
+   day is packed between two rounds, the next round simply lists it.
+   Unpacking is single-flight: one unpack at a time, and a file already
+   unpacked is reused. Days are unpacked one after another.
 2. **"Cold" means the day's `archive_parts` rows are cold**, never a date
    comparison. The volume check and the seeder call a variant that never
    unpacks: cold rows are treated as absent. The volume check marks an hour
@@ -145,8 +145,10 @@ metadata.
    `now - cold_after_days` (from health). It only shows while loading, so a
    fast cached answer simply never shows it. No server signal.
 7. **Upgrade:** `archive_parts` gets `ALTER TABLE ... ADD COLUMN IF NOT
-   EXISTS cold_file VARCHAR` (the existing additive-migration pattern in
-   `schema.sql`). Existing old days become cold one (table, day) per
+   EXISTS cold BOOLEAN DEFAULT false` (the existing additive-migration
+   pattern in `schema.sql`); a cold row's `file` is the cold file path. A
+   (table, day) can hold several cold files (late events archived after a
+   day was packed are packed again as an extra cold file). Existing old days become cold one (table, day) per
    maintenance step, like archiving. `archive::startup` extends its orphan
    rule: unlisted `cold/` files and `*.tmp` are removed, `thaw/` is emptied.
 8. **Retention vs. a pinned unpacked copy:** retention unlists the day at
