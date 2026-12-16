@@ -12,7 +12,7 @@ use duckdb::{Appender, Config, Connection, OptionalExt, appender_params_from_ite
 
 mod archive;
 mod cold;
-pub use archive::{HOST_RETENTION_DAYS, Retention, dataset_dir_name, scan_sql};
+pub use archive::{HOST_RETENTION_DAYS, Retention, dataset_dir_name, is_cold_day, scan_sql};
 pub use cold::{
     COLD_LEVEL, THAW_KEEP, ThawCache, ThawGuard, compress_file, decompress_file, thaw_rel,
 };
@@ -63,6 +63,8 @@ pub struct Store {
         std::collections::HashMap<(String, String, String), chrono::DateTime<chrono::Utc>>,
     /// Test hook: the next `write_batch` fails just before its commit.
     fail_next_commit: bool,
+    /// Test hook: the next pack stops before its commit (see `archive`).
+    fail_next_pack: bool,
 }
 
 impl Store {
@@ -98,6 +100,7 @@ impl Store {
             pending_unlink: Vec::new(),
             failed_parts: std::collections::HashMap::new(),
             fail_next_commit: false,
+            fail_next_pack: false,
         })
     }
 

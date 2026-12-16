@@ -52,6 +52,7 @@ use duckdb::types::Value;
 use duckdb::{Connection, params};
 use tracing::{error, info};
 
+use super::cold::{ThawCache, compress_file, decompress_file};
 use super::{Store, ts};
 
 /// Live data stays hot until this long after the end of its UTC day.
@@ -62,6 +63,13 @@ const REPLAY_IDLE: TimeDelta = TimeDelta::minutes(10);
 pub const PART_RETRY: TimeDelta = TimeDelta::minutes(10);
 /// `hosts` / `host_names` rows unseen for this many days are dropped.
 pub const HOST_RETENTION_DAYS: i64 = 365;
+
+/// Cold files live under `data_dir/cold/` (see [`Store::pack_next`]).
+const COLD_DIR: &str = "cold";
+const COLD_PREFIX: &str = "cold/";
+/// `failed_parts` key prefix of a failed pack (distinct from the archive
+/// step's `(table, dataset, day)` keys).
+const PACK_KEY: &str = "pack:";
 
 /// Longest encoded directory name before it is shortened with a hash.
 const MAX_DIR_NAME: usize = 200;
@@ -324,8 +332,9 @@ fn table(name: &str) -> Result<&'static Table> {
 /// For ad-hoc and health use: it lists every part, so API queries use
 /// [`scan_sql`] instead.
 fn refresh_view(conn: &Connection, data_dir: &Path, t: &Table) -> Result<()> {
-    let mut st =
-        conn.prepare("SELECT file FROM archive_parts WHERE table_name = ? ORDER BY file")?;
+    let mut st = conn.prepare(
+        "SELECT file FROM archive_parts WHERE table_name = ? AND NOT cold ORDER BY file",
+    )?;
     let files: Vec<String> = st
         .query_map([t.name], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
@@ -351,6 +360,8 @@ fn refresh_view(conn: &Connection, data_dir: &Path, t: &Table) -> Result<()> {
 /// - Run the `archive_parts` read and the query in **one read transaction**
 ///   on the same connection: a part committed in between would otherwise
 ///   leave its rows neither hot (deleted) nor listed (not yet read).
+/// - Cold rows (packed days, see [`Store::pack_next`]) are not listed yet:
+///   only warm parts and the hot table are read.
 /// - Always also bound `ts`/`bucket` in the outer query; IP filters cannot
 ///   use Parquet statistics (IPs are stored as `_hi`/`_lo` and rebuilt), so
 ///   a query on a host must carry a day/time bound to stay cheap.
@@ -367,7 +378,7 @@ pub fn scan_sql(
     let files: Vec<String> = conn
         .prepare(
             "SELECT file FROM archive_parts WHERE table_name = ? AND dataset = ? \
-             AND day BETWEEN ?::DATE AND ?::DATE ORDER BY file",
+             AND day BETWEEN ?::DATE AND ?::DATE AND NOT cold ORDER BY file",
         )?
         .query_map(params![t.name, dataset, from, to], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
@@ -430,7 +441,29 @@ pub(super) fn startup(conn: &Connection, data_dir: &Path) -> Result<()> {
                 prune_dirs(&f, data_dir);
             }
         }
+        // Cold files: an unlisted one is a pack that never committed (the
+        // day is still warm).
+        for f in files_under(&data_dir.join(COLD_DIR).join(t.name)) {
+            let name = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let rel = f
+                .strip_prefix(data_dir)
+                .ok()
+                .and_then(|r| r.to_str())
+                .map(str::to_owned);
+            let orphan = name.ends_with(".tmp")
+                || (name.starts_with("cold-")
+                    && name.ends_with(".parquet.zst")
+                    && !rel.is_some_and(|r| listed.contains(&r)));
+            if orphan {
+                tracing::warn!(file = %f.display(), "removing unfinished cold file");
+                fs::remove_file(&f).with_context(|| format!("removing {}", f.display()))?;
+                prune_dirs(&f, data_dir);
+            }
+        }
     }
+    ThawCache::for_dir(data_dir)
+        .clear_all()
+        .context("emptying the unpacked copies")?;
     for rel in &listed {
         if !data_dir.join(rel).is_file() {
             tracing::warn!(file = %rel, "archived part missing on disk; forgetting it");
@@ -467,6 +500,7 @@ fn prune_dirs(file: &Path, data_dir: &Path) {
 }
 
 fn remove_parts(data_dir: &Path, files: &[String]) {
+    forget_thawed(data_dir, files);
     for rel in files {
         let p = data_dir.join(rel);
         if let Err(e) = fs::remove_file(&p)
@@ -476,6 +510,21 @@ fn remove_parts(data_dir: &Path, files: &[String]) {
             tracing::warn!(file = %p.display(), error = %e, "could not remove archive part");
         }
         prune_dirs(&p, data_dir);
+    }
+}
+
+/// The cold files among `files` are going away: drops their unpacked copies
+/// now if unpinned, else at their last unpin.
+fn forget_thawed(data_dir: &Path, files: &[String]) {
+    let mut cold = files
+        .iter()
+        .filter(|f| f.starts_with(COLD_PREFIX))
+        .peekable();
+    if cold.peek().is_some() {
+        let cache = ThawCache::for_dir(data_dir);
+        for rel in cold {
+            cache.forget(rel);
+        }
     }
 }
 
@@ -665,6 +714,7 @@ impl Store {
             )?;
             refresh_view(&tx, &self.data_dir, t)?;
             tx.commit().context("committing retention")?;
+            forget_thawed(&self.data_dir, &files);
             self.pending_unlink.extend(files);
         }
 
@@ -724,6 +774,7 @@ impl Store {
         tx.execute("DELETE FROM datasets WHERE id = ?", [id])?;
         refresh_all(&tx, &self.data_dir)?;
         tx.commit().context("committing dataset deletion")?;
+        forget_thawed(&self.data_dir, &files);
         self.pending_unlink.extend(files);
         Ok(())
     }
@@ -816,6 +867,236 @@ impl Store {
             let _ = fs::remove_file(&path);
             return Err(e);
         }
+        Ok(())
+    }
+}
+
+/// True if `(table, dataset, day)` has a cold file in `archive_parts` (it may
+/// also have warm parts: late rows archived after the day was packed).
+pub fn is_cold_day(conn: &Connection, table: &str, dataset: &str, day: NaiveDate) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT count(*) > 0 FROM archive_parts WHERE table_name = ? AND dataset = ? \
+         AND day = ?::DATE AND cold",
+        params![table, dataset, day.to_string()],
+        |r| r.get(0),
+    )?)
+}
+
+/// `count(*)` and order-independent content hash of Parquet files.
+fn ledger(conn: &Connection, files: &[&Path]) -> Result<(u64, u64)> {
+    let list = files
+        .iter()
+        .map(|f| Ok(lit(path_str(f)?)))
+        .collect::<Result<Vec<_>>>()?
+        .join(", ");
+    Ok(conn.query_row(
+        &format!(
+            "SELECT count(*)::UBIGINT, coalesce(bit_xor(hash(p)), 0)::UBIGINT FROM \
+             read_parquet([{list}], hive_partitioning = false, union_by_name = true) p"
+        ),
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?)
+}
+
+/// Packing (design `2026-12-16-netmap-cold-storage`): the warm parts of one
+/// live (table, day) older than the cold boundary become one cold file,
+/// `cold/<table>/dataset=live/day=D/cold-<ms>.parquet.zst` (the parts merged
+/// as one uncompressed Parquet, wrapped in zstd, see `store/cold.rs`).
+///
+/// **Crash safety.** Every intermediate file is a `*.tmp`; the cold file is
+/// renamed into place, fsynced, and only then one transaction swaps the warm
+/// rows of `archive_parts` for the cold row. A crash before the commit leaves
+/// an unlisted cold file (removed at the next open) and a fully warm day;
+/// after it, warm parts left on disk are unlisted (removed likewise).
+impl Store {
+    /// Packs at most one (table, `live`, day) of a Raw or Hour table whose
+    /// day is older than `today(now) - cold_after_days` and has warm parts.
+    /// Returns `false` when nothing is eligible: `cold_after_days == 0`, the
+    /// baseline seed not `done`, or no such day (failed days still waiting
+    /// for their retry are skipped). A failure is logged and recorded like a
+    /// failed archive part (retried after [`PART_RETRY`]) and counts as work
+    /// done. Performs the unlinks deferred by earlier calls first.
+    pub fn pack_next(&mut self, now: DateTime<Utc>, cold_after_days: u32) -> Result<bool> {
+        self.flush_unlinks();
+        if cold_after_days == 0 {
+            return Ok(false);
+        }
+        let seeded =
+            crate::baseline::store::meta_get(&self.conn, crate::baseline::state::SEED_STATE)?
+                .as_deref()
+                == Some("done");
+        if !seeded {
+            return Ok(false);
+        }
+        let boundary = (now.date_naive() - TimeDelta::days(i64::from(cold_after_days))).to_string();
+        for t in TABLES
+            .iter()
+            .filter(|t| matches!(t.kind, Kind::Raw | Kind::Hour))
+        {
+            let days: Vec<String> = self
+                .conn
+                .prepare(
+                    "SELECT DISTINCT day::VARCHAR AS d FROM archive_parts \
+                     WHERE table_name = ? AND dataset = 'live' AND NOT cold \
+                     AND day < ?::DATE ORDER BY d",
+                )?
+                .query_map(params![t.name, boundary], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for day in days {
+                let k = (
+                    format!("{PACK_KEY}{}", t.name),
+                    "live".to_owned(),
+                    day.clone(),
+                );
+                if self.failed_parts.get(&k).is_some_and(|at| now < *at) {
+                    continue;
+                }
+                match self.pack_day(t, &day, now) {
+                    Ok(()) => {
+                        if self.failed_parts.remove(&k).is_some() {
+                            info!(table = t.name, day, "packing retried successfully");
+                        }
+                    }
+                    Err(e) if std::mem::take(&mut self.fail_next_pack) => return Err(e),
+                    Err(e) => {
+                        error!(
+                            table = t.name,
+                            day,
+                            "packing a day failed: {e:#}; skipped, retried in {} min",
+                            PART_RETRY.num_minutes()
+                        );
+                        self.failed_parts.insert(k, now + PART_RETRY);
+                    }
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Test hook: the next pack stops right after renaming its cold file into
+    /// place, before the commit, and leaves it on disk (what a crash at that
+    /// point leaves); [`pack_next`](Self::pack_next) returns the error.
+    #[doc(hidden)]
+    pub fn fail_next_pack(&mut self) {
+        self.fail_next_pack = true;
+    }
+
+    /// Turns the warm parts of live (t, day) into one cold file.
+    fn pack_day(&mut self, t: &Table, day: &str, now: DateTime<Utc>) -> Result<()> {
+        let warm: Vec<String> = self
+            .conn
+            .prepare(
+                "SELECT file FROM archive_parts WHERE table_name = ? AND dataset = 'live' \
+                 AND day = ?::DATE AND NOT cold ORDER BY file",
+            )?
+            .query_map(params![t.name, day], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        if warm.is_empty() {
+            bail!("no warm part for {} {day}", t.name);
+        }
+        let rel_dir = format!(
+            "{COLD_DIR}/{}/dataset={}/day={day}",
+            t.name,
+            dataset_dir_name("live")?
+        );
+        let dir = self.data_dir.join(&rel_dir);
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let mut ms = Utc::now().timestamp_millis();
+        let (rel, path) = loop {
+            let rel = format!("{rel_dir}/cold-{ms}.parquet.zst");
+            let path = self.data_dir.join(&rel);
+            if !path.exists() {
+                break (rel, path);
+            }
+            ms += 1;
+        };
+        let stem = dir.join(format!("cold-{ms}"));
+        let plain = stem.with_extension("parquet.tmp");
+        let packed = stem.with_extension("parquet.zst.tmp");
+        let verify = stem.with_extension("verify.parquet.tmp");
+        let warm_paths: Vec<PathBuf> = warm.iter().map(|f| self.data_dir.join(f)).collect();
+        let warm_refs: Vec<&Path> = warm_paths.iter().map(PathBuf::as_path).collect();
+
+        let written = (|| -> Result<u64> {
+            let list = warm_refs
+                .iter()
+                .map(|f| Ok(lit(path_str(f)?)))
+                .collect::<Result<Vec<_>>>()?
+                .join(", ");
+            let rows = self
+                .conn
+                .execute(
+                    &format!(
+                        "COPY (SELECT * FROM read_parquet([{list}], hive_partitioning = false, \
+                         union_by_name = true) ORDER BY {}) TO {} \
+                         (FORMAT parquet, COMPRESSION uncompressed)",
+                        t.order,
+                        lit(path_str(&plain)?)
+                    ),
+                    [],
+                )
+                .with_context(|| format!("merging the warm parts of {rel}"))?;
+            compress_file(&plain, &packed)?;
+            decompress_file(&packed, &verify)?;
+            let want = ledger(&self.conn, &warm_refs)?;
+            let got = ledger(&self.conn, &[verify.as_path()])?;
+            if want != got || want.0 != rows as u64 {
+                bail!(
+                    "cold file {rel} does not match its warm parts \
+                     (rows/hash {got:?} vs {want:?}, {rows} written)"
+                );
+            }
+            fs::rename(&packed, &path).with_context(|| format!("renaming {}", packed.display()))?;
+            fsync_dir(&dir);
+            Ok(want.0)
+        })();
+        for f in [&plain, &packed, &verify] {
+            let _ = fs::remove_file(f);
+        }
+        let rows = match written {
+            Ok(rows) => rows,
+            Err(e) => {
+                prune_dirs(&plain, &self.data_dir);
+                return Err(e);
+            }
+        };
+        if self.fail_next_pack {
+            bail!("test hook: pack commit refused");
+        }
+
+        let switched = (|| -> Result<()> {
+            let tx = self.conn.transaction()?;
+            {
+                let mut del = tx.prepare("DELETE FROM archive_parts WHERE file = ?")?;
+                for f in &warm {
+                    del.execute([f])?;
+                }
+            }
+            tx.execute(
+                "INSERT INTO archive_parts (table_name, dataset, day, file, rows, created_at, cold) \
+                 VALUES (?, 'live', ?::DATE, ?, ?, ?, true)",
+                params![t.name, day, rel, rows, ts(now)],
+            )?;
+            refresh_view(&tx, &self.data_dir, t)?;
+            tx.commit().context("committing the cold file")?;
+            Ok(())
+        })();
+        if let Err(e) = switched {
+            // Not committed: the day is still warm, the cold file must go.
+            let _ = fs::remove_file(&path);
+            prune_dirs(&path, &self.data_dir);
+            return Err(e);
+        }
+        info!(
+            table = t.name,
+            day,
+            parts = warm.len(),
+            rows,
+            "day packed into a cold file"
+        );
+        self.pending_unlink.extend(warm);
         Ok(())
     }
 }

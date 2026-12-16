@@ -207,6 +207,9 @@ CREATE TABLE IF NOT EXISTS archive_parts (
     rows       UBIGINT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL
 );
+-- `cold`: `file` is a zstd-wrapped day (`cold/…/cold-<ms>.parquet.zst`,
+-- see store/cold.rs), not a Parquet part; views and warm reads skip it.
+ALTER TABLE archive_parts ADD COLUMN IF NOT EXISTS cold BOOLEAN DEFAULT false;
 
 CREATE TABLE IF NOT EXISTS ingest_state (
     path       VARCHAR PRIMARY KEY,
