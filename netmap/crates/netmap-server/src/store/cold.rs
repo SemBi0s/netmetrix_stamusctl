@@ -79,6 +79,19 @@ pub struct ThawCache {
     unpack: Mutex<()>,
     #[cfg(test)]
     unpacks: std::sync::atomic::AtomicUsize,
+    /// Test hook run in the slow path of `pin_one` (see there).
+    #[cfg(test)]
+    hook: Mutex<Option<Hook>>,
+}
+
+#[cfg(test)]
+struct Hook(Box<dyn Fn() + Send>);
+
+#[cfg(test)]
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hook")
+    }
 }
 
 type Registry = Mutex<HashMap<PathBuf, Weak<ThawCache>>>;
@@ -106,6 +119,8 @@ impl ThawCache {
             unpack: Mutex::new(()),
             #[cfg(test)]
             unpacks: Default::default(),
+            #[cfg(test)]
+            hook: Mutex::new(None),
         });
         reg.insert(key, Arc::downgrade(&c));
         c
@@ -129,20 +144,23 @@ impl ThawCache {
     fn pin_one(&self, cold_rel: &str) -> Result<()> {
         let thaw = self.data_dir.join(thaw_rel(cold_rel)?);
         let _one = lock(&self.unpack);
+        // An existing entry keeps its pins/doomed even if its copy vanished:
+        // older guards still count, the copy is just unpacked again below.
+        let bump = |map: &mut HashMap<String, Entry>| {
+            map.entry(cold_rel.to_string())
+                .or_insert(Entry {
+                    pins: 0,
+                    last_used: Instant::now(),
+                    doomed: false,
+                })
+                .pins += 1;
+        };
         {
             let mut map = lock(&self.entries);
             if thaw.is_file() {
-                map.entry(cold_rel.to_string())
-                    .or_insert(Entry {
-                        pins: 0,
-                        last_used: Instant::now(),
-                        doomed: false,
-                    })
-                    .pins += 1;
+                bump(&mut map);
                 return Ok(());
             }
-            // A stale entry without a file (removed externally) is reset.
-            map.remove(cold_rel);
         }
         if let Some(dir) = thaw.parent() {
             fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -150,8 +168,15 @@ impl ThawCache {
         let mut tmp_name = thaw.as_os_str().to_owned();
         tmp_name.push(".tmp");
         let tmp = PathBuf::from(tmp_name);
-        let res = decompress_file(&self.data_dir.join(cold_rel), &tmp)
-            .and_then(|()| fs::rename(&tmp, &thaw).context("renaming unpacked copy"));
+        let res = decompress_file(&self.data_dir.join(cold_rel), &tmp);
+        #[cfg(test)]
+        if let Some(h) = lock(&self.hook).as_ref() {
+            (h.0)();
+        }
+        // Rename and pin under the entries lock: a concurrent `forget` runs
+        // either before (nothing to delete) or after (pinned: doomed).
+        let mut map = lock(&self.entries);
+        let res = res.and_then(|()| fs::rename(&tmp, &thaw).context("renaming unpacked copy"));
         if let Err(e) = res {
             let _ = fs::remove_file(&tmp);
             self.prune(&thaw);
@@ -160,14 +185,7 @@ impl ThawCache {
         #[cfg(test)]
         self.unpacks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        lock(&self.entries).insert(
-            cold_rel.to_string(),
-            Entry {
-                pins: 1,
-                last_used: Instant::now(),
-                doomed: false,
-            },
-        );
+        bump(&mut map);
         Ok(())
     }
 
@@ -392,6 +410,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         put_cold(dir.path(), REL, b"ok");
         let missing = "cold/flows/dataset=live/day=2026-12-03/cold-9.parquet.zst";
+        // Exists but is not zstd: the .tmp is created before decoding fails.
+        let bad = dir.path().join(missing);
+        fs::create_dir_all(bad.parent().unwrap()).unwrap();
+        fs::write(&bad, b"this is not zstd data").unwrap();
         let cache = ThawCache::for_dir(dir.path());
         let err = cache
             .pin(&[REL.to_string(), missing.to_string()])
@@ -401,6 +423,8 @@ mod tests {
         assert!(!cache.is_pinned(missing));
         let tmp = thaw_path(dir.path(), missing).with_extension("parquet.tmp");
         assert!(!tmp.exists());
+        let day = dir.path().join("thaw/flows/dataset=live/day=2026-12-03");
+        assert!(!day.exists(), "no leftover dir/tmp");
     }
 
     #[test]
@@ -425,6 +449,39 @@ mod tests {
             assert_eq!(h.join().unwrap(), data);
         }
         assert_eq!(cache.unpacks.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn forget_during_unpack_keeps_pinned_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        put_cold(dir.path(), REL, b"data");
+        let cache = ThawCache::for_dir(dir.path());
+        let c2 = Arc::clone(&cache);
+        *lock(&cache.hook) = Some(Hook(Box::new(move || c2.forget(REL))));
+        let g = cache.pin(&[REL.to_string()]).unwrap();
+        *lock(&cache.hook) = None;
+        assert!(cache.is_pinned(REL));
+        assert!(
+            thaw_path(dir.path(), REL).is_file(),
+            "pinned copy must exist"
+        );
+        drop(g);
+    }
+
+    #[test]
+    fn stale_entry_keeps_pin_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        put_cold(dir.path(), REL, b"data");
+        let cache = ThawCache::for_dir(dir.path());
+        let rels = vec![REL.to_string()];
+        let g1 = cache.pin(&rels).unwrap();
+        fs::remove_file(thaw_path(dir.path(), REL)).unwrap();
+        let g2 = cache.pin(&rels).unwrap();
+        assert!(thaw_path(dir.path(), REL).is_file());
+        drop(g1);
+        assert!(cache.is_pinned(REL), "g2 still holds a pin");
+        drop(g2);
+        assert!(!cache.is_pinned(REL));
     }
 
     #[test]
