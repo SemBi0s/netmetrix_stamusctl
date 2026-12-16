@@ -657,3 +657,49 @@ fn seed_boundary_never_lies_in_the_future() {
         0
     );
 }
+
+/// A successful TCP flow logged server-first (Suricata picked it up
+/// midstream): `server:sport -> client:cport`, the client's packets counted
+/// as "to client".
+fn reply_first(server: &str, sport: u16, client: &str, cport: u16, ts: DateTime<Utc>) -> FlowEv {
+    FlowEv {
+        src_port: Some(sport),
+        pkts_ts: 26,
+        pkts_tc: 41,
+        ..flow("live", server, client, cport, true, ts, 5000)
+    }
+}
+
+#[test]
+fn seed_turns_replies_logged_first_around() {
+    let now = Utc::now();
+    let t = today() - Duration::days(1) + Duration::hours(3);
+    // Raw flows, then rollups only (raw rows past retention).
+    for raw in [true, false] {
+        let mut r = Rig::new();
+        r.history(today(), 2);
+        r.write(vec![reply_first(WEB, 443, A, 37232, t)]);
+        if !raw {
+            r.conn().execute("DELETE FROM flows", []).unwrap();
+        }
+        r.seed(now);
+        assert!(r.seen(A, "service", "tcp/37232").is_none(), "raw={raw}");
+        assert!(r.seen(A, "internet_in", "").is_none(), "raw={raw}");
+        assert!(r.seen(WEB, "service", "tcp/443").is_none(), "raw={raw}");
+        assert_eq!(
+            r.seen(A, "dst_port", "tcp/443").as_deref(),
+            Some("learned"),
+            "raw={raw}"
+        );
+    }
+}
+
+#[test]
+fn live_reply_logged_first_does_not_alert() {
+    let now = Utc::now();
+    let mut r = Rig::new();
+    r.history(today(), 4);
+    r.seed(now);
+    r.observe(vec![reply_first(WEB, 443, A, 37232, now)], now);
+    assert_eq!(r.alert_kinds(), Vec::<String>::new());
+}
