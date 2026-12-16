@@ -53,7 +53,7 @@ use duckdb::{Connection, params};
 use netmap_types::BaselineSettings;
 use tracing::{error, info};
 
-use super::rules::{ObsKind, observe_flow, port_key};
+use super::rules::{ObsKind, is_reversed, observe_flow, port_key};
 use super::state::{BaselineDelta, MAX_FUTURE, MAX_LEARNING_HOURS, Origin, SEED_STATE, SeenRow};
 use super::store::{self as bstore, meta_get, meta_set};
 use super::volume::{HISTORY, HOUR_GRACE};
@@ -310,26 +310,36 @@ fn read_day(
     )?;
     let raw = raw_rows > 0;
     let (conv_sql, conv_p) = scan_sql(&tx, dir, "conv_1h", "live", day, day)?;
-    // The fields `observe_flow` reads, with the first and last time seen.
+    // The fields `observe_flow` reads, with the first and last time seen,
+    // and whether the flows were successful as logged (`fwd`) or once turned
+    // around (`rev`, for a flow logged server-first: `is_reversed`). Raw
+    // flows keep the source port only when it is below the destination
+    // port, so client ephemeral ports do not split the groups; rollups keep
+    // it only when it is a service port, and count as successful.
     let (sql, p) = if raw {
         (
             format!(
-                "SELECT src_ip, dst_ip, proto, dst_port, app_proto,
-                        epoch_us(min(ts_end)), epoch_us(max(ts_end))
-                 FROM ({flows_sql}) AS s
-                 WHERE CASE WHEN lower(proto) = 'tcp' THEN pkts_ts >= 3 AND pkts_tc >= 2
-                            ELSE pkts_tc >= 1 END
-                 GROUP BY src_ip, dst_ip, proto, dst_port, app_proto"
+                "SELECT src_ip, dst_ip, proto, sport, dst_port, app_proto,
+                        epoch_us(min(ts_end)), epoch_us(max(ts_end)), bool_or(fwd), bool_or(rev)
+                 FROM (SELECT *,
+                              CASE WHEN src_port < dst_port THEN src_port END AS sport,
+                              CASE WHEN lower(proto) = 'tcp' THEN pkts_ts >= 3 AND pkts_tc >= 2
+                                   ELSE pkts_tc >= 1 END AS fwd,
+                              CASE WHEN lower(proto) = 'tcp' THEN pkts_tc >= 3 AND pkts_ts >= 2
+                                   ELSE pkts_ts >= 1 END AS rev
+                       FROM ({flows_sql}) AS f) AS s
+                 WHERE fwd OR rev
+                 GROUP BY src_ip, dst_ip, proto, sport, dst_port, app_proto"
             ),
             flows_p,
         )
     } else {
         (
             format!(
-                "SELECT src_ip, dst_ip, proto, dst_port, app_proto,
-                        epoch_us(min(bucket)), epoch_us(max(bucket))
+                "SELECT src_ip, dst_ip, proto, src_port, dst_port, app_proto,
+                        epoch_us(min(bucket)), epoch_us(max(bucket)), true, true
                  FROM ({conv_sql}) AS s
-                 GROUP BY src_ip, dst_ip, proto, dst_port, app_proto"
+                 GROUP BY src_ip, dst_ip, proto, src_port, dst_port, app_proto"
             ),
             conv_p.clone(),
         )
@@ -338,13 +348,18 @@ fn read_day(
     let mut st = tx.prepare(&sql)?;
     let rows = st.query_map(duckdb::params_from_iter(p), |r| {
         Ok((
-            r.get::<_, u128>(0)?,
-            r.get::<_, u128>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, Option<u16>>(3)?,
-            r.get::<_, Option<String>>(4)?,
-            r.get::<_, i64>(5)?,
+            (
+                r.get::<_, u128>(0)?,
+                r.get::<_, u128>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<u16>>(3)?,
+                r.get::<_, Option<u16>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ),
             r.get::<_, i64>(6)?,
+            r.get::<_, i64>(7)?,
+            r.get::<_, bool>(8)?,
+            r.get::<_, bool>(9)?,
         ))
     })?;
     let us = |v: i64| {
@@ -353,8 +368,18 @@ fn read_day(
             .min(now)
     };
     for r in rows {
-        let (src, dst, proto, dst_port, app_proto, first, last) = r?;
-        let f = successful_flow(src, dst, proto, dst_port, app_proto, us(last));
+        let ((src, dst, proto, src_port, dst_port, app_proto), first, last, fwd, rev) = r?;
+        let mut f = successful_flow(src, dst, proto, dst_port, app_proto, us(last));
+        f.src_port = src_port;
+        if is_reversed(&f) {
+            if !rev {
+                continue;
+            }
+            // Successful once turned around: as logged, 2 out and 3 back.
+            (f.pkts_ts, f.pkts_tc) = (2, 3);
+        } else if !fwd {
+            continue;
+        }
         let (first, last) = (us(first), us(last));
         for o in observe_flow(&f, nets).0 {
             let e = seen.entry((o.host, o.kind, o.key)).or_insert((first, last));
