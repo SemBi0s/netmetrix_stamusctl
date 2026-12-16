@@ -172,6 +172,32 @@ No nmxstamusctl template key is needed: the defaults above suit a sensor, and
 the Paramètres page changes them per installation. To set other defaults
 outside the UI, add `NETMAP_BASELINE_*` variables to the container.
 
+## Cold storage
+
+Live archive days older than `NETMAP_COLD_AFTER_DAYS` (default `7`) are
+packed by the maintenance task, a few table-days per minute: the day's
+Parquet parts of each raw and hour table are merged into one file, wrapped
+in zstd and stored under `<data_dir>/cold/`. `0` disables packing; `1` to
+`6` is refused at startup (the baseline reads the last 7 days). Replays and
+minute rollups are never packed.
+
+A cold day stays readable. An API query that reaches it unpacks the files
+it needs into `<data_dir>/thaw/` (the first answer waits for it; the UI
+says so) and reuses them afterwards. These unpacked copies are temporary
+and uncompressed: each is deleted one hour after its last use, and while
+present they can take more room than the same days did when warm. Leave
+room for them when sizing the volume. Setting `NETMAP_COLD_AFTER_DAYS=0`
+later stops new packing only: the days already packed stay cold, readable
+the same way; they are not unpacked back.
+
+`GET /netmap/api/health` reports `cold_bytes` (size of the cold files),
+`thaw_bytes` (size of the unpacked copies in `thaw/`) and `cold_after_days`
+(the configured value, `0` when packing is off).
+
+The saving is modest: about 10 % of the archive on the measured traffic.
+Most of the flow columns (flow IDs, community IDs) are hashes, which no
+compressor shrinks.
+
 ## Build
 
 Rust is pinned by `rust-toolchain.toml` (1.100, with the

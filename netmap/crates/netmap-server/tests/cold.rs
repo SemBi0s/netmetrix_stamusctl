@@ -25,8 +25,8 @@ use netmap_server::query::ports::{self, PortSide};
 use netmap_server::query::{Params, QueryError};
 use netmap_server::rollup::Aggregator;
 use netmap_server::store::{
-    Batch, Checkpoint, PACK_UNLINK_GRACE, Retention, Store, StoreConfig, ThawCache, is_cold_day,
-    prepare_pack, thaw_rel,
+    Batch, Checkpoint, PACK_UNLINK_GRACE, PART_RETRY, Retention, Store, StoreConfig, THAW_KEEP,
+    ThawCache, is_cold_day, prepare_pack, thaw_rel,
 };
 use tempfile::TempDir;
 
@@ -237,13 +237,13 @@ fn sql_list(dir: &Path, files: &[String]) -> String {
         .join(", ")
 }
 
-/// `count(*)` and `bit_xor(hash(row))` of the raw Parquet columns.
-fn ledger(s: &Store, abs_list: &str) -> (i64, u64) {
+/// `count(*)` and `sum(hash(row))` of the raw Parquet columns.
+fn ledger(s: &Store, abs_list: &str) -> (i64, i128) {
     s.reader()
         .unwrap()
         .query_row(
             &format!(
-                "SELECT count(*), coalesce(bit_xor(hash(p)), 0) FROM \
+                "SELECT count(*), coalesce(sum(hash(p)::HUGEINT), 0)::HUGEINT FROM \
                  read_parquet([{abs_list}], hive_partitioning = false) p"
             ),
             [],
@@ -545,7 +545,7 @@ fn prepare_runs_without_the_store_and_a_changed_day_is_discarded() {
     let plan = s.pack_plan(now(), 7).unwrap().unwrap();
     assert_eq!((plan.table(), plan.day()), ("flows", D9));
     let reader = s.reader().unwrap();
-    let packed = prepare_pack(&reader, &plan);
+    let packed = prepare_pack(&reader, &plan, &|| false);
     assert!(packed.is_ok());
     // A late part for the day lands meanwhile: the prepared file no longer
     // covers every warm row, so it is discarded.
@@ -563,7 +563,7 @@ fn prepare_runs_without_the_store_and_a_changed_day_is_discarded() {
     // Planned again: both parts become one cold file.
     let plan = s.pack_plan(now(), 7).unwrap().unwrap();
     assert_eq!((plan.table(), plan.day()), ("flows", D9));
-    let packed = prepare_pack(&reader, &plan);
+    let packed = prepare_pack(&reader, &plan, &|| false);
     assert!(s.finish_pack(plan, packed, now()).unwrap());
     let cold = parts(&s, "flows", D9, true);
     assert_eq!(cold.len(), 1);
@@ -578,6 +578,64 @@ fn prepare_runs_without_the_store_and_a_changed_day_is_discarded() {
         ),
         6
     );
+}
+
+/// No `*.tmp` and no cold file anywhere under `dir`.
+fn assert_no_pack_leftovers(dir: &Path) {
+    let left: Vec<_> = files_under(dir)
+        .into_iter()
+        .filter(|p| {
+            let p = p.to_string_lossy();
+            p.ends_with(".tmp") || p.contains("/cold/")
+        })
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn a_stop_interrupts_prepare_pack_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let mut s = store_with_history(&dir, 3000);
+    seed_done(&s);
+    let reader = s.reader().unwrap();
+    // Stopped at once; stopped after a few checks (in the compression).
+    for after in [0, 3] {
+        let plan = s.pack_plan(now(), 7).unwrap().unwrap();
+        assert_eq!((plan.table(), plan.day()), ("flows", D9));
+        let checks = AtomicUsize::new(0);
+        let stop = || checks.fetch_add(1, Ordering::SeqCst) >= after;
+        let packed = prepare_pack(&reader, &plan, &stop);
+        assert!(packed.is_err(), "not stopped (after {after})");
+        assert!(checks.load(Ordering::SeqCst) > after);
+        assert_no_pack_leftovers(dir.path());
+        // Not a failure: nothing switched, the day is planned again at once.
+        assert!(!s.finish_pack(plan, packed, now()).unwrap());
+        assert!(!is_cold(&s, "flows", D9));
+        assert!(!parts(&s, "flows", D9, false).is_empty());
+        let again = s.pack_plan(now(), 7).unwrap().unwrap();
+        assert_eq!((again.table(), again.day()), ("flows", D9));
+    }
+}
+
+/// A cold file that does not match its warm parts is never switched: the
+/// day stays warm and is retried after `PART_RETRY`.
+#[test]
+fn a_verify_mismatch_leaves_the_day_warm() {
+    let dir = TempDir::new().unwrap();
+    let mut s = store_with_history(&dir, 5);
+    seed_done(&s);
+    let warm = parts(&s, "flows", D9, false);
+    s.corrupt_next_pack();
+    assert!(s.pack_next(now(), 7).unwrap(), "a failure keeps stepping");
+    assert!(!is_cold(&s, "flows", D9));
+    assert_eq!(parts(&s, "flows", D9, false), warm);
+    assert_no_pack_leftovers(dir.path());
+    // Recorded: skipped until its retry time, then planned again.
+    let next = s.pack_plan(now(), 7).unwrap().unwrap();
+    assert_ne!((next.table(), next.day()), ("flows", D9));
+    let later = now() + PART_RETRY + Duration::minutes(1);
+    let again = s.pack_plan(later, 7).unwrap().unwrap();
+    assert_eq!((again.table(), again.day()), ("flows", D9));
 }
 
 #[test]
@@ -814,6 +872,77 @@ async fn one_tick_packs_the_old_live_days() {
 #[tokio::test]
 async fn cold_after_days_zero_packs_nothing() {
     assert_eq!(run_loop_over_old_days(0, false).await, [false; 3]);
+}
+
+/// With no time left, a tick packs one table-day, then hands over to the
+/// rest of the maintenance loop; the next ticks go on.
+#[tokio::test]
+async fn packing_is_bounded_per_tick() {
+    use netmap_server::server::pack_old_days;
+    let dir = TempDir::new().unwrap();
+    let s = store_with_history(&dir, 5);
+    seed_done(&s);
+    let store = Arc::new(Mutex::new(s));
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let cold = |st: &Arc<Mutex<Store>>| {
+        count(
+            &st.lock().unwrap(),
+            "SELECT count(*) FROM archive_parts WHERE cold",
+        )
+    };
+    assert!(pack_old_days(&store, 7, &rx, std::time::Duration::ZERO).await);
+    assert_eq!(cold(&store), 1, "one table-day per tick with no budget");
+    let mut ticks = 1;
+    loop {
+        let before = cold(&store);
+        assert!(pack_old_days(&store, 7, &rx, std::time::Duration::ZERO).await);
+        ticks += 1;
+        if cold(&store) == before {
+            break;
+        }
+        assert!(ticks < 100, "does not converge");
+    }
+    assert!(ticks > 3, "ticks: {ticks}");
+    let s = store.lock().unwrap();
+    for table in PACKED {
+        for day in [D9, D8, D3] {
+            assert!(is_cold(&s, table, day), "{table} {day}");
+        }
+    }
+}
+
+/// The production path keeps the thaw cache alive: copies a query used
+/// are deleted by the maintenance sweep once unused for `THAW_KEEP`, with
+/// no cache handle held anywhere else.
+#[tokio::test]
+async fn the_maintenance_sweep_deletes_unused_copies() {
+    use netmap_server::server::sweep_thaw;
+    let dir = TempDir::new().unwrap();
+    let mut s = store_with_history(&dir, 20);
+    seed_done(&s);
+    let host = some_host(&s);
+    pack_all(&mut s, now());
+    let pool = Arc::new(ReaderPool::new(&s, 2).unwrap());
+    // One cache per directory: the store's (swept) is the one pinned through.
+    assert!(Arc::ptr_eq(
+        &s.thaw_cache(),
+        &ThawCache::for_dir(dir.path())
+    ));
+    let store = Arc::new(Mutex::new(s));
+    let pp = Arc::new(params(D9));
+    pool.run(move |c, d| host::host_flows(c, d, &pp, host, &FlowFilter::default(), None, 100))
+        .await
+        .unwrap();
+    assert!(!thaw_files(dir.path()).is_empty(), "the query unpacked");
+    sweep_thaw(&store, std::time::Instant::now()).await;
+    assert!(!thaw_files(dir.path()).is_empty(), "recent copies kept");
+    let later = std::time::Instant::now() + THAW_KEEP + std::time::Duration::from_secs(1);
+    sweep_thaw(&store, later).await;
+    assert!(
+        thaw_files(dir.path()).is_empty(),
+        "{:?}",
+        thaw_files(dir.path())
+    );
 }
 
 // ---------------------------------------------------------------------------

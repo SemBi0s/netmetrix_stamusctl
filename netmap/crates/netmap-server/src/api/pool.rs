@@ -52,6 +52,8 @@ pub struct ReaderPool {
     /// Places in the queue for a permit ([`MAX_WAITING`]).
     queue: Semaphore,
     data_dir: PathBuf,
+    /// The store's thaw cache (cold files unpacked for queries).
+    thaw: Arc<ThawCache>,
 }
 
 /// The query closure panicked (already logged).
@@ -158,6 +160,7 @@ impl ReaderPool {
             permits: Arc::new(Semaphore::new(size)),
             queue: Semaphore::new(MAX_WAITING),
             data_dir: store.data_dir().to_path_buf(),
+            thaw: store.thaw_cache(),
         })
     }
 
@@ -266,8 +269,7 @@ impl ReaderPool {
                     if round < MAX_COLD_ROUNDS && e.downcast_ref::<ColdMissing>().is_some() =>
                 {
                     let files = &e.downcast_ref::<ColdMissing>().expect("checked").files;
-                    let cache = ThawCache::for_dir(&self.data_dir);
-                    match pin_each(files, cancel, |f| cache.pin(std::slice::from_ref(f))) {
+                    match pin_each(files, cancel, |f| self.thaw.pin(std::slice::from_ref(f))) {
                         Ok(g) => {
                             pins.extend(g);
                             held.extend(files.iter().cloned());

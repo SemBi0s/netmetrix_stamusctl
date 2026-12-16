@@ -52,7 +52,7 @@ use duckdb::types::Value;
 use duckdb::{Connection, params};
 use tracing::{error, info};
 
-use super::cold::{ThawCache, compress_file, decompress_file, thaw_rel};
+use super::cold::{ThawCache, compress_file_until, decompress_file, thaw_rel};
 use super::{Store, ts};
 
 /// Live data stays hot until this long after the end of its UTC day.
@@ -973,8 +973,9 @@ pub fn is_cold_day(conn: &Connection, table: &str, dataset: &str, day: NaiveDate
     )?)
 }
 
-/// `count(*)` and order-independent content hash of Parquet files.
-fn ledger(conn: &Connection, files: &[&Path]) -> Result<(u64, u64)> {
+/// `count(*)` and order-independent content hash of Parquet files: the sum
+/// of the row hashes (a XOR would let identical pairs cancel out).
+fn ledger(conn: &Connection, files: &[&Path]) -> Result<(u64, i128)> {
     let list = files
         .iter()
         .map(|f| Ok(lit(path_str(f)?)))
@@ -982,7 +983,7 @@ fn ledger(conn: &Connection, files: &[&Path]) -> Result<(u64, u64)> {
         .join(", ");
     Ok(conn.query_row(
         &format!(
-            "SELECT count(*)::UBIGINT, coalesce(bit_xor(hash(p)), 0)::UBIGINT FROM \
+            "SELECT count(*)::UBIGINT, coalesce(sum(hash(p)::HUGEINT), 0)::HUGEINT FROM \
              read_parquet([{list}], hive_partitioning = false, union_by_name = true) p"
         ),
         [],
@@ -1027,6 +1028,8 @@ pub struct PackPlan {
     /// The warm parts to merge (relative to `data_dir`), as listed.
     warm: Vec<String>,
     data_dir: PathBuf,
+    /// Test hook ([`Store::corrupt_next_pack`]): the verification fails.
+    corrupt: bool,
 }
 
 impl PackPlan {
@@ -1065,12 +1068,63 @@ pub struct PackedFile {
 /// `Limits::export_deadline` = 10 min; JSON routes 30 s).
 pub const PACK_UNLINK_GRACE: TimeDelta = TimeDelta::minutes(15);
 
+/// [`prepare_pack`] gave up because its `stop` said so (shutdown): not a
+/// failure, the day is simply planned again later.
+#[derive(Debug)]
+pub struct PackStopped;
+
+impl std::fmt::Display for PackStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("packing stopped (shutdown)")
+    }
+}
+
+impl std::error::Error for PackStopped {}
+
+/// Period at which a running merge checks `stop`.
+const STOP_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Runs `f` (statements on `conn`), interrupting them once `stop()` holds.
+fn interruptible<R>(
+    conn: &Connection,
+    stop: &(dyn Fn() -> bool + Sync),
+    f: impl FnOnce() -> R,
+) -> R {
+    let handle = conn.interrupt_handle();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|sc| {
+        sc.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                if stop() {
+                    handle.interrupt();
+                    return;
+                }
+                std::thread::sleep(STOP_POLL);
+            }
+        });
+        let r = f();
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        r
+    })
+}
+
 /// Merges, compresses and verifies the cold file of `plan`, then renames it
 /// into place (unlisted). Slow (a whole day through zstd-19): call it
 /// **without** the store lock, on a reader connection (it only reads the
 /// plan's Parquet files, never a table). Every `*.tmp` is removed whatever
 /// happens; on error no cold file is left.
-pub fn prepare_pack(conn: &Connection, plan: &PackPlan) -> Result<PackedFile> {
+///
+/// `stop` is checked between the steps and during the compression, and
+/// interrupts the merge: once it holds, this returns a [`PackStopped`]
+/// error within a fraction of a second (nothing switched, all removed).
+pub fn prepare_pack(
+    conn: &Connection,
+    plan: &PackPlan,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<PackedFile> {
+    if stop() {
+        return Err(PackStopped.into());
+    }
     let t = plan.table;
     let day = &plan.day;
     let rel_dir = format!(
@@ -1096,28 +1150,39 @@ pub fn prepare_pack(conn: &Connection, plan: &PackPlan) -> Result<PackedFile> {
     let warm_paths: Vec<PathBuf> = plan.warm.iter().map(|f| plan.data_dir.join(f)).collect();
     let warm_refs: Vec<&Path> = warm_paths.iter().map(PathBuf::as_path).collect();
 
+    let check = || -> Result<()> {
+        if stop() {
+            Err(PackStopped.into())
+        } else {
+            Ok(())
+        }
+    };
     let written = (|| -> Result<u64> {
         let list = warm_refs
             .iter()
             .map(|f| Ok(lit(path_str(f)?)))
             .collect::<Result<Vec<_>>>()?
             .join(", ");
-        let rows = conn
-            .execute(
-                &format!(
-                    "COPY (SELECT * FROM read_parquet([{list}], hive_partitioning = false, \
-                     union_by_name = true) ORDER BY {}) TO {} \
-                     (FORMAT parquet, COMPRESSION uncompressed)",
-                    t.order,
-                    lit(path_str(&plain)?)
-                ),
-                [],
-            )
+        let merge = format!(
+            "COPY (SELECT * FROM read_parquet([{list}], hive_partitioning = false, \
+             union_by_name = true) ORDER BY {}) TO {} \
+             (FORMAT parquet, COMPRESSION uncompressed)",
+            t.order,
+            lit(path_str(&plain)?)
+        );
+        let rows = interruptible(conn, stop, || conn.execute(&merge, []))
             .with_context(|| format!("merging the warm parts of {rel}"))?;
-        compress_file(&plain, &packed)?;
+        check()?;
+        compress_file_until(&plain, &packed, stop)?;
+        check()?;
         decompress_file(&packed, &verify)?;
+        check()?;
         let want = ledger(conn, &warm_refs)?;
-        let got = ledger(conn, &[verify.as_path()])?;
+        let mut got = ledger(conn, &[verify.as_path()])?;
+        if plan.corrupt {
+            got.1 = got.1.wrapping_add(1);
+        }
+        check()?;
         if want != got || want.0 != rows as u64 {
             bail!(
                 "cold file {rel} does not match its warm parts \
@@ -1135,6 +1200,10 @@ pub fn prepare_pack(conn: &Connection, plan: &PackPlan) -> Result<PackedFile> {
         Ok(rows) => Ok(PackedFile { rel, path, rows }),
         Err(e) => {
             prune_dirs(&plain, &plan.data_dir);
+            // An interrupted merge fails with DuckDB's own error.
+            if stop() && e.downcast_ref::<PackStopped>().is_none() {
+                return Err(e.context(PackStopped));
+            }
             Err(e)
         }
     }
@@ -1149,7 +1218,7 @@ impl Store {
         let Some(plan) = self.pack_plan(now, cold_after_days)? else {
             return Ok(false);
         };
-        let packed = prepare_pack(&self.conn, &plan);
+        let packed = prepare_pack(&self.conn, &plan, &|| false);
         self.finish_pack(plan, packed, now)
     }
 
@@ -1203,6 +1272,7 @@ impl Store {
                     day,
                     warm,
                     data_dir: self.data_dir.clone(),
+                    corrupt: std::mem::take(&mut self.corrupt_next_pack),
                 }));
             }
         }
@@ -1213,8 +1283,11 @@ impl Store {
     /// [`prepare_pack`] if the day's warm parts are still exactly the
     /// planned ones (else the file is discarded and the day planned again
     /// later). A failure (of the preparation or of the commit) is logged and
-    /// recorded, the day is retried after [`PART_RETRY`]. Returns `true`
-    /// (work was done: keep stepping) unless the error is the test hook's.
+    /// recorded, the day is retried after [`PART_RETRY`]. A preparation
+    /// stopped by its `stop` ([`PackStopped`]) is no failure: nothing is
+    /// recorded and this returns `false` (stop stepping). Otherwise returns
+    /// `true` (work was done: keep stepping) unless the error is the test
+    /// hook's.
     pub fn finish_pack(
         &mut self,
         plan: PackPlan,
@@ -1222,6 +1295,16 @@ impl Store {
         now: DateTime<Utc>,
     ) -> Result<bool> {
         let k = plan.failure_key();
+        if let Err(e) = &packed
+            && e.downcast_ref::<PackStopped>().is_some()
+        {
+            info!(
+                table = plan.table.name,
+                day = plan.day,
+                "packing interrupted by the shutdown; planned again at the next start"
+            );
+            return Ok(false);
+        }
         let res = packed.and_then(|f| {
             if std::mem::take(&mut self.fail_next_pack) {
                 // Leaves the renamed file on disk, as a crash would.
@@ -1315,6 +1398,13 @@ impl Store {
     pub fn fail_next_pack(&mut self) {
         self.fail_next_pack = true;
     }
+
+    /// Test hook: the next planned pack's verification finds a mismatch
+    /// (as a corrupted cold file would).
+    #[doc(hidden)]
+    pub fn corrupt_next_pack(&mut self) {
+        self.corrupt_next_pack = true;
+    }
 }
 
 /// Marks the test hook's error (returned, not recorded as a failure).
@@ -1341,6 +1431,28 @@ fn warm_parts(conn: &Connection, t: &Table, day: &str) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The verification hash is a sum: identical rows do not cancel out
+    /// (`bit_xor` made {1, 2, 2} and {1, 3, 3} look the same).
+    #[test]
+    fn ledger_tells_duplicate_pairs_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open_in_memory().unwrap();
+        let (x, y) = (dir.path().join("x.parquet"), dir.path().join("y.parquet"));
+        for (f, rows) in [(&x, "(1), (2), (2)"), (&y, "(1), (3), (3)")] {
+            conn.execute_batch(&format!(
+                "COPY (SELECT * FROM (VALUES {rows}) t(v)) TO {} (FORMAT parquet)",
+                lit(path_str(f).unwrap())
+            ))
+            .unwrap();
+        }
+        let (lx, ly) = (
+            ledger(&conn, &[x.as_path()]).unwrap(),
+            ledger(&conn, &[y.as_path()]).unwrap(),
+        );
+        assert_eq!(lx.0, 3);
+        assert_ne!(lx, ly);
+    }
 
     #[test]
     fn dir_names_are_safe_and_distinct() {

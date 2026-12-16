@@ -13,11 +13,13 @@ use duckdb::{Appender, Config, Connection, OptionalExt, appender_params_from_ite
 mod archive;
 mod cold;
 pub use archive::{
-    ColdMissing, HOST_RETENTION_DAYS, PACK_UNLINK_GRACE, PackPlan, PackedFile, Retention,
-    dataset_dir_name, is_cold_day, prepare_pack, scan_sql, scan_sql_warm, with_cold_pins,
+    ColdMissing, HOST_RETENTION_DAYS, PACK_UNLINK_GRACE, PART_RETRY, PackPlan, PackStopped,
+    PackedFile, Retention, dataset_dir_name, is_cold_day, prepare_pack, scan_sql, scan_sql_warm,
+    with_cold_pins,
 };
 pub use cold::{
-    COLD_LEVEL, THAW_KEEP, ThawCache, ThawGuard, compress_file, decompress_file, thaw_rel,
+    COLD_LEVEL, THAW_KEEP, ThawCache, ThawGuard, compress_file, compress_file_until,
+    decompress_file, thaw_rel,
 };
 
 pub use crate::baseline::state::BaselineDelta;
@@ -70,6 +72,11 @@ pub struct Store {
     fail_next_commit: bool,
     /// Test hook: the next pack stops before its commit (see `archive`).
     fail_next_pack: bool,
+    /// Test hook: the next pack's verification finds a mismatch.
+    corrupt_next_pack: bool,
+    /// The unpacked copies of cold files ([`ThawCache::for_dir`] of
+    /// `data_dir`), kept for the life of the process.
+    thaw: std::sync::Arc<ThawCache>,
 }
 
 impl Store {
@@ -106,7 +113,15 @@ impl Store {
             failed_parts: std::collections::HashMap::new(),
             fail_next_commit: false,
             fail_next_pack: false,
+            corrupt_next_pack: false,
+            thaw: ThawCache::for_dir(&cfg.data_dir),
         })
+    }
+
+    /// The thaw cache of this data directory: the reader pool pins cold
+    /// files through it, the maintenance loop sweeps it.
+    pub fn thaw_cache(&self) -> std::sync::Arc<ThawCache> {
+        std::sync::Arc::clone(&self.thaw)
     }
 
     /// A new connection to the same database, for queries.

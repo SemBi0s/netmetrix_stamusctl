@@ -8,12 +8,14 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+
+use super::archive::PackStopped;
 
 /// zstd level of cold files.
 pub const COLD_LEVEL: i32 = 19;
@@ -31,14 +33,37 @@ pub fn thaw_rel(cold_rel: &str) -> Result<String> {
     Ok(format!("thaw/{stem}.parquet"))
 }
 
+/// Input read between two checks of `stop` while compressing (zstd-19 takes
+/// a fraction of a second for it).
+const COMPRESS_CHUNK: usize = 256 * 1024;
+
 /// Compresses `src` into `dst` (zstd [`COLD_LEVEL`], streaming) and fsyncs it.
 pub fn compress_file(src: &Path, dst: &Path) -> Result<()> {
+    compress_file_until(src, dst, &|| false)
+}
+
+/// [`compress_file`], checking `stop` every [`COMPRESS_CHUNK`] of input:
+/// once it holds, fails with [`PackStopped`] (`dst` is left partial, the
+/// caller removes it).
+pub fn compress_file_until(src: &Path, dst: &Path, stop: &dyn Fn() -> bool) -> Result<()> {
     let mut input =
         BufReader::new(fs::File::open(src).with_context(|| format!("opening {}", src.display()))?);
     let out = fs::File::create(dst).with_context(|| format!("creating {}", dst.display()))?;
     let mut enc = zstd::stream::Encoder::new(BufWriter::new(out), COLD_LEVEL)?;
-    std::io::copy(&mut input, &mut enc)
-        .with_context(|| format!("compressing {}", src.display()))?;
+    let mut buf = vec![0u8; COMPRESS_CHUNK];
+    loop {
+        if stop() {
+            return Err(PackStopped.into());
+        }
+        let n = input
+            .read(&mut buf)
+            .with_context(|| format!("reading {}", src.display()))?;
+        if n == 0 {
+            break;
+        }
+        enc.write_all(&buf[..n])
+            .with_context(|| format!("compressing {}", src.display()))?;
+    }
     let mut w = enc.finish()?;
     w.flush()?;
     w.into_inner()
@@ -94,25 +119,31 @@ impl std::fmt::Debug for Hook {
     }
 }
 
-type Registry = Mutex<HashMap<PathBuf, Weak<ThawCache>>>;
+/// Holds every cache for the life of the process: a cache must outlive the
+/// guards and the sweeps that use it, or its pins and `last_used` would be
+/// lost between two queries (and its copies never swept).
+type Registry = Mutex<HashMap<PathBuf, Arc<ThawCache>>>;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl ThawCache {
-    /// The cache shared by everything using `data_dir` (keyed by its
-    /// canonical path, or as given if it does not exist yet).
+    /// The cache of `data_dir` (keyed by its canonical path, or as given if
+    /// it does not exist yet): the same one for the whole process, created
+    /// at the first call. The store keeps it ([`Store::thaw_cache`]), the
+    /// reader pool and the maintenance sweep use that one.
+    ///
+    /// [`Store::thaw_cache`]: super::Store::thaw_cache
     pub fn for_dir(data_dir: &Path) -> Arc<ThawCache> {
         static REGISTRY: OnceLock<Registry> = OnceLock::new();
         let key = data_dir
             .canonicalize()
             .unwrap_or_else(|_| data_dir.to_path_buf());
         let mut reg = lock(REGISTRY.get_or_init(Default::default));
-        if let Some(c) = reg.get(&key).and_then(Weak::upgrade) {
-            return c;
+        if let Some(c) = reg.get(&key) {
+            return Arc::clone(c);
         }
-        reg.retain(|_, w| w.strong_count() > 0);
         let c = Arc::new(ThawCache {
             data_dir: data_dir.to_path_buf(),
             entries: Mutex::default(),
@@ -122,7 +153,7 @@ impl ThawCache {
             #[cfg(test)]
             hook: Mutex::new(None),
         });
-        reg.insert(key, Arc::downgrade(&c));
+        reg.insert(key, Arc::clone(&c));
         c
     }
 
@@ -143,24 +174,16 @@ impl ThawCache {
 
     fn pin_one(&self, cold_rel: &str) -> Result<()> {
         let thaw = self.data_dir.join(thaw_rel(cold_rel)?);
+        // Fast path: the copy is there. Checked and pinned under `entries`,
+        // so neither `sweep` nor `forget` can delete it in between; never
+        // waits for another file's unpack.
+        if self.pin_existing(cold_rel, &thaw) {
+            return Ok(());
+        }
         let _one = lock(&self.unpack);
-        // An existing entry keeps its pins/doomed even if its copy vanished:
-        // older guards still count, the copy is just unpacked again below.
-        let bump = |map: &mut HashMap<String, Entry>| {
-            map.entry(cold_rel.to_string())
-                .or_insert(Entry {
-                    pins: 0,
-                    last_used: Instant::now(),
-                    doomed: false,
-                })
-                .pins += 1;
-        };
-        {
-            let mut map = lock(&self.entries);
-            if thaw.is_file() {
-                bump(&mut map);
-                return Ok(());
-            }
+        // Unpacked by someone else while we waited.
+        if self.pin_existing(cold_rel, &thaw) {
+            return Ok(());
         }
         if let Some(dir) = thaw.parent() {
             fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -185,8 +208,19 @@ impl ThawCache {
         #[cfg(test)]
         self.unpacks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        bump(&mut map);
+        bump(&mut map, cold_rel);
         Ok(())
+    }
+
+    /// Pins `cold_rel` if its copy `thaw` exists, under the entries lock.
+    fn pin_existing(&self, cold_rel: &str, thaw: &Path) -> bool {
+        let mut map = lock(&self.entries);
+        if thaw.is_file() {
+            bump(&mut map, cold_rel);
+            true
+        } else {
+            false
+        }
     }
 
     fn unpin(&self, cold_rel: &str) {
@@ -274,6 +308,19 @@ impl ThawCache {
             }
         }
     }
+}
+
+/// One more pin on `cold_rel`. An existing entry keeps its pins/doomed even
+/// if its copy vanished: older guards still count, the copy is just
+/// unpacked again.
+fn bump(map: &mut HashMap<String, Entry>, cold_rel: &str) {
+    map.entry(cold_rel.to_string())
+        .or_insert(Entry {
+            pins: 0,
+            last_used: Instant::now(),
+            doomed: false,
+        })
+        .pins += 1;
 }
 
 /// Keeps unpacked copies pinned; unpins on drop.
@@ -482,6 +529,60 @@ mod tests {
         assert!(cache.is_pinned(REL), "g2 still holds a pin");
         drop(g2);
         assert!(!cache.is_pinned(REL));
+    }
+
+    /// One cache per directory for the whole process: its pins and
+    /// `last_used` survive when nobody else holds it, so the sweep finds them.
+    #[test]
+    fn one_cache_per_directory_for_the_process() {
+        let dir = tempfile::tempdir().unwrap();
+        put_cold(dir.path(), REL, b"data");
+        {
+            let a = ThawCache::for_dir(dir.path());
+            assert!(Arc::ptr_eq(&a, &ThawCache::for_dir(dir.path())));
+            drop(a.pin(&[REL.to_string()]).unwrap());
+        }
+        let cache = ThawCache::for_dir(dir.path());
+        assert!(lock(&cache.entries).contains_key(REL), "entry lost");
+        cache.sweep(Instant::now() + THAW_KEEP + Duration::from_secs(1));
+        assert!(!thaw_path(dir.path(), REL).exists());
+    }
+
+    /// Pinning a copy that is already unpacked never waits for another
+    /// file's unpack in progress.
+    #[test]
+    fn a_long_unpack_does_not_block_unpacked_copies() {
+        use std::sync::mpsc;
+        let dir = tempfile::tempdir().unwrap();
+        let other = "cold/flows/dataset=live/day=2026-12-02/cold-6.parquet.zst";
+        put_cold(dir.path(), REL, b"one");
+        put_cold(dir.path(), other, b"two");
+        let cache = ThawCache::for_dir(dir.path());
+        drop(cache.pin(&[other.to_string()]).unwrap());
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (entered_tx, release_rx) = (Mutex::new(entered_tx), Mutex::new(release_rx));
+        *lock(&cache.hook) = Some(Hook(Box::new(move || {
+            let _ = lock(&entered_tx).send(());
+            let _ = lock(&release_rx).recv();
+        })));
+        let c = Arc::clone(&cache);
+        let slow = std::thread::spawn(move || c.pin(&[REL.to_string()]).map(drop));
+        // REL's unpack is in progress (held in the hook).
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let c = Arc::clone(&cache);
+        let fast = std::thread::spawn(move || {
+            let ok = c.pin(&[other.to_string()]).is_ok();
+            let _ = done_tx.send(ok);
+        });
+        let got = done_rx.recv_timeout(Duration::from_secs(2));
+        release_tx.send(()).unwrap();
+        fast.join().unwrap();
+        slow.join().unwrap().unwrap();
+        *lock(&cache.hook) = None;
+        assert_eq!(got, Ok(true), "waited for another file's unpack");
+        assert!(!cache.is_pinned(REL) && !cache.is_pinned(other));
     }
 
     #[test]

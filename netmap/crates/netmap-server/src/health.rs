@@ -210,6 +210,7 @@ impl HealthCounters {
             db_bytes: file_len(&db) + file_len(&wal),
             parquet_bytes: parquet_bytes(&self.data_dir),
             cold_bytes: cold_bytes(&self.data_dir.join("cold")),
+            thaw_bytes: dir_bytes(&self.data_dir.join("thaw")),
             cold_after_days: self.cold_after_days,
             rss_bytes: rss_bytes(),
             skip_example: self.last_skip_error(),
@@ -256,6 +257,21 @@ fn parquet_bytes(dir: &Path) -> u64 {
 /// Total size of `*.zst` files under `dir` (the cold archive).
 fn cold_bytes(dir: &Path) -> u64 {
     sum_files(dir, "zst", None)
+}
+
+/// Size of every file under `dir`, recursively (the unpacked copies of
+/// cold days under `thaw/`, an unpack in progress included).
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .map(|e| match e.file_type() {
+            Ok(ft) if ft.is_dir() => dir_bytes(&e.path()),
+            Ok(ft) if ft.is_file() => file_len(&e.path()),
+            _ => 0,
+        })
+        .sum()
 }
 
 /// Size of the `*.<ext>` files under `dir`, recursively. A directory named
@@ -418,6 +434,32 @@ mod tests {
         // A `.zst` elsewhere is not cold storage.
         write(&d.join("flows/stray.parquet.zst"), 9000);
         assert_eq!(h.snapshot().cold_bytes, 340);
+    }
+
+    #[test]
+    fn thaw_bytes_sums_the_unpacked_copies() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let d = dir.path();
+        let h = HealthCounters::new(d);
+        assert_eq!(h.snapshot().thaw_bytes, 0, "no thaw directory yet");
+        write(
+            &d.join("thaw/flows/dataset=live/day=2026-11-01/cold-1.parquet"),
+            5000,
+        );
+        // An unpack in progress takes room too.
+        write(
+            &d.join("thaw/dns/dataset=live/day=2026-11-01/cold-2.parquet.tmp"),
+            70,
+        );
+        write(
+            &d.join("cold/flows/dataset=live/day=2026-11-01/cold-1.parquet.zst"),
+            300,
+        );
+        write(&d.join("flows/part-1.parquet"), 9);
+        let snap = h.snapshot();
+        assert_eq!(snap.thaw_bytes, 5070);
+        assert_eq!(snap.cold_bytes, 300);
+        assert_eq!(snap.parquet_bytes, 9);
     }
 
     #[test]

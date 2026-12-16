@@ -19,9 +19,10 @@ pub fn EmptyState(
 }
 
 /// Whether a view of `dataset` starting at `range_start` reads days the
-/// server has packed (older than `cold_after_days`), so its first answer
-/// may wait on their decompression. Only the live dataset is packed;
-/// `None`: packing is off.
+/// server has packed, so its first answer may wait on their decompression.
+/// The server packs by UTC date: the days before `today - cold_after_days`
+/// (today being `now`'s UTC date). Only the live dataset is packed; `None`:
+/// packing is off.
 pub fn reaches_cold(
     dataset: &str,
     range_start: DateTime<Utc>,
@@ -29,7 +30,9 @@ pub fn reaches_cold(
     cold_after_days: Option<u32>,
 ) -> bool {
     dataset == crate::state::LIVE
-        && cold_after_days.is_some_and(|d| range_start < now - Duration::days(i64::from(d)))
+        && cold_after_days.is_some_and(|d| {
+            range_start.date_naive() < now.date_naive() - Duration::days(i64::from(d))
+        })
 }
 
 #[component]
@@ -181,12 +184,31 @@ mod tests {
             now,
             Some(7)
         ));
-        // The threshold itself is still warm.
+        // By UTC date, as the server packs: 2026-12-09 (today - 7) is still
+        // warm all day long, 2026-12-08 is cold from its first second to
+        // its last.
+        let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
         assert!(!reaches_cold(LIVE, now - Duration::days(7), now, Some(7)));
-        assert!(reaches_cold(
+        assert!(!reaches_cold(
             LIVE,
             now - Duration::days(7) - Duration::seconds(1),
             now,
+            Some(7)
+        ));
+        assert!(!reaches_cold(
+            LIVE,
+            at("2026-12-09T00:00:00Z"),
+            now,
+            Some(7)
+        ));
+        assert!(reaches_cold(LIVE, at("2026-12-08T23:59:59Z"), now, Some(7)));
+        assert!(reaches_cold(LIVE, at("2026-12-08T00:00:00Z"), now, Some(7)));
+        // Just after midnight UTC, yesterday's boundary moved by a day.
+        let early = at("2026-12-17T00:00:01Z");
+        assert!(reaches_cold(
+            LIVE,
+            at("2026-12-09T23:00:00Z"),
+            early,
             Some(7)
         ));
     }

@@ -20,7 +20,7 @@ use crate::collector::{CollectorConfig, run_collector};
 use crate::config::{Config, DEFAULT_LISTEN};
 use crate::health::HealthCounters;
 use crate::net::Networks;
-use crate::store::{Retention, Store, StoreConfig, ThawCache, prepare_pack};
+use crate::store::{Retention, Store, StoreConfig, prepare_pack};
 use netmap_types::BaselineSettings;
 
 /// Maintenance period.
@@ -39,6 +39,8 @@ pub const CHECKPOINT_BUDGET: Duration = Duration::from_secs(2);
 pub const SEED_PAUSE: Duration = Duration::from_millis(250);
 /// Wait before retrying a failed seeding step.
 pub const SEED_RETRY: Duration = Duration::from_secs(60);
+/// Longest time one maintenance tick spends packing old days.
+pub const PACK_TICK_BUDGET: Duration = Duration::from_secs(30);
 
 /// Runs the server until SIGTERM / SIGINT.
 pub async fn run(cfg: Config) -> Result<()> {
@@ -263,11 +265,13 @@ impl Baseline {
 /// Every [`MAINTENANCE_EVERY`] (and once at start): archive finished days
 /// and idle replays one part per store lock ([`Store::archive_next`], which
 /// does what `roll_over` and `seal_idle_replays` do, but releases the lock
-/// between parts so ingestion never waits for more than one COPY), then the
-/// old live days into cold files ([`pack_old_days`], when `cold_after_days`
-/// is not 0) and the sweep of the thaw cache, then the
-/// ready volume hours one hour per store lock ([`evaluate_volume_hours`]),
-/// then the daily retention when [`RetentionSchedule::due`] ([`run_retention`]).
+/// between parts so ingestion never waits for more than one COPY); pack old
+/// live days into cold files for at most [`PACK_TICK_BUDGET`]
+/// ([`pack_old_days`], when `cold_after_days` is not 0; a backlog is spread
+/// over the next ticks); sweep the unpacked copies unused for an hour
+/// ([`sweep_thaw`]); evaluate the ready volume hours one hour per store lock
+/// ([`evaluate_volume_hours`]); then run the daily retention when
+/// [`RetentionSchedule::due`] ([`run_retention`]).
 pub async fn maintenance_loop(
     store: Arc<Mutex<Store>>,
     retention: Retention,
@@ -301,15 +305,10 @@ pub async fn maintenance_loop(
                 _ => break,
             }
         }
-        if !pack_old_days(&store, cold_after_days, &stop).await {
+        if !pack_old_days(&store, cold_after_days, &stop, PACK_TICK_BUDGET).await {
             return;
         }
-        // Thawed cold files unused for a while (lock-free, a directory walk).
-        let dir = lock_data_dir(&store);
-        let _ = tokio::task::spawn_blocking(move || {
-            ThawCache::for_dir(&dir).sweep(std::time::Instant::now())
-        })
-        .await;
+        sweep_thaw(&store, std::time::Instant::now()).await;
         if let Some(through) = baseline.health.caught_up_through() {
             let settings = baseline.settings();
             if !evaluate_volume_hours(&store, &settings, through, &mut retries, &stop).await {
@@ -327,30 +326,38 @@ pub async fn maintenance_loop(
     }
 }
 
-fn lock_data_dir(store: &Mutex<Store>) -> std::path::PathBuf {
-    store
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .data_dir()
-        .to_path_buf()
+/// Deletes the unpacked copies of cold files unused for
+/// [`THAW_KEEP`](crate::store::THAW_KEEP) at `now`, in the store's thaw
+/// cache (the one the reader pool pins through). The store lock is only
+/// taken to reach the cache; the sweep (a few file removals) runs without it.
+pub async fn sweep_thaw(store: &Arc<Mutex<Store>>, now: std::time::Instant) {
+    let cache = store.lock().unwrap_or_else(|e| e.into_inner()).thaw_cache();
+    let _ = tokio::task::spawn_blocking(move || cache.sweep(now)).await;
 }
 
 /// Packs the live days older than `cold_after_days` into cold files, one
 /// (table, day) at a time: the plan and the commit take the store lock for
 /// a moment each, the slow merge/compression between them runs without it
-/// on a reader connection ([`prepare_pack`]). Stops at the first failure
-/// (logged; retried at the next tick). Returns `false` when a stop was
-/// requested.
-async fn pack_old_days(
+/// on a reader connection ([`prepare_pack`]). A day that fails is logged
+/// and skipped until its retry time ([`Store::finish_pack`]); the next one
+/// is tried. No new step starts once `budget` has passed (at least one
+/// runs): the rest of the backlog waits for the next tick, so the other
+/// maintenance work is never held up for long. A stop request interrupts
+/// the step in progress ([`prepare_pack`]'s `stop`). Returns `false` when a
+/// stop was requested.
+pub async fn pack_old_days(
     store: &Arc<Mutex<Store>>,
     cold_after_days: u32,
     stop: &watch::Receiver<bool>,
+    budget: Duration,
 ) -> bool {
+    let started = std::time::Instant::now();
     loop {
         if *stop.borrow() {
             return false;
         }
         let s = store.clone();
+        let rx = stop.clone();
         let step = tokio::task::spawn_blocking(move || -> Result<bool, ()> {
             let planned = with_store_blocking(&s, |st| {
                 let plan = st.pack_plan(Utc::now(), cold_after_days)?;
@@ -365,16 +372,16 @@ async fn pack_old_days(
             let Some((plan, reader)) = planned else {
                 return Ok(false);
             };
-            let packed = prepare_pack(&reader, &plan);
+            let packed = prepare_pack(&reader, &plan, &|| *rx.borrow());
             drop(reader);
             with_store_blocking(&s, |st| st.finish_pack(plan, packed, Utc::now())).map_err(|_| ())
         })
         .await;
         match step {
-            Ok(Ok(true)) => continue,
-            // Nothing (more) to pack, or a failure logged by
-            // `with_store_blocking` / `finish_pack`: next tick.
-            _ => return true,
+            Ok(Ok(true)) if started.elapsed() < budget => continue,
+            // Out of time (the next tick goes on), nothing (more) to pack,
+            // stopped, or an error logged by `with_store_blocking`.
+            _ => return !*stop.borrow(),
         }
     }
 }

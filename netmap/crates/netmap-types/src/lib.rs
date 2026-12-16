@@ -277,6 +277,10 @@ pub struct Health {
     /// Total size of the cold `*.zst` files (packed archive days).
     #[serde(default)]
     pub cold_bytes: u64,
+    /// Total size of the unpacked copies of cold days (`data_dir/thaw`):
+    /// temporary, deleted an hour after their last use.
+    #[serde(default)]
+    pub thaw_bytes: u64,
     /// `NETMAP_COLD_AFTER_DAYS`; 0 when packing is off.
     #[serde(default)]
     pub cold_after_days: u32,
