@@ -16,6 +16,14 @@ pub struct Health {
     pub ingest_lag_secs: Option<f64>,
     #[serde(default)]
     pub caught_up: bool,
+    /// `NETMAP_COLD_AFTER_DAYS`, 0 when packing is off.
+    #[serde(default)]
+    pub cold_after_days: u32,
+}
+
+/// The cold threshold of a health answer; `0` (no packing) is `None`.
+pub fn cold_threshold(h: &Health) -> Option<u32> {
+    (h.cold_after_days > 0).then_some(h.cold_after_days)
 }
 
 /// Lag (s) above which the chip says the collector is behind.
@@ -58,10 +66,17 @@ pub fn session_alive(r: &Result<Health, ApiError>) -> bool {
 #[component]
 pub fn HealthChip() -> impl IntoView {
     let health = RwSignal::new(None::<Health>);
-    let alerts = super::use_app().alerts;
+    let app = super::use_app();
+    let (alerts, cold_after_days) = (app.alerts, app.cold_after_days);
     // The alert summary (nav badge) rides on the same 30 s timer.
     let poll = move || {
-        fetch_health(Box::new(move |r| health.set(r.ok())));
+        fetch_health(Box::new(move |r| {
+            // A failed poll keeps the last threshold.
+            if let Ok(h) = &r {
+                cold_after_days.set(cold_threshold(h));
+            }
+            health.set(r.ok());
+        }));
         super::topbar::refresh_alerts(alerts);
     };
     poll();
@@ -105,6 +120,7 @@ mod tests {
             eve_present: eve,
             ingest_lag_secs: lag,
             caught_up: lag == Some(0.0),
+            cold_after_days: 0,
         }
     }
 
@@ -125,7 +141,13 @@ mod tests {
             skip_example: None,
         };
         let lite: Health = serde_json::from_value(serde_json::to_value(full).unwrap()).unwrap();
-        assert_eq!(lite, health(true, Some(0.0)));
+        let expected = Health {
+            cold_after_days: 7,
+            ..health(true, Some(0.0))
+        };
+        assert_eq!(lite, expected);
+        assert_eq!(cold_threshold(&lite), Some(7));
+        assert_eq!(cold_threshold(&health(true, None)), None, "0 means off");
     }
 
     #[test]

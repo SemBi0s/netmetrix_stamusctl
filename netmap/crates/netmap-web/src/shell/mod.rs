@@ -27,6 +27,9 @@ pub struct AppCtx {
     /// Latest `/alerts/summary`, polled with the health chip (30 s) and
     /// refreshed after each triage; feeds the nav badge and the Alertes KPIs.
     pub alerts: RwSignal<Option<crate::pages::alertes_vm::Summary>>,
+    /// `NETMAP_COLD_AFTER_DAYS` from the last health poll; `None` while
+    /// unknown or when the server does not pack (0).
+    pub cold_after_days: RwSignal<Option<u32>>,
 }
 
 impl AppCtx {
@@ -66,6 +69,7 @@ pub fn Shell(children: Children) -> impl IntoView {
         tick,
         names: RwSignal::new(Vec::new()),
         alerts: RwSignal::new(None),
+        cold_after_days: RwSignal::new(None),
     });
 
     // URL -> state (back/forward, pasted links).
