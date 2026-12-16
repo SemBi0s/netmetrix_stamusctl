@@ -732,3 +732,76 @@ fn measure_inner_formats() {
         );
     }
 }
+
+// --- the server's maintenance loop (real clock) ---
+
+/// Runs the maintenance loop (it ticks at once) over a store holding flows
+/// 20 and 10 days old and one from yesterday, with `cold_after_days`, until
+/// `done` holds or 20 s pass; returns which of the three days are cold.
+async fn run_loop_over_old_days(cold_after_days: u32, wait_for_cold: bool) -> [bool; 3] {
+    use netmap_server::baseline::settings::builtin;
+    use netmap_server::health::HealthCounters;
+    use netmap_server::server::{Baseline, maintenance_loop};
+    use std::sync::Mutex;
+
+    let dir = TempDir::new().unwrap();
+    let mut s = open(&dir);
+    let today = Utc::now().date_naive();
+    let days: Vec<String> = [20, 10, 1]
+        .iter()
+        .map(|n| (today - Duration::days(*n)).to_string())
+        .collect();
+    let mut ev = Vec::new();
+    for (i, d) in days.iter().enumerate() {
+        ev.extend(day_events(d, 10, i as u64 * 100_000));
+    }
+    s.write_batch(&batch(ev)).unwrap();
+    s.roll_over(Utc::now()).unwrap();
+    seed_done(&s);
+    let store = Arc::new(Mutex::new(s));
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(maintenance_loop(
+        store.clone(),
+        Retention::default(),
+        cold_after_days,
+        Arc::new(netmap_server::api::graph_cache::GraphCache::new(
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            4,
+        )),
+        Baseline {
+            settings: Arc::new(std::sync::RwLock::new(builtin())),
+            health: Arc::new(HealthCounters::new(dir.path())),
+        },
+        stop_rx,
+    ));
+    let probe = |store: &Arc<Mutex<Store>>| {
+        let g = store.lock().unwrap();
+        [0, 1, 2].map(|i| is_cold(&g, "flows", &days[i]))
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    if wait_for_cold {
+        while !probe(&store)[1] && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    } else {
+        // Long enough for the first tick to have run to its end.
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+    let got = probe(&store);
+    stop_tx.send(true).unwrap();
+    task.await.unwrap();
+    got
+}
+
+#[tokio::test]
+async fn one_tick_packs_the_old_live_days() {
+    let [d20, d10, d1] = run_loop_over_old_days(7, true).await;
+    assert!(d20 && d10, "old days are cold");
+    assert!(!d1, "yesterday stays warm");
+}
+
+#[tokio::test]
+async fn cold_after_days_zero_packs_nothing() {
+    assert_eq!(run_loop_over_old_days(0, false).await, [false; 3]);
+}

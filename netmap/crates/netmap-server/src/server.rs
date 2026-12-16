@@ -20,7 +20,7 @@ use crate::collector::{CollectorConfig, run_collector};
 use crate::config::{Config, DEFAULT_LISTEN};
 use crate::health::HealthCounters;
 use crate::net::Networks;
-use crate::store::{Retention, Store, StoreConfig};
+use crate::store::{Retention, Store, StoreConfig, ThawCache, prepare_pack};
 use netmap_types::BaselineSettings;
 
 /// Maintenance period.
@@ -101,6 +101,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     let maintenance = tokio::spawn(maintenance_loop(
         store.clone(),
         cfg.retention,
+        cfg.cold_after_days,
         state.graph_cache.clone(),
         Baseline {
             settings: baseline_settings,
@@ -263,11 +264,14 @@ impl Baseline {
 /// and idle replays one part per store lock ([`Store::archive_next`], which
 /// does what `roll_over` and `seal_idle_replays` do, but releases the lock
 /// between parts so ingestion never waits for more than one COPY), then the
+/// old live days into cold files ([`pack_old_days`], when `cold_after_days`
+/// is not 0) and the sweep of the thaw cache, then the
 /// ready volume hours one hour per store lock ([`evaluate_volume_hours`]),
 /// then the daily retention when [`RetentionSchedule::due`] ([`run_retention`]).
 pub async fn maintenance_loop(
     store: Arc<Mutex<Store>>,
     retention: Retention,
+    cold_after_days: u32,
     graph_cache: Arc<GraphCache>,
     baseline: Baseline,
     mut stop: watch::Receiver<bool>,
@@ -297,6 +301,15 @@ pub async fn maintenance_loop(
                 _ => break,
             }
         }
+        if !pack_old_days(&store, cold_after_days, &stop).await {
+            return;
+        }
+        // Thawed cold files unused for a while (lock-free, a directory walk).
+        let dir = lock_data_dir(&store);
+        let _ = tokio::task::spawn_blocking(move || {
+            ThawCache::for_dir(&dir).sweep(std::time::Instant::now())
+        })
+        .await;
         if let Some(through) = baseline.health.caught_up_through() {
             let settings = baseline.settings();
             if !evaluate_volume_hours(&store, &settings, through, &mut retries, &stop).await {
@@ -310,6 +323,58 @@ pub async fn maintenance_loop(
             let settings = baseline.settings();
             let ok = run_retention(&store, retention, &settings, now, &graph_cache).await;
             schedule.record(now, ok);
+        }
+    }
+}
+
+fn lock_data_dir(store: &Mutex<Store>) -> std::path::PathBuf {
+    store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .data_dir()
+        .to_path_buf()
+}
+
+/// Packs the live days older than `cold_after_days` into cold files, one
+/// (table, day) at a time: the plan and the commit take the store lock for
+/// a moment each, the slow merge/compression between them runs without it
+/// on a reader connection ([`prepare_pack`]). Stops at the first failure
+/// (logged; retried at the next tick). Returns `false` when a stop was
+/// requested.
+async fn pack_old_days(
+    store: &Arc<Mutex<Store>>,
+    cold_after_days: u32,
+    stop: &watch::Receiver<bool>,
+) -> bool {
+    loop {
+        if *stop.borrow() {
+            return false;
+        }
+        let s = store.clone();
+        let step = tokio::task::spawn_blocking(move || -> Result<bool, ()> {
+            let planned = with_store_blocking(&s, |st| {
+                let plan = st.pack_plan(Utc::now(), cold_after_days)?;
+                let reader = if plan.is_some() {
+                    Some(st.reader()?)
+                } else {
+                    None
+                };
+                Ok(plan.zip(reader))
+            })
+            .map_err(|_| ())?;
+            let Some((plan, reader)) = planned else {
+                return Ok(false);
+            };
+            let packed = prepare_pack(&reader, &plan);
+            drop(reader);
+            with_store_blocking(&s, |st| st.finish_pack(plan, packed, Utc::now())).map_err(|_| ())
+        })
+        .await;
+        match step {
+            Ok(Ok(true)) => continue,
+            // Nothing (more) to pack, or a failure logged by
+            // `with_store_blocking` / `finish_pack`: next tick.
+            _ => return true,
         }
     }
 }
