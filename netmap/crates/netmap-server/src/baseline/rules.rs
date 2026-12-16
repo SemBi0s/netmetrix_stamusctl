@@ -86,10 +86,27 @@ pub struct ScanAttempt {
 /// TCP: handshake completed and the server sent something after its SYN-ACK
 /// (`pkts_ts >= 3 && pkts_tc >= 2`); any other protocol: `pkts_tc >= 1`.
 pub fn is_successful(f: &FlowEv) -> bool {
-    if f.proto.eq_ignore_ascii_case("tcp") {
-        f.pkts_ts >= 3 && f.pkts_tc >= 2
+    successful(&f.proto, f.pkts_ts, f.pkts_tc)
+}
+
+fn successful(proto: &str, to_server: u64, to_client: u64) -> bool {
+    if proto.eq_ignore_ascii_case("tcp") {
+        to_server >= 3 && to_client >= 2
     } else {
-        f.pkts_tc >= 1
+        to_client >= 1
+    }
+}
+
+/// The flow was logged server-first: its source port is a service port
+/// ([`kept_src_port`](crate::query::kept_src_port)) and its destination
+/// port is not. Suricata names the side of the first packet it sees the
+/// source, so a connection picked up midstream (after a restart, or when
+/// its handshake was missed) can start with the server's reply.
+pub fn is_reversed(f: &FlowEv) -> bool {
+    use crate::query::kept_src_port;
+    match (f.src_port, f.dst_port) {
+        (Some(s), Some(d)) => kept_src_port(s) && !kept_src_port(d),
+        _ => false,
     }
 }
 
@@ -151,25 +168,33 @@ fn protocol_key(f: &FlowEv) -> Option<String> {
 }
 
 /// What one flow teaches the baseline. The source is the client, the
-/// destination the server. Unsuccessful flows never create keys (§6.2: the
-/// scanned hosts get nothing, the scanner only a `port_scan`); they feed the
-/// scan detector instead.
+/// destination the server, unless the flow was logged server-first
+/// ([`is_reversed`]): then both sides and their packet counts are swapped.
+/// Unsuccessful flows never create keys (§6.2: the scanned hosts get
+/// nothing, the scanner only a `port_scan`); they feed the scan detector
+/// instead, except a reversed one, which is the tail of a connection.
 pub fn observe_flow(f: &FlowEv, nets: &Networks) -> (Vec<Observation>, Option<ScanAttempt>) {
-    let (client, server) = (f.src_ip, f.dst_ip);
+    let reversed = is_reversed(f);
+    let (client, server, server_port, to_server, to_client) = if reversed {
+        (f.dst_ip, f.src_ip, f.src_port, f.pkts_tc, f.pkts_ts)
+    } else {
+        (f.src_ip, f.dst_ip, f.dst_port, f.pkts_ts, f.pkts_tc)
+    };
     let proto = f.proto.to_ascii_lowercase();
     let client_ok = nets.is_internal(client) && !ignored(client);
     let server_ok = nets.is_internal(server) && !ignored(server);
-    if !is_successful(f) {
+    if !successful(&proto, to_server, to_client) {
         // TCP only: one-way UDP (syslog, traps, discovery) is not a scan.
         // Multicast and broadcast peers are never scan targets.
-        let scan = (client_ok && proto == "tcp" && unicast(server)).then(|| ScanAttempt {
-            host: client,
-            peer: server,
-            key: match f.dst_port {
-                Some(p) => format!("{proto}/{p}"),
-                None => proto.clone(),
-            },
-        });
+        let scan =
+            (!reversed && client_ok && proto == "tcp" && unicast(server)).then(|| ScanAttempt {
+                host: client,
+                peer: server,
+                key: match server_port {
+                    Some(p) => format!("{proto}/{p}"),
+                    None => proto.clone(),
+                },
+            });
         return (Vec::new(), scan);
     }
 
@@ -182,7 +207,7 @@ pub fn observe_flow(f: &FlowEv, nets: &Networks) -> (Vec<Observation>, Option<Sc
             peer,
         })
     };
-    let port = f.dst_port.and_then(|p| port_key(&proto, p));
+    let port = server_port.and_then(|p| port_key(&proto, p));
     let app = protocol_key(f);
     if client_ok {
         push(client, ObsKind::Host, String::new(), server);
@@ -323,6 +348,70 @@ mod tests {
             src_mac: None,
             dst_mac: None,
         }
+    }
+
+    fn flow_ports(src: &str, sp: u16, dst: &str, dp: u16, ts: u64, tc: u64) -> FlowEv {
+        FlowEv {
+            src_port: Some(sp),
+            ..flow(src, dst, "TCP", dp, ts, tc)
+        }
+    }
+
+    fn has_key(o: &[Observation], host: &str, kind: ObsKind, key: &str) -> bool {
+        o.iter()
+            .any(|x| x.host == ip(host) && x.kind == kind && x.key == key)
+    }
+
+    #[test]
+    fn reply_logged_first_is_turned_around() {
+        // Picked up midstream: Suricata logged the server's reply as the
+        // flow's source (internet 443 -> internal ephemeral port).
+        let (obs, scan) = observe_flow(
+            &flow_ports("192.0.2.80", 443, "10.0.0.1", 37232, 41, 26),
+            &nets(),
+        );
+        assert!(scan.is_none());
+        assert!(has_key(&obs, "10.0.0.1", ObsKind::DstPort, "tcp/443"));
+        assert!(has(&obs, "10.0.0.1", ObsKind::InternetOut));
+        assert!(!has(&obs, "10.0.0.1", ObsKind::Service));
+        assert!(!has(&obs, "10.0.0.1", ObsKind::InternetIn));
+    }
+
+    #[test]
+    fn reply_logged_first_uses_turned_counts() {
+        // Logged 2 out, 3 back: the client sent 3 and the server 2, which
+        // is successful only once turned around.
+        let (obs, _) = observe_flow(
+            &flow_ports("10.0.0.2", 445, "10.0.0.1", 40001, 2, 3),
+            &nets(),
+        );
+        assert!(has_key(&obs, "10.0.0.2", ObsKind::Service, "tcp/445"));
+        assert!(has_key(&obs, "10.0.0.1", ObsKind::DstPort, "tcp/445"));
+        assert!(!has(&obs, "10.0.0.1", ObsKind::Service));
+    }
+
+    #[test]
+    fn reply_logged_first_is_never_a_scan() {
+        // The tail of a connection looks unsuccessful; it is not an attempt.
+        let (obs, scan) = observe_flow(
+            &flow_ports("10.0.0.2", 445, "10.0.0.1", 40001, 1, 0),
+            &nets(),
+        );
+        assert!(obs.is_empty());
+        assert!(scan.is_none());
+    }
+
+    #[test]
+    fn service_to_service_keeps_its_direction() {
+        let (obs, _) = observe_flow(&flow_ports("10.0.0.1", 53, "10.0.0.2", 53, 3, 2), &nets());
+        assert!(has_key(&obs, "10.0.0.2", ObsKind::Service, "tcp/53"));
+        assert!(!has(&obs, "10.0.0.1", ObsKind::Service));
+        // A client on an ephemeral port is the normal case.
+        let (obs, _) = observe_flow(
+            &flow_ports("10.0.0.1", 40000, "10.0.0.2", 8080, 3, 2),
+            &nets(),
+        );
+        assert!(has_key(&obs, "10.0.0.2", ObsKind::Service, "tcp/8080"));
     }
 
     fn has(o: &[Observation], host: &str, kind: ObsKind) -> bool {
