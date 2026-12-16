@@ -6,13 +6,22 @@
 //! (2026-12-06) stays warm.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
+use netmap_server::api::ReaderPool;
+use netmap_server::api::pool::Cancel;
+use netmap_server::baseline::seed::{SEED_DAYS, SeedProgress, prepare, seed_step};
 use netmap_server::baseline::state::SEED_STATE;
-use netmap_server::baseline::store::meta_set;
+use netmap_server::baseline::store::{meta_get, meta_set};
+use netmap_server::baseline::volume::{HourStep, evaluate_next_hour};
 use netmap_server::eve::*;
 use netmap_server::net::{Networks, parse_ip};
+use netmap_server::query::dashboards::{self, GRAPH_MAX_EDGES};
+use netmap_server::query::host::{self, FlowFilter};
+use netmap_server::query::ports::{self, PortSide};
+use netmap_server::query::{Params, QueryError};
 use netmap_server::rollup::Aggregator;
 use netmap_server::store::{
     Batch, Checkpoint, Retention, Store, StoreConfig, ThawCache, is_cold_day, thaw_rel,
@@ -504,4 +513,280 @@ fn views_ignore_cold_rows() {
     drop(s);
     let s = open(&dir);
     assert_eq!(count(&s, "SELECT count(*) FROM v_flows"), 5 + 1);
+}
+
+// ---------------------------------------------------------------------------
+// Reading cold days (Task 3): API queries unpack on demand, the baseline
+// never does.
+// ---------------------------------------------------------------------------
+
+/// A host of the generated flows (`flow_n` sources are 10.0.2.0..200).
+fn some_host(s: &Store) -> u128 {
+    s.reader()
+        .unwrap()
+        .query_row(
+            &format!(
+                "SELECT src_ip::VARCHAR FROM v_flows WHERE day = DATE '{D9}' \
+                 GROUP BY 1 ORDER BY count(*) DESC, 1 LIMIT 1"
+            ),
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .map(|s| s.parse::<u128>().unwrap())
+        .unwrap()
+}
+
+fn params(from: &str) -> Params {
+    let mut p = Params::new("live", t(&format!("{from}T00:00:00Z")), now());
+    p.now = now();
+    p
+}
+
+/// `graph`, `host_summary`, `host_flows` and `ports` over `[from, now)`
+/// through the pool, as JSON.
+async fn api_results(pool: &Arc<ReaderPool>, from: &str, host: u128) -> Vec<String> {
+    let nets = Arc::new(Networks::parse("10.0.0.0/8,192.168.0.0/16", "").unwrap());
+    let p = Arc::new(params(from));
+    let mut out = Vec::new();
+    let (pp, n) = (p.clone(), nets.clone());
+    let g = pool
+        .run(move |c, d| dashboards::graph(c, d, &pp, &n, 300, GRAPH_MAX_EDGES))
+        .await
+        .unwrap();
+    out.push(serde_json::to_string(&g).unwrap());
+    let (pp, n) = (p.clone(), nets.clone());
+    let h = pool
+        .run(move |c, d| host::host_summary(c, d, &pp, &n, host))
+        .await
+        .unwrap();
+    assert!(h.is_some());
+    out.push(serde_json::to_string(&h).unwrap());
+    let pp = p.clone();
+    let f = pool
+        .run(move |c, d| host::host_flows(c, d, &pp, host, &FlowFilter::default(), None, 5_000))
+        .await
+        .unwrap();
+    out.push(serde_json::to_string(&f).unwrap());
+    let pp = p.clone();
+    let ports = pool
+        .run(move |c, d| ports::ports(c, d, &pp, PortSide::Dst, 50))
+        .await
+        .unwrap();
+    out.push(serde_json::to_string(&ports).unwrap());
+    out
+}
+
+fn thaw_files(dir: &Path) -> Vec<PathBuf> {
+    files_under(&dir.join("thaw"))
+}
+
+#[tokio::test]
+async fn queries_over_cold_days_match_warm_results() {
+    let dir = TempDir::new().unwrap();
+    let mut s = store_with_history(&dir, 300);
+    seed_done(&s);
+    let host = some_host(&s);
+    let pool = Arc::new(ReaderPool::new(&s, 2).unwrap());
+    let warm = api_results(&pool, D9, host).await;
+    assert!(warm[2].contains("2026-11-30"), "D9 flows read: {}", warm[2]);
+    pack_all(&mut s, now());
+    assert!(is_cold(&s, "flows", D9) && is_cold(&s, "conv_1h", D8));
+    let cold = api_results(&pool, D9, host).await;
+    for (w, c) in warm.iter().zip(&cold) {
+        assert_eq!(w, c);
+    }
+    // The copies were unpacked for the queries, and are unpinned now.
+    let thawed = thaw_files(dir.path());
+    assert!(!thawed.is_empty());
+    let cache = ThawCache::for_dir(dir.path());
+    for rel in parts(&s, "flows", D9, true) {
+        assert!(!cache.is_pinned(&rel), "{rel} still pinned");
+    }
+    // Unpacked copies are reused: the same results again.
+    assert_eq!(api_results(&pool, D9, host).await, warm);
+}
+
+#[tokio::test]
+async fn query_inside_the_boundary_unpacks_nothing() {
+    let dir = TempDir::new().unwrap();
+    let mut s = store_with_history(&dir, 50);
+    seed_done(&s);
+    let host = some_host(&s);
+    pack_all(&mut s, now());
+    let pool = Arc::new(ReaderPool::new(&s, 2).unwrap());
+    let _ = api_results(&pool, "2026-12-07", host).await;
+    assert!(thaw_files(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn day_packed_between_rounds_is_still_read() {
+    let dir = TempDir::new().unwrap();
+    let s = store_with_history(&dir, 300);
+    seed_done(&s);
+    let host = some_host(&s);
+    let pool = Arc::new(ReaderPool::new(&s, 2).unwrap());
+    let p = Arc::new(params(D9));
+    let flows = |pool: &Arc<ReaderPool>, hook: Option<Arc<Mutex<Store>>>| {
+        let (pool, p) = (pool.clone(), p.clone());
+        let rounds = Arc::new(AtomicUsize::new(0));
+        let r = rounds.clone();
+        async move {
+            let page = pool
+                .run(move |c, d| {
+                    let res = host::host_flows(c, d, &p, host, &FlowFilter::default(), None, 5_000);
+                    if r.fetch_add(1, Ordering::SeqCst) == 0
+                        && let Some(st) = &hook
+                    {
+                        // Every other eligible day is packed (and its warm
+                        // parts unlinked) between this round and the next.
+                        pack_all(&mut st.lock().unwrap(), now());
+                    }
+                    res
+                })
+                .await
+                .unwrap();
+            (
+                serde_json::to_string(&page).unwrap(),
+                rounds.load(Ordering::SeqCst),
+            )
+        }
+    };
+    let (warm, rounds) = flows(&pool, None).await;
+    assert_eq!(rounds, 1);
+    let mut s = s;
+    // One table-day packed before the query: its first round needs it.
+    assert!(s.pack_next(now(), 7).unwrap());
+    let first = count(&s, "SELECT count(*) FROM archive_parts WHERE cold");
+    assert_eq!(first, 1);
+    let store = Arc::new(Mutex::new(s));
+    let (cold, rounds) = flows(&pool, Some(store.clone())).await;
+    assert_eq!(cold, warm);
+    assert!(rounds >= 3, "rounds: {rounds}");
+    let s = store.lock().unwrap();
+    assert!(is_cold(&s, "flows", D9) && is_cold(&s, "flows", D8));
+    assert!(parts(&s, "flows", D9, false).is_empty());
+}
+
+#[test]
+fn baseline_never_unpacks() {
+    let dir = TempDir::new().unwrap();
+    let mut s = store_with_history(&dir, 50);
+    seed_done(&s);
+    // Learned from ten days before D9 on: the volume check would look at
+    // every hour of D9 and D8.
+    let c = s.reader().unwrap();
+    let first = t(&format!("{D9}T00:00:00Z")) - Duration::days(10);
+    for h in 0..72 {
+        let at = (first + Duration::hours(h)).format("%Y-%m-%dT%H:00:00Z");
+        meta_set(&c, &format!("learned_hour:{at}"), "1").unwrap();
+    }
+    pack_all(&mut s, now());
+    // Late rows on a packed day: a warm part next to the cold file.
+    let late = t(&format!("{D9}T22:00:00Z"));
+    s.write_batch(&batch(vec![flow_n(late, 900_001)])).unwrap();
+    s.roll_over(now()).unwrap();
+    assert_eq!(parts(&s, "host_1h", D9, false).len(), 1);
+    assert!(is_cold(&s, "host_1h", D9));
+
+    let settings = netmap_server::baseline::settings::builtin();
+    let mut conn = s.reader().unwrap();
+    let mut evaluated = Vec::new();
+    let mut steps = 0;
+    while let Some(step) = evaluate_next_hour(&mut conn, &settings, now(), now()).unwrap() {
+        steps += 1;
+        assert!(steps < 10_000, "volume check does not end");
+        if let HourStep::Evaluated(h) = step {
+            evaluated.push(h);
+        }
+    }
+    let cold_days = [date(D9), date(D8)];
+    assert!(
+        evaluated
+            .iter()
+            .all(|h| !cold_days.contains(&h.date_naive())),
+        "cold hours evaluated: {evaluated:?}"
+    );
+    assert!(evaluated.iter().any(|h| h.date_naive() == date(D3)));
+    for h in [
+        format!("{D9}T10:00:00Z"),
+        format!("{D9}T22:00:00Z"),
+        format!("{D8}T10:00:00Z"),
+    ] {
+        assert_eq!(
+            count(
+                &s,
+                &format!("SELECT count(*) FROM baseline_hours_done WHERE hour = TIMESTAMPTZ '{h}'")
+            ),
+            1,
+            "{h} not done"
+        );
+    }
+    assert_eq!(
+        count(
+            &s,
+            &format!(
+                "SELECT count(*) FROM baseline_alert_log WHERE first_at::DATE IN (DATE '{D9}', DATE '{D8}')"
+            )
+        ),
+        0
+    );
+
+    // The seed plan lists no cold day (a day with only late warm rows next
+    // to its cold file is listed: those rows are warm), and seeding ends
+    // without unpacking.
+    meta_set(&c, SEED_STATE, "running").unwrap();
+    let store = Mutex::new(s);
+    prepare(&store, now()).unwrap();
+    let days = meta_get(&store.lock().unwrap().reader().unwrap(), SEED_DAYS)
+        .unwrap()
+        .unwrap();
+    assert!(!days.contains(D8), "{days}");
+    assert!(days.contains(D3), "{days}");
+    let nets = Networks::parse("10.0.0.0/8,192.168.0.0/16", "").unwrap();
+    let mut n = 0;
+    while seed_step(&store, &settings, &nets, now()).unwrap() != SeedProgress::Done {
+        n += 1;
+        assert!(n < 100, "seeding does not end");
+    }
+    assert!(thaw_files(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn unpack_failure_is_a_clear_error() {
+    let dir = TempDir::new().unwrap();
+    let mut s = store_with_history(&dir, 20);
+    seed_done(&s);
+    let host = some_host(&s);
+    pack_all(&mut s, now());
+    let cold = parts(&s, "flows", D9, true);
+    std::fs::remove_file(dir.path().join(&cold[0])).unwrap();
+    let pool = Arc::new(ReaderPool::new(&s, 2).unwrap());
+    let p = params(D9);
+    let permit = pool.permit().await;
+    let r = pool
+        .run_blocking(permit, &Cancel::new(), |c, d| {
+            host::host_flows(c, d, &p, host, &FlowFilter::default(), None, 100)
+        })
+        .unwrap();
+    let e = match r {
+        Err(QueryError::Internal(e)) => format!("{e:#}"),
+        Err(e) => panic!("unexpected error {e}"),
+        Ok(_) => panic!("query succeeded without its cold file"),
+    };
+    assert!(e.contains("archived day 2026-11-30"), "{e}");
+    let tmp: Vec<_> = thaw_files(dir.path())
+        .into_iter()
+        .filter(|p| p.to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(tmp.is_empty(), "{tmp:?}");
+    // The same query through `run`: a 500, and the pool still works.
+    let pp = Arc::new(params(D9));
+    let r = pool
+        .run(move |c, d| host::host_flows(c, d, &pp, host, &FlowFilter::default(), None, 100))
+        .await;
+    assert!(r.is_err());
+    let pp = Arc::new(params("2026-12-07"));
+    pool.run(move |c, d| host::host_flows(c, d, &pp, host, &FlowFilter::default(), None, 100))
+        .await
+        .unwrap();
 }

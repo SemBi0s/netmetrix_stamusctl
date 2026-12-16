@@ -21,14 +21,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use duckdb::{Connection, InterruptHandle};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::error;
 
 use super::error::{ApiError, BUSY_MESSAGE};
-use crate::query::QResult;
-use crate::store::Store;
+use crate::query::{QResult, QueryError};
+use crate::store::{ColdMissing, Store, ThawCache, ThawGuard};
 
 /// Connections in the pool (Task 9: 4).
 pub const POOL_SIZE: usize = 4;
@@ -36,6 +36,10 @@ pub const POOL_SIZE: usize = 4;
 /// Requests that may wait for a connection at once; the next ones get a 503
 /// right away instead of piling up.
 pub const MAX_WAITING: usize = 64;
+
+/// Runs of one query closure at most: the first, then one per round of
+/// cold files unpacked ([`ReaderPool::run_blocking`]).
+pub const MAX_COLD_ROUNDS: usize = 10;
 
 /// Period at which a cancelled run is interrupted again until it ends.
 pub const REINTERRUPT_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
@@ -190,11 +194,12 @@ impl ReaderPool {
     }
 
     /// Runs `f` on a pooled connection on the blocking pool; query errors
-    /// map to API errors (internal ones logged), a panic to a 500.
+    /// map to API errors (internal ones logged), a panic to a 500. `f` may
+    /// run more than once (see [`ReaderPool::run_blocking`]).
     pub async fn run<T, F>(self: &Arc<Self>, f: F) -> Result<T, ApiError>
     where
         T: Send + 'static,
-        F: FnOnce(&Connection, &Path) -> QResult<T> + Send + 'static,
+        F: Fn(&Connection, &Path) -> QResult<T> + Send + 'static,
     {
         let permit = self.queued_permit().await?;
         let pool = self.clone();
@@ -212,11 +217,17 @@ impl ReaderPool {
 
     /// Runs `f` on a pooled connection on the current (blocking) thread,
     /// holding `permit` until it returns; `cancel` interrupts it.
+    ///
+    /// **Cold days.** When `f` fails with [`ColdMissing`] (its range reads
+    /// packed days whose copies are not pinned), the listed files are
+    /// unpacked and pinned, with no transaction open, and `f` runs again; at
+    /// most [`MAX_COLD_ROUNDS`] runs. A day packed between two runs is simply
+    /// listed by the next one. The pins are released when this returns.
     pub fn run_blocking<T>(
         &self,
         permit: OwnedSemaphorePermit,
         cancel: &Cancel,
-        f: impl FnOnce(&Connection, &Path) -> QResult<T>,
+        f: impl Fn(&Connection, &Path) -> QResult<T>,
     ) -> Result<QResult<T>, Panicked> {
         if cancel.is_cancelled() {
             return Ok(Err(
@@ -227,44 +238,80 @@ impl ReaderPool {
             Ok(c) => c,
             Err(e) => return Ok(Err(e.into())),
         };
-        *lock(&cancel.0.running) = Some(conn.interrupt_handle());
-        // A cancel that came before the handle was published did not see
-        // it: do not start at all. A later one finds the handle.
-        if cancel.is_cancelled() {
-            *lock(&cancel.0.running) = None;
-            // It may have been interrupted meanwhile: never reuse it.
-            drop(conn);
-            drop(permit);
-            return Ok(Err(
-                anyhow::anyhow!("query cancelled before it started").into()
-            ));
-        }
-        let out = catch_unwind(AssertUnwindSafe(|| f(&conn, &self.data_dir)));
-        // Not interruptible any more from here on.
-        *lock(&cancel.0.running) = None;
-        match out {
-            Ok(r) => {
-                if cancel.is_cancelled() {
-                    // Its interrupt state is unknown: never reuse it.
-                    drop(conn);
-                } else {
-                    lock(&self.idle).push(conn);
-                }
-                drop(permit);
-                Ok(r)
-            }
-            Err(payload) => {
-                let msg = payload
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "panic".into());
-                error!(panic = %msg, "API query panicked; its connection is replaced");
+        // Unpinned when this returns (after the last run).
+        let mut pins: Vec<ThawGuard> = Vec::new();
+        let mut round = 1;
+        loop {
+            *lock(&cancel.0.running) = Some(conn.interrupt_handle());
+            // A cancel that came before the handle was published did not
+            // see it: do not start at all. A later one finds the handle.
+            if cancel.is_cancelled() {
+                *lock(&cancel.0.running) = None;
+                // It may have been interrupted meanwhile: never reuse it.
                 drop(conn);
                 drop(permit);
-                Err(Panicked)
+                return Ok(Err(
+                    anyhow::anyhow!("query cancelled before it started").into()
+                ));
             }
+            let out = catch_unwind(AssertUnwindSafe(|| f(&conn, &self.data_dir)));
+            // Not interruptible any more from here on.
+            *lock(&cancel.0.running) = None;
+            let out = match out {
+                Ok(Err(QueryError::Internal(e)))
+                    if round < MAX_COLD_ROUNDS && e.downcast_ref::<ColdMissing>().is_some() =>
+                {
+                    let files = &e.downcast_ref::<ColdMissing>().expect("checked").files;
+                    match self.unpack(files) {
+                        Ok(g) => {
+                            pins.extend(g);
+                            round += 1;
+                            // Checked at the top of the next round.
+                            continue;
+                        }
+                        Err(e) => Ok(Err(QueryError::Internal(e))),
+                    }
+                }
+                out => out,
+            };
+            return match out {
+                Ok(r) => {
+                    if cancel.is_cancelled() {
+                        // Its interrupt state is unknown: never reuse it.
+                        drop(conn);
+                    } else {
+                        lock(&self.idle).push(conn);
+                    }
+                    drop(permit);
+                    Ok(r)
+                }
+                Err(payload) => {
+                    let msg = payload
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "panic".into());
+                    error!(panic = %msg, "API query panicked; its connection is replaced");
+                    drop(conn);
+                    drop(permit);
+                    Err(Panicked)
+                }
+            };
         }
+    }
+
+    /// Unpacks and pins the cold `files`, one after another (the cache
+    /// unpacks one file at a time anyway); an error names the day.
+    fn unpack(&self, files: &[String]) -> Result<Vec<ThawGuard>> {
+        let cache = ThawCache::for_dir(&self.data_dir);
+        let mut pins = Vec::with_capacity(files.len());
+        for f in files {
+            let g = cache
+                .pin(std::slice::from_ref(f))
+                .with_context(|| format!("unpacking {}", archived_day(f)))?;
+            pins.push(g);
+        }
+        Ok(pins)
     }
 
     /// An idle connection, or a fresh clone (after a panic dropped one).
@@ -273,6 +320,16 @@ impl ReaderPool {
             return Ok(c);
         }
         Ok(lock(&self.seed).try_clone()?)
+    }
+}
+
+/// `cold/<table>/dataset=<d>/day=<D>/…` → "the archived day D of <table>".
+fn archived_day(cold_rel: &str) -> String {
+    let mut parts = cold_rel.split('/');
+    let table = parts.nth(1).unwrap_or("?");
+    match cold_rel.split('/').find_map(|p| p.strip_prefix("day=")) {
+        Some(day) => format!("the archived day {day} of {table}"),
+        None => format!("the archived file {cold_rel}"),
     }
 }
 

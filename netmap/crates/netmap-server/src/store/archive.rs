@@ -52,7 +52,7 @@ use duckdb::types::Value;
 use duckdb::{Connection, params};
 use tracing::{error, info};
 
-use super::cold::{ThawCache, compress_file, decompress_file};
+use super::cold::{ThawCache, compress_file, decompress_file, thaw_rel};
 use super::{Store, ts};
 
 /// Live data stays hot until this long after the end of its UTC day.
@@ -351,6 +351,15 @@ fn refresh_view(conn: &Connection, data_dir: &Path, t: &Table) -> Result<()> {
         .with_context(|| format!("refreshing view v_{}", t.name))
 }
 
+/// Cold archive files an API query needs unpacked first ([`scan_sql`]):
+/// the reader pool pins (unpacks) `files` and runs the query again.
+#[derive(Debug, thiserror::Error)]
+#[error("cold archive files must be unpacked first")]
+pub struct ColdMissing {
+    /// Cold file paths, relative to the data directory.
+    pub files: Vec<String>,
+}
+
 /// Query source for one archived table, restricted to `dataset` and the
 /// inclusive UTC day range `[from, to]`: the hot table filtered on both,
 /// `UNION ALL BY NAME` a `read_parquet` of **only** the parts of that dataset
@@ -360,8 +369,12 @@ fn refresh_view(conn: &Connection, data_dir: &Path, t: &Table) -> Result<()> {
 /// - Run the `archive_parts` read and the query in **one read transaction**
 ///   on the same connection: a part committed in between would otherwise
 ///   leave its rows neither hot (deleted) nor listed (not yet read).
-/// - Cold rows (packed days, see [`Store::pack_next`]) are not listed yet:
-///   only warm parts and the hot table are read.
+/// - Cold rows (packed days, see [`Store::pack_next`]) are read through
+///   their unpacked copy when the [`ThawCache`] has it pinned. Otherwise the
+///   call fails with [`ColdMissing`] listing every unpinned cold file of the
+///   range (it never unpacks: that runs outside any transaction, see
+///   `ReaderPool::run_blocking`). For API queries; the baseline uses
+///   [`scan_sql_warm`].
 /// - Always also bound `ts`/`bucket` in the outer query; IP filters cannot
 ///   use Parquet statistics (IPs are stored as `_hi`/`_lo` and rebuilt), so
 ///   a query on a host must carry a day/time bound to stay cheap.
@@ -373,15 +386,60 @@ pub fn scan_sql(
     from: NaiveDate,
     to: NaiveDate,
 ) -> Result<(String, Vec<Value>)> {
+    scan_sql_mode(conn, data_dir, table_name, dataset, from, to, true)
+}
+
+/// [`scan_sql`] ignoring cold rows (as if packed days held no archived
+/// rows): never needs an unpack. For the baseline (`baseline/*`) only.
+pub fn scan_sql_warm(
+    conn: &Connection,
+    data_dir: &Path,
+    table_name: &str,
+    dataset: &str,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<(String, Vec<Value>)> {
+    scan_sql_mode(conn, data_dir, table_name, dataset, from, to, false)
+}
+
+fn scan_sql_mode(
+    conn: &Connection,
+    data_dir: &Path,
+    table_name: &str,
+    dataset: &str,
+    from: NaiveDate,
+    to: NaiveDate,
+    with_cold: bool,
+) -> Result<(String, Vec<Value>)> {
     let t = table(table_name)?;
     let (from, to) = (from.to_string(), to.to_string());
-    let files: Vec<String> = conn
+    let rows: Vec<(String, bool)> = conn
         .prepare(
-            "SELECT file FROM archive_parts WHERE table_name = ? AND dataset = ? \
-             AND day BETWEEN ?::DATE AND ?::DATE AND NOT cold ORDER BY file",
+            "SELECT file, cold FROM archive_parts WHERE table_name = ? AND dataset = ? \
+             AND day BETWEEN ?::DATE AND ?::DATE ORDER BY file",
         )?
-        .query_map(params![t.name, dataset, from, to], |r| r.get(0))?
+        .query_map(params![t.name, dataset, from, to], |r| {
+            Ok((r.get(0)?, r.get::<_, Option<bool>>(1)?.unwrap_or(false)))
+        })?
         .collect::<Result<_, _>>()?;
+    let mut files = Vec::with_capacity(rows.len());
+    let mut missing = Vec::new();
+    let mut cache = None;
+    for (file, cold) in rows {
+        if !cold {
+            files.push(file);
+        } else if with_cold {
+            let cache = cache.get_or_insert_with(|| ThawCache::for_dir(data_dir));
+            if cache.is_pinned(&file) {
+                files.push(thaw_rel(&file)?);
+            } else {
+                missing.push(file);
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(anyhow::Error::new(ColdMissing { files: missing }));
+    }
     let hot = format!(
         "SELECT * FROM {} WHERE dataset = ? AND day BETWEEN ?::DATE AND ?::DATE",
         t.name

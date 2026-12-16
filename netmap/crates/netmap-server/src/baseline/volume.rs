@@ -53,7 +53,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Duration, DurationRound, TimeZone, Timelike, Utc};
+use chrono::{DateTime, Duration, DurationRound, NaiveDate, NaiveTime, TimeZone, Timelike, Utc};
 use duckdb::types::Value as DbValue;
 use duckdb::{Connection, OptionalExt, Transaction, appender_params_from_iter, params};
 use netmap_types::{AlertKind, BaselineSettings};
@@ -211,9 +211,11 @@ pub fn evaluate_next_hour(
         return Ok(None);
     };
     let dir = data_dir(&tx)?;
-    let next = next_hour_with_flows(&tx, &dir, from, to).context(HourFailed(from))?;
-    // Not done and without a live flow: outage hours.
+    let cold = cold_days(&tx, from, to).context(HourFailed(from))?;
+    let next = next_hour_with_flows(&tx, &dir, from, to, &cold).context(HourFailed(from))?;
+    // Not done and without a live flow (outage hours), or in cold storage.
     let skip_to = next.map_or(to, |h| h - Duration::hours(1));
+    log_cold_hours(&cold, from, skip_to);
     let skipped = if skip_to >= from {
         tx.execute(
             "INSERT INTO baseline_hours_done (hour)
@@ -292,8 +294,9 @@ fn next_hour_with_flows(
     dir: &std::path::Path,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
+    cold: &BTreeSet<NaiveDate>,
 ) -> Result<Option<DateTime<Utc>>> {
-    let (sql, mut p) = crate::store::scan_sql(
+    let (sql, mut p) = crate::store::scan_sql_warm(
         tx,
         dir,
         "host_1h",
@@ -321,6 +324,10 @@ fn next_hour_with_flows(
         let Some(h) = Utc.timestamp_opt(s, 0).single() else {
             continue;
         };
+        // Late rows next to a cold file: the hour is incomplete without it.
+        if cold.contains(&h.date_naive()) {
+            continue;
+        }
         let minutes = live_minutes(tx, dir, h)?;
         if minutes == 0 || minutes >= MIN_COVERED_MINUTES {
             return Ok(Some(h));
@@ -336,10 +343,45 @@ fn next_hour_with_flows(
     Ok(None)
 }
 
+/// The days of `[from, to]` whose `host_1h` rows are (partly) in cold
+/// storage. The baseline never unpacks them ([`crate::store::scan_sql_warm`]):
+/// their hours are marked done, unevaluated.
+fn cold_days(
+    tx: &Transaction,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<BTreeSet<NaiveDate>> {
+    tx.prepare(
+        "SELECT DISTINCT day::VARCHAR FROM archive_parts WHERE table_name = 'host_1h' \
+         AND dataset = 'live' AND cold AND day BETWEEN ?::DATE AND ?::DATE",
+    )?
+    .query_map(
+        params![from.date_naive().to_string(), to.date_naive().to_string()],
+        |r| r.get::<_, String>(0),
+    )?
+    .map(|d| Ok(NaiveDate::parse_from_str(&d?, "%Y-%m-%d")?))
+    .collect::<Result<_>>()
+    .context("listing cold days")
+}
+
+/// Logs the hours of `[from, to]` (being marked done) that fall on a cold
+/// day, once per day.
+fn log_cold_hours(cold: &BTreeSet<NaiveDate>, from: DateTime<Utc>, to: DateTime<Utc>) {
+    for &day in cold {
+        let start = Utc.from_utc_datetime(&day.and_time(NaiveTime::MIN));
+        let (first, last) = (start.max(from), (start + Duration::hours(23)).min(to));
+        if first <= last {
+            tracing::info!(%day, first = %first, last = %last,
+                hours = (last - first).num_hours() + 1,
+                "hour data is in cold storage; not evaluated");
+        }
+    }
+}
+
 /// The minutes of hour `h` holding live flows (`host_1m` buckets).
 fn live_minutes(tx: &Transaction, dir: &std::path::Path, h: DateTime<Utc>) -> Result<i64> {
     let (sql, mut p) =
-        crate::store::scan_sql(tx, dir, "host_1m", "live", h.date_naive(), h.date_naive())?;
+        crate::store::scan_sql_warm(tx, dir, "host_1m", "live", h.date_naive(), h.date_naive())?;
     p.extend([ts(h), ts(h + Duration::hours(1))]);
     tx.query_row(
         &format!(
@@ -449,8 +491,10 @@ fn evaluate_hour(
     now: DateTime<Utc>,
 ) -> Result<()> {
     let day = h.date_naive();
-    let (host_sql, host_params) = crate::store::scan_sql(tx, dir, "host_1h", "live", day, day)?;
-    let (conv_sql, conv_params) = crate::store::scan_sql(tx, dir, "conv_1h", "live", day, day)?;
+    let (host_sql, host_params) =
+        crate::store::scan_sql_warm(tx, dir, "host_1h", "live", day, day)?;
+    let (conv_sql, conv_params) =
+        crate::store::scan_sql_warm(tx, dir, "conv_1h", "live", day, day)?;
     let gates = Gates::load(tx, s, h, now)?;
 
     // Hosts of the hour; only known (internal) ones get a profile.
