@@ -332,7 +332,7 @@ pub fn SettingsPage() -> impl IntoView {
                 <p class="graphe__legend">"Détection des écarts à la ligne de base du trafic direct"</p>
             </div>
             {move || load_error.get().map(|m| view! { <ErrorBanner message=m /> })}
-            {move || (!loaded.get() && load_error.with(Option::is_none)).then(|| view! { <LoadingBar /> })}
+            {move || (!loaded.get() && load_error.with(Option::is_none)).then(|| view! { <LoadingBar no_cold_note=true /> })}
             <Show when=move || loaded.get()>
                 <div class="parametres__layout">
                     <Card padding="16px">{fields}</Card>

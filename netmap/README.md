@@ -37,6 +37,7 @@ Netmap reads environment variables only. An empty variable counts as unset.
 | `NETMAP_RETENTION_MINUTE_DAYS` | `7` | Minute rollups. |
 | `NETMAP_RETENTION_HOUR_DAYS` | `365` | Hour rollups. |
 | `NETMAP_RETENTION_REPLAY_DAYS` | `30` | Replays, counted from their last import. |
+| `NETMAP_COLD_AFTER_DAYS` | `7` | Live archive days older than this are packed into zstd cold files, unpacked only when an API query needs them. `0` disables packing; 1 to 6 is refused at startup. |
 | `NETMAP_MEMORY_LIMIT` | `512MB` | DuckDB `memory_limit` (set by the nmxstamusctl template from `netmap.memoryLimit`). |
 | `NETMAP_DUCKDB_MEMORY_LIMIT` | unset | Same, outside the template; wins over `NETMAP_MEMORY_LIMIT`. |
 | `NETMAP_GRAPH_MAX_EDGES` | `2500` | Edge cap of the Graphe page. |

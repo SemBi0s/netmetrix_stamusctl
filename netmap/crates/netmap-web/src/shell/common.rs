@@ -1,3 +1,5 @@
+use super::AppCtx;
+use chrono::{DateTime, Duration, Utc};
 use leptos::prelude::*;
 
 #[component]
@@ -16,12 +18,43 @@ pub fn EmptyState(
     }
 }
 
+/// Whether a view of `dataset` starting at `range_start` reads days the
+/// server has packed (older than `cold_after_days`), so its first answer
+/// may wait on their decompression. Only the live dataset is packed;
+/// `None`: packing is off.
+pub fn reaches_cold(
+    dataset: &str,
+    range_start: DateTime<Utc>,
+    now: DateTime<Utc>,
+    cold_after_days: Option<u32>,
+) -> bool {
+    dataset == crate::state::LIVE
+        && cold_after_days.is_some_and(|d| range_start < now - Duration::days(i64::from(d)))
+}
+
 #[component]
-pub fn LoadingBar() -> impl IntoView {
+pub fn LoadingBar(
+    /// For loads that make no range query (Paramètres): never show the
+    /// unpacking note.
+    #[prop(optional)]
+    no_cold_note: bool,
+) -> impl IntoView {
+    // Outside the shell (no context) there is no range to look at.
+    let ctx = use_context::<AppCtx>();
+    let unpacking = move || {
+        ctx.filter(|_| !no_cold_note).is_some_and(|c| {
+            let now = crate::api::now();
+            let (dataset, start) = c.state.with(|st| (st.dataset.clone(), st.window(now).0));
+            reaches_cold(&dataset, start, now, c.cold_after_days.get())
+        })
+    };
     view! {
         <div class="loading-bar" role="progressbar" aria-label="Chargement en cours">
             <span class="loading-bar__fill"></span>
         </div>
+        {move || {
+            unpacking().then(|| view! { <p class="loading-note" role="status">"Décompression des jours archivés…"</p> })
+        }}
     }
 }
 
@@ -127,4 +160,34 @@ pub fn refocus_if_lost(fallback: impl FnOnce() -> Option<web_sys::HtmlElement> +
 pub fn find_html(sel: &str) -> Option<web_sys::HtmlElement> {
     let el = document().query_selector(sel).ok().flatten()?;
     wasm_bindgen::JsCast::dyn_into::<web_sys::HtmlElement>(el).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::LIVE;
+    use chrono::TimeZone;
+
+    #[test]
+    fn reaches_cold_when_the_range_starts_before_the_threshold() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 16, 12, 0, 0).unwrap();
+        assert!(reaches_cold(LIVE, now - Duration::days(8), now, Some(7)));
+        assert!(!reaches_cold(LIVE, now - Duration::days(6), now, Some(7)));
+        assert!(!reaches_cold(LIVE, now - Duration::days(30), now, None));
+        // Replays are never packed.
+        assert!(!reaches_cold(
+            "replay-1",
+            now - Duration::days(30),
+            now,
+            Some(7)
+        ));
+        // The threshold itself is still warm.
+        assert!(!reaches_cold(LIVE, now - Duration::days(7), now, Some(7)));
+        assert!(reaches_cold(
+            LIVE,
+            now - Duration::days(7) - Duration::seconds(1),
+            now,
+            Some(7)
+        ));
+    }
 }
