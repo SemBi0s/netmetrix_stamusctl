@@ -11,7 +11,11 @@ use duckdb::types::{TimeUnit, Value};
 use duckdb::{Appender, Config, Connection, OptionalExt, appender_params_from_iter, params};
 
 mod archive;
+mod cold;
 pub use archive::{HOST_RETENTION_DAYS, Retention, dataset_dir_name, scan_sql};
+pub use cold::{
+    COLD_LEVEL, THAW_KEEP, ThawCache, ThawGuard, compress_file, decompress_file, thaw_rel,
+};
 
 pub use crate::baseline::state::BaselineDelta;
 use crate::eve::Event;
