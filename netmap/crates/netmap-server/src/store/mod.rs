@@ -11,7 +11,16 @@ use duckdb::types::{TimeUnit, Value};
 use duckdb::{Appender, Config, Connection, OptionalExt, appender_params_from_iter, params};
 
 mod archive;
-pub use archive::{HOST_RETENTION_DAYS, Retention, dataset_dir_name, scan_sql};
+mod cold;
+pub use archive::{
+    ColdMissing, HOST_RETENTION_DAYS, PACK_UNLINK_GRACE, PART_RETRY, PackPlan, PackStopped,
+    PackedFile, Retention, dataset_dir_name, is_cold_day, prepare_pack, scan_sql, scan_sql_warm,
+    with_cold_pins,
+};
+pub use cold::{
+    COLD_LEVEL, THAW_KEEP, ThawCache, ThawGuard, compress_file, compress_file_until,
+    decompress_file, thaw_rel,
+};
 
 pub use crate::baseline::state::BaselineDelta;
 use crate::eve::Event;
@@ -51,7 +60,9 @@ pub struct Store {
     data_dir: PathBuf,
     /// Parts unlisted by retention/`delete_dataset`, unlinked at the next
     /// maintenance call (lost on exit: the open-time cleanup removes them).
-    pending_unlink: Vec<String>,
+    /// With a not-before time for those unlisted by packing (`None`: at the
+    /// next maintenance call).
+    pending_unlink: Vec<(String, Option<DateTime<Utc>>)>,
     /// Archive parts `(table, dataset, day)` whose export failed, with the
     /// time they may be tried again; skipped until then so one bad part
     /// never blocks the others (see `archive`).
@@ -59,6 +70,13 @@ pub struct Store {
         std::collections::HashMap<(String, String, String), chrono::DateTime<chrono::Utc>>,
     /// Test hook: the next `write_batch` fails just before its commit.
     fail_next_commit: bool,
+    /// Test hook: the next pack stops before its commit (see `archive`).
+    fail_next_pack: bool,
+    /// Test hook: the next pack's verification finds a mismatch.
+    corrupt_next_pack: bool,
+    /// The unpacked copies of cold files ([`ThawCache::for_dir`] of
+    /// `data_dir`), kept for the life of the process.
+    thaw: std::sync::Arc<ThawCache>,
 }
 
 impl Store {
@@ -94,7 +112,16 @@ impl Store {
             pending_unlink: Vec::new(),
             failed_parts: std::collections::HashMap::new(),
             fail_next_commit: false,
+            fail_next_pack: false,
+            corrupt_next_pack: false,
+            thaw: ThawCache::for_dir(&cfg.data_dir),
         })
+    }
+
+    /// The thaw cache of this data directory: the reader pool pins cold
+    /// files through it, the maintenance loop sweeps it.
+    pub fn thaw_cache(&self) -> std::sync::Arc<ThawCache> {
+        std::sync::Arc::clone(&self.thaw)
     }
 
     /// A new connection to the same database, for queries.

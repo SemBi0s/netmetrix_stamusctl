@@ -374,4 +374,15 @@ mod tests {
         let values: Vec<_> = res.headers().get_all(CACHE_CONTROL).iter().collect();
         assert_eq!(values, ["no-store"]);
     }
+
+    /// Warm parts unlisted by a pack must outlive any read that may have
+    /// listed them, the longest being a CSV export.
+    #[test]
+    fn pack_unlink_grace_outlives_an_export() {
+        let grace = crate::store::PACK_UNLINK_GRACE
+            .to_std()
+            .expect("a positive grace");
+        assert!(grace > Limits::default().export_deadline);
+        assert!(grace > Limits::default().request_timeout);
+    }
 }

@@ -260,7 +260,7 @@ pub fn host_known(c: &Connection, p: &Params, ip: u128) -> QResult<bool> {
 async fn host_query<T, F>(st: &AppState, ip: u128, p: Params, f: F) -> ApiResult
 where
     T: Serialize + Send + 'static,
-    F: FnOnce(&Connection, &std::path::Path, &Params) -> QResult<T> + Send + 'static,
+    F: Fn(&Connection, &std::path::Path, &Params) -> QResult<T> + Send + 'static,
 {
     let r = st
         .reader_pool

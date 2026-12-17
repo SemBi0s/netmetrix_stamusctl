@@ -41,7 +41,8 @@ pub const MAX_QUERY_CHARS: usize = 100;
 pub const MAX_SEARCH_HITS: usize = 20;
 
 /// A query error. `Invalid` and `UnknownDataset` carry a French message
-/// meant for the user (HTTP 400 / 404); `Internal` is a server fault.
+/// meant for the user (HTTP 400 / 404); `Internal` is a server fault;
+/// `Unpack` is a server fault whose French message the user sees (500).
 #[derive(Debug, thiserror::Error)]
 pub enum QueryError {
     #[error("jeu de données inconnu : « {0} »")]
@@ -50,6 +51,15 @@ pub enum QueryError {
     Invalid(String),
     #[error("erreur interne : {0:#}")]
     Internal(#[from] anyhow::Error),
+    /// An archived (cold) day could not be unpacked for the query (design
+    /// item 5). The message names the day and the root cause only (no
+    /// path); the whole chain is logged.
+    #[error("impossible de décompresser le jour archivé {day} ({table}) : {}", .cause.root_cause())]
+    Unpack {
+        day: String,
+        table: String,
+        cause: anyhow::Error,
+    },
 }
 
 impl From<duckdb::Error> for QueryError {

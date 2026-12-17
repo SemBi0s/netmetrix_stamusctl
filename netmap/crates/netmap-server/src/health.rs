@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use netmap_types::Health;
 
+use crate::config::DEFAULT_COLD_AFTER_DAYS;
+
 /// Window over which `events_per_sec` is averaged.
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 
@@ -48,6 +50,8 @@ pub struct HealthCounters {
     rate: Mutex<VecDeque<(Instant, u64)>>,
     started: Instant,
     data_dir: PathBuf,
+    /// `NETMAP_COLD_AFTER_DAYS` as configured (0 = no packing).
+    cold_after_days: u32,
 }
 
 impl HealthCounters {
@@ -64,7 +68,15 @@ impl HealthCounters {
             rate: Mutex::new(VecDeque::new()),
             started: Instant::now(),
             data_dir: data_dir.into(),
+            cold_after_days: DEFAULT_COLD_AFTER_DAYS,
         }
+    }
+
+    /// Reports `days` (`NETMAP_COLD_AFTER_DAYS`, 0 = no packing) as the
+    /// cold threshold.
+    pub fn with_cold_after_days(mut self, days: u32) -> HealthCounters {
+        self.cold_after_days = days;
+        self
     }
 
     /// Counts `n` skipped lines and keeps `example` (an error message, not
@@ -197,6 +209,9 @@ impl HealthCounters {
             skipped_lines: self.skipped_lines.load(Ordering::Relaxed),
             db_bytes: file_len(&db) + file_len(&wal),
             parquet_bytes: parquet_bytes(&self.data_dir),
+            cold_bytes: cold_bytes(&self.data_dir.join("cold")),
+            thaw_bytes: dir_bytes(&self.data_dir.join("thaw")),
+            cold_after_days: self.cold_after_days,
             rss_bytes: rss_bytes(),
             skip_example: self.last_skip_error(),
         }
@@ -233,8 +248,35 @@ fn file_len(p: &Path) -> u64 {
     std::fs::metadata(p).map_or(0, |m| m.len())
 }
 
-/// Total size of `*.parquet` files under `dir` (archives, sealed replays).
+/// Total size of `*.parquet` files under `dir` (archives, sealed replays),
+/// leaving out `thaw/`: the temporary unpacked copies of cold days.
 fn parquet_bytes(dir: &Path) -> u64 {
+    sum_files(dir, "parquet", Some("thaw"))
+}
+
+/// Total size of `*.zst` files under `dir` (the cold archive).
+fn cold_bytes(dir: &Path) -> u64 {
+    sum_files(dir, "zst", None)
+}
+
+/// Size of every file under `dir`, recursively (the unpacked copies of
+/// cold days under `thaw/`, an unpack in progress included).
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .map(|e| match e.file_type() {
+            Ok(ft) if ft.is_dir() => dir_bytes(&e.path()),
+            Ok(ft) if ft.is_file() => file_len(&e.path()),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Size of the `*.<ext>` files under `dir`, recursively. A directory named
+/// `skip` directly under `dir` is not entered.
+fn sum_files(dir: &Path, ext: &str, skip: Option<&str>) -> u64 {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return 0;
     };
@@ -243,8 +285,11 @@ fn parquet_bytes(dir: &Path) -> u64 {
         let Ok(ft) = e.file_type() else { continue };
         let p = e.path();
         if ft.is_dir() {
-            total += parquet_bytes(&p);
-        } else if ft.is_file() && p.extension().is_some_and(|x| x == "parquet") {
+            if skip.is_some_and(|s| e.file_name() == s) {
+                continue;
+            }
+            total += sum_files(&p, ext, None);
+        } else if ft.is_file() && p.extension().is_some_and(|x| x == ext) {
             total += file_len(&p);
         }
     }
@@ -346,6 +391,88 @@ mod tests {
             h.caught_up_through().map(|t| t.timestamp_micros()),
             Some(t2.timestamp_micros())
         );
+    }
+
+    fn write(p: &Path, n: usize) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, vec![0u8; n]).unwrap();
+    }
+
+    #[test]
+    fn parquet_bytes_ignores_thaw() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let d = dir.path();
+        write(
+            &d.join("flows/dataset=live/day=2026-12-01/part-1.parquet"),
+            100,
+        );
+        write(&d.join("replay/x.parquet"), 10);
+        // Unpacked copies of cold days are temporary: not counted.
+        write(
+            &d.join("thaw/flows/dataset=live/day=2026-11-01/cold-1.parquet"),
+            5000,
+        );
+        assert_eq!(parquet_bytes(d), 110);
+        assert_eq!(HealthCounters::new(d).snapshot().parquet_bytes, 110);
+    }
+
+    #[test]
+    fn cold_bytes_sums_zst_under_cold_only() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let d = dir.path();
+        let h = HealthCounters::new(d);
+        assert_eq!(h.snapshot().cold_bytes, 0, "no cold directory yet");
+        write(
+            &d.join("cold/flows/dataset=live/day=2026-11-01/cold-1.parquet.zst"),
+            300,
+        );
+        write(
+            &d.join("cold/dns/dataset=live/day=2026-11-01/cold-2.parquet.zst"),
+            40,
+        );
+        write(&d.join("cold/dns/dataset=live/day=2026-11-01/other.tmp"), 7);
+        // A `.zst` elsewhere is not cold storage.
+        write(&d.join("flows/stray.parquet.zst"), 9000);
+        assert_eq!(h.snapshot().cold_bytes, 340);
+    }
+
+    #[test]
+    fn thaw_bytes_sums_the_unpacked_copies() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let d = dir.path();
+        let h = HealthCounters::new(d);
+        assert_eq!(h.snapshot().thaw_bytes, 0, "no thaw directory yet");
+        write(
+            &d.join("thaw/flows/dataset=live/day=2026-11-01/cold-1.parquet"),
+            5000,
+        );
+        // An unpack in progress takes room too.
+        write(
+            &d.join("thaw/dns/dataset=live/day=2026-11-01/cold-2.parquet.tmp"),
+            70,
+        );
+        write(
+            &d.join("cold/flows/dataset=live/day=2026-11-01/cold-1.parquet.zst"),
+            300,
+        );
+        write(&d.join("flows/part-1.parquet"), 9);
+        let snap = h.snapshot();
+        assert_eq!(snap.thaw_bytes, 5070);
+        assert_eq!(snap.cold_bytes, 300);
+        assert_eq!(snap.parquet_bytes, 9);
+    }
+
+    #[test]
+    fn cold_after_days_comes_from_the_config() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert_eq!(
+            HealthCounters::new(dir.path()).snapshot().cold_after_days,
+            7
+        );
+        let h = HealthCounters::new(dir.path()).with_cold_after_days(0);
+        assert_eq!(h.snapshot().cold_after_days, 0);
+        let h = HealthCounters::new(dir.path()).with_cold_after_days(14);
+        assert_eq!(h.snapshot().cold_after_days, 14);
     }
 
     #[test]

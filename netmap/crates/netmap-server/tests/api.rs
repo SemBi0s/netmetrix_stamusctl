@@ -153,6 +153,8 @@ async fn empty_store_endpoints_return_empty() {
     let (s, v) = app.json("/netmap/api/health").await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["eve_present"], Value::Bool(false));
+    assert_eq!(v["cold_bytes"], 0);
+    assert_eq!(v["cold_after_days"], 7);
 }
 
 #[tokio::test]

@@ -11,6 +11,7 @@
 //! | `NETMAP_RETENTION_MINUTE_DAYS` | 7 |
 //! | `NETMAP_RETENTION_HOUR_DAYS` | 365 |
 //! | `NETMAP_RETENTION_REPLAY_DAYS` | 30 |
+//! | `NETMAP_COLD_AFTER_DAYS` | 7 (`0` disables packing; 1 to 6 refused) |
 //! | `NETMAP_DUCKDB_MEMORY_LIMIT` (or the template's `NETMAP_MEMORY_LIMIT`) | `512MB` |
 //! | `NETMAP_GRAPH_MAX_EDGES` | 2500 |
 //! | `NETMAP_BACKFILL` | `false` |
@@ -60,6 +61,10 @@ pub const DEFAULT_HOMENET: &str = "192.168.0.0/16,10.0.0.0/8,172.16.0.0/12";
 pub const DEFAULT_LIVE_SENSOR: &str = "suricata";
 pub const DEFAULT_MEMORY_LIMIT: &str = "512MB";
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
+/// Days a live archive day stays warm before it is packed.
+pub const DEFAULT_COLD_AFTER_DAYS: u32 = 7;
+/// Smallest `NETMAP_COLD_AFTER_DAYS` other than 0.
+pub const MIN_COLD_AFTER_DAYS: u32 = 7;
 /// DuckDB worker threads (spec §5.2; not configurable).
 pub const DUCKDB_THREADS: u32 = 2;
 
@@ -74,6 +79,9 @@ pub struct Config {
     pub networks: Arc<Networks>,
     pub live_sensor: String,
     pub retention: Retention,
+    /// Live archive days older than this many days are packed into cold
+    /// zstd files; `0` disables packing (`NETMAP_COLD_AFTER_DAYS`).
+    pub cold_after_days: u32,
     pub memory_limit: String,
     pub threads: u32,
     pub graph_max_edges: usize,
@@ -120,6 +128,16 @@ impl Config {
             hour_days: days("NETMAP_RETENTION_HOUR_DAYS", 365)?,
             replay_days: days("NETMAP_RETENTION_REPLAY_DAYS", 30)?,
         };
+        let cold_after_days = match var("NETMAP_COLD_AFTER_DAYS") {
+            None => DEFAULT_COLD_AFTER_DAYS,
+            Some(v) => match v.parse::<u32>() {
+                Ok(n) if n == 0 || n >= MIN_COLD_AFTER_DAYS => n,
+                _ => bail!(
+                    "NETMAP_COLD_AFTER_DAYS={v:?}: expected 0 (no packing) or a whole number \
+                     of days of at least {MIN_COLD_AFTER_DAYS}"
+                ),
+            },
+        };
         let (memory_var, memory_limit) = ["NETMAP_DUCKDB_MEMORY_LIMIT", "NETMAP_MEMORY_LIMIT"]
             .into_iter()
             .find_map(|k| var(k).map(|v| (k, v)))
@@ -159,6 +177,7 @@ impl Config {
             networks: Arc::new(networks),
             live_sensor: text("NETMAP_LIVE_SENSOR", DEFAULT_LIVE_SENSOR),
             retention,
+            cold_after_days,
             memory_limit,
             threads: DUCKDB_THREADS,
             graph_max_edges,
@@ -188,4 +207,53 @@ fn check_memory_limit(k: &str, v: &str) -> Result<()> {
         bail!("{k}={v:?}: expected a size such as 512MB");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(vars: &[(&str, &str)]) -> Result<Config> {
+        let m: std::collections::HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        Config::from_lookup(|k| m.get(k).cloned())
+    }
+
+    #[test]
+    fn cold_after_days_defaults_to_7() {
+        assert_eq!(cfg(&[]).unwrap().cold_after_days, 7);
+        assert_eq!(
+            cfg(&[("NETMAP_COLD_AFTER_DAYS", "")])
+                .unwrap()
+                .cold_after_days,
+            7
+        );
+        assert_eq!(
+            cfg(&[("NETMAP_COLD_AFTER_DAYS", "14")])
+                .unwrap()
+                .cold_after_days,
+            14
+        );
+    }
+
+    #[test]
+    fn cold_after_days_zero_disables() {
+        assert_eq!(
+            cfg(&[("NETMAP_COLD_AFTER_DAYS", "0")])
+                .unwrap()
+                .cold_after_days,
+            0
+        );
+    }
+
+    #[test]
+    fn cold_after_days_below_7_is_refused() {
+        for v in ["1", "6", "-1", "abc", "7.5"] {
+            let e = cfg(&[("NETMAP_COLD_AFTER_DAYS", v)]).unwrap_err();
+            assert!(e.to_string().contains("NETMAP_COLD_AFTER_DAYS"), "{v}: {e}");
+        }
+        assert!(cfg(&[("NETMAP_COLD_AFTER_DAYS", "7")]).is_ok());
+    }
 }

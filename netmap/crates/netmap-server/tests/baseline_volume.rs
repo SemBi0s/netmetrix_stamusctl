@@ -732,7 +732,7 @@ fn hour_failing_three_times_is_given_up() {
     c.execute_batch(
         "DELETE FROM baseline_meta WHERE starts_with(key, 'learned_hour:');
          INSERT INTO baseline_meta VALUES ('learned_hour:2026-11-02T23:00:00Z', '1');
-         INSERT INTO archive_parts VALUES
+         INSERT INTO archive_parts (table_name, dataset, day, file, rows, created_at) VALUES
            ('host_1h', 'live', '2026-11-02', 'host_1h/gone.parquet', 1, now()),
            ('conv_1h', 'live', '2026-11-02', 'conv_1h/gone.parquet', 1, now());",
     )
